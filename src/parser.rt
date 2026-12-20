@@ -1,4 +1,4 @@
-// Line-oriented tokenizer for .folio files. Quoted strings are unescaped and
+// Line-oriented tokenizer for .ratpress files. Quoted strings are unescaped and
 // transcoded from UTF-8 to WinAnsi so metrics and PDF output agree.
 use alloc::vec::Vec;
 use crate::model;
@@ -194,7 +194,7 @@ fn handle_line(raw: &[u8], no: u32, cmds: &mut Vec<Cmd>, errs: &mut Vec<Issue>) 
             } else {
                 let mut m = util::to_vec(b"unknown keyword '");
                 util::push(&mut m, cmd.kw.as_slice());
-                util::push(&mut m, b"' (run `folio spec`)");
+                util::push(&mut m, b"' (run `ratpress spec`)");
                 errs.push(model::issue(true, model::I_SYNTAX, 0, no, 0, m.as_slice()));
             }
         }

@@ -254,7 +254,7 @@ pub fn boxed(l: &mut L, c: &Cmd) {
 
 pub fn divider(l: &mut L, c: &Cmd) {
     let sp = sz(l, 1000, 1200);
-    layout::ensure_page(l);
+    layout::need(l, sp + 75);
     layout::mark_col(l);
     l.y += sp;
     let th = l.th;
@@ -288,7 +288,8 @@ pub fn badge_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     layout::need(l, bh);
     layout::mark_col(l);
     let mut x = l.x0;
-    let y = l.y;
+    let mut y = l.y;
+    let row_gap = sz(l, 600, 800);
     let mut k = i;
     while k < j {
         let c = &cmds[k];
@@ -303,6 +304,14 @@ pub fn badge_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
         };
         let label = c.arg(0);
         let bw = layout::text_w_l(l, label, metrics::BOLD, fs, tc) + 2 * px;
+        if x > l.x0 && x + bw > l.x0 + l.cw {
+            x = l.x0;
+            y += bh + row_gap;
+            if !l.deck && !l.in_cols && y + bh > layout::bottom(l) {
+                layout::new_page(l, false);
+                y = l.y;
+            }
+        }
         layout::emit(l, model::rect(x, y, bw, bh, bg, border));
         let mut op = model::text(x + px, y + layout::base_off(bh, fs), metrics::BOLD, fs, fg, label);
         op.tc = tc;

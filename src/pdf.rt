@@ -311,7 +311,7 @@ fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L) {
     }
     font_obj(out, offs, 5, b"Courier");
     obj_start(out, offs, 6);
-    push(out, b"<< /Producer (folio v1.1 - pure Rattle) /Creator (folio) >>\nendobj\n");
+    push(out, b"<< /Producer (ratpress v1.1 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
     if let Some(ref f) = l.font_reg {
         ttf_desc_objs(out, offs, 7, f);
     }

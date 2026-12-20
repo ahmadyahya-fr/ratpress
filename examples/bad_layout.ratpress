@@ -1,4 +1,4 @@
-# Intentionally broken slide for testing `folio check`.
+# Intentionally broken slide for testing `ratpress check`.
 # Expected defects: overlap (boxes), overflow (box text + slide content), contrast.
 deck 16:9
 theme light

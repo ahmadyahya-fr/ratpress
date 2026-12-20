@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Incremental pure-Rattle build of bin/folio via Anthropic's stage0.sh.
+# Incremental pure-Rattle build of bin/ratpress via Anthropic's stage0.sh.
 # Keeps core, global, alloc, bump, and os cached in /workspace/rattle-lang/stage0-work
-# so rebuilds of src/main.rt only recompile the folio crate.
+# so rebuilds of src/main.rt only recompile the ratpress crate.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,7 +18,7 @@ global $RATTLE/library/global/src/lib.rt
 alloc $RATTLE/library/alloc/src/lib.rt global
 bump $RATTLE/library/bump/src/lib.rt
 os $ROOT/sys/src/lib.rt
-folio $ROOT/src/main.rt alloc bump os
+ratpress $ROOT/src/main.rt alloc bump os
 END
 
 forget() {
@@ -40,10 +40,11 @@ if [ "${FORGET_OS:-0}" = "1" ]; then
 fi
 forget smoke
 forget folio
+forget ratpress
 
 export ANTT ANTT_CACHE_DIR WORK
 export JOBS="${JOBS:-4}"
 export JOB_MEMORY="${JOB_MEMORY:-3}"
 
-"$RATTLE/reference/stage0/stage0.sh" --unproved "$ROOT/bin/crates" "$ROOT/bin/folio"
-ls -lh "$ROOT/bin/folio"
+"$RATTLE/reference/stage0/stage0.sh" --unproved "$ROOT/bin/crates" "$ROOT/bin/ratpress"
+ls -lh "$ROOT/bin/ratpress"

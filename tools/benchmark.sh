@@ -5,12 +5,12 @@ unset ANTHROPIC_API_KEY
 
 ROOT="/workspace/rattle-pdf"
 OUT="$ROOT/bench-renders"
-TMP="/tmp/folio-bench-$$"
+TMP="/tmp/ratpress-bench-$$"
 mkdir -p "$OUT" "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
 MODELS="${MODELS:-claude codex agy}"
-SPEC="$("$ROOT/bin/folio" spec)"
+SPEC="$("$ROOT/bin/ratpress" spec)"
 
 BRIEF=$(cat <<'EOF'
 Create a 5-slide executive Series A pitch deck (16:9 dark theme) for "VoltGrid" raising €12M:
@@ -42,15 +42,15 @@ Footer: "VoltGrid · Confidential" on left, "{page} / {pages}" on right.
 EOF
 )
 
-cat > "$TMP/prompt_folio.txt" <<EOF
-You are generating a .folio deck file. Follow this exact specification:
+cat > "$TMP/prompt_ratpress.txt" <<EOF
+You are generating a .ratpress deck file. Follow this exact specification:
 
 $SPEC
 
 Task:
 $BRIEF
 
-Output ONLY the raw .folio file content. No explanations, no markdown code fences, no preamble, do not use any tools.
+Output ONLY the raw .ratpress file content. No explanations, no markdown code fences, no preamble, do not use any tools.
 EOF
 
 cat > "$TMP/prompt_py.txt" <<EOF
@@ -87,9 +87,9 @@ run_model() {
   echo $((t1 - t0)) > "$time_file"
 }
 
-echo "=== Running Track A (.folio) for: $MODELS ==="
+echo "=== Running Track A (.ratpress) for: $MODELS ==="
 for m in $MODELS; do
-  run_model "$m" "$TMP/prompt_folio.txt" "$TMP/${m}_folio.raw" "$TMP/${m}_folio.ms" &
+  run_model "$m" "$TMP/prompt_ratpress.txt" "$TMP/${m}_folio.raw" "$TMP/${m}_folio.ms" &
 done
 wait
 
@@ -142,7 +142,7 @@ def pdf_pages(pdf_path):
 for m in models:
     # --- Track A: folio ---
     gen_ms = int(open(f"{tmp}/{m}_folio.ms").read().strip())
-    clean_folio = os.path.join(out_dir, f"bench_{m}.folio")
+    clean_folio = os.path.join(out_dir, f"bench_{m}.ratpress")
     text = strip_fences(f"{tmp}/{m}_folio.raw", clean_folio)
     lines = len(text.splitlines()) if text else 0
     nbytes = len(text.encode('utf-8'))
@@ -154,7 +154,7 @@ for m in models:
     except Exception:
         chk_json = {"ok": False, "errors": [{"msg": "invalid json"}], "warnings": []}
 
-    pdf_path = os.path.join(out_dir, f"bench_{m}_folio.pdf")
+    pdf_path = os.path.join(out_dir, f"bench_{m}_ratpress.pdf")
     t0 = time.monotonic()
     rnd = subprocess.run([folio_bin, "render", clean_folio, pdf_path], capture_output=True, text=True)
     render_wall_ms = round((time.monotonic() - t0) * 1000, 1)
@@ -238,7 +238,7 @@ for m in models:
     }
 
 # Fix codex page counts if cached from previous run
-for track, fname in [("folio", "bench_codex_folio.pdf"), ("python-pptx", "bench_codex_py.pdf")]:
+for track, fname in [("folio", "bench_codex_ratpress.pdf"), ("python-pptx", "bench_codex_py.pdf")]:
     if ("codex", track) in existing and existing[("codex", track)]["pages"] == 0:
         existing[("codex", track)]["pages"] = pdf_pages(os.path.join(out_dir, fname))
 

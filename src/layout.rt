@@ -31,6 +31,8 @@ pub struct L {
     pub col_used: bool,
     pub col_top: i32,
     pub col_max: i32,
+    pub col_op_start: usize,
+    pub col_elem_start: usize,
     pub header: Vec<Vec<u8>>,
     pub footer: Vec<Vec<u8>>,
     pub cur_line: u32,
@@ -43,7 +45,7 @@ pub fn new_state() -> L {
         deck: false, pw: 59500, ph: 84200, m: 5400, margin_set: false, th: theme::light(),
         pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
-        col_top: 0, col_max: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
+        col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
         font_reg: None, font_bold: None,
     }
 }
@@ -342,10 +344,10 @@ pub fn apply_embed_font(l: &mut L, spec: &[u8], bold_spec: &[u8]) -> bool {
             None => return false,
         }
     }
-    match ttf::load(spec, b"FolioSans") {
+    match ttf::load(spec, b"RatpressSans") {
         Some(r) => {
             if bold_spec.len() > 0 {
-                match ttf::load(bold_spec, b"FolioSans-Bold") {
+                match ttf::load(bold_spec, b"RatpressSans-Bold") {
                     Some(b) => { l.font_reg = Some(r); l.font_bold = Some(b); true }
                     None => false,
                 }
@@ -430,6 +432,9 @@ fn columns(l: &mut L, c: &Cmd) {
         l.col_used = false;
         l.col_top = l.y;
         l.col_max = l.y;
+        let cp = cur_page(l);
+        l.col_op_start = l.pages[cp].ops.len();
+        l.col_elem_start = l.elems.len();
         l.cw = next_cw;
         return;
     }
@@ -452,6 +457,31 @@ fn columns(l: &mut L, c: &Cmd) {
     l.x0 = col_x(l, 0);
     l.y = l.col_max;
     l.in_cols = false;
+    if !l.deck && l.col_max > bottom(l) && l.col_top > page_top(l) {
+        let old_p = cur_page(l);
+        let old_top = l.col_top;
+        let old_max = l.col_max;
+        let mut moved: Vec<Op> = Vec::new();
+        while l.pages[old_p].ops.len() > l.col_op_start {
+            if let Some(op) = l.pages[old_p].ops.pop() {
+                moved.push(op);
+            }
+        }
+        new_page(l, false);
+        let new_p = cur_page(l);
+        let dy = l.y - old_top;
+        while let Some(mut op) = moved.pop() {
+            op.y += dy;
+            l.pages[new_p].ops.push(op);
+        }
+        let mut ei = l.col_elem_start;
+        while ei < l.elems.len() {
+            l.elems[ei].page = new_p;
+            l.elems[ei].y += dy;
+            ei += 1;
+        }
+        l.y = old_max + dy;
+    }
 }
 
 fn element(l: &mut L, c: &Cmd) {

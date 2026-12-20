@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-// folio v1 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
+// ratpress v1.1 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
 
 use alloc::vec::Vec;
 use bump::PerThread;
@@ -229,7 +229,7 @@ fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], t0:
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  folio spec\n  folio check <in.folio> [--data <data.json>] [--embed-font <path|sans>]\n  folio render <in.folio> [--data <data.json>] [--embed-font <path|sans>] <out.pdf>\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] <out.pdf>\n");
     2
 }
 
@@ -275,7 +275,7 @@ fn main() -> u8 {
         Some(a) => a,
         None => return usage(),
     };
-    if cmd == b"check" && args.pos.len() >= 1 {
+    if (cmd == b"check" || cmd == b"lint") && args.pos.len() >= 1 {
         return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), t0);
     }
     if cmd == b"render" && args.pos.len() >= 2 {

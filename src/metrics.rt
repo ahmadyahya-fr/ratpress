@@ -116,19 +116,30 @@ fn skip_spaces(s: &[u8], i: usize) -> usize {
     k
 }
 
-/// Break an over-long word at the last character that still fits.
+/// Break an over-long word at the last character that still fits (O(line_len)).
 fn char_break(s: &[u8], a: usize, font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> usize {
-    let mut m = a + 1;
-    while m < s.len() && fits_opt(&s[a..m + 1], font, size, maxw, custom) {
+    let limit = (maxw as i64) * 1000;
+    let sz = size as i64;
+    let mut sum: i64 = 0;
+    let mut m = a;
+    while m < s.len() && s[m] != b' ' && s[m] != b'\n' {
+        let w = glyph_w_opt(s[m], font, custom) as i64;
+        if m > a && (sum + w) * sz > limit {
+            break;
+        }
+        sum += w;
         m += 1;
     }
-    m
+    if m == a && a < s.len() { a + 1 } else { m }
 }
 
-/// Returns (line_start, line_end, next_start).
+/// Returns (line_start, line_end, next_start) in O(line_len) time.
 fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> (usize, usize, usize) {
     let a = skip_spaces(s, start);
+    let limit = (maxw as i64) * 1000;
+    let sz = size as i64;
     let mut fit_end = a;
+    let mut fit_units: i64 = 0;
     let mut j = a;
     loop {
         if j >= s.len() {
@@ -137,9 +148,25 @@ fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32, custom: Opt
         if s[j] == b'\n' {
             return (a, fit_end, j + 1);
         }
-        let k = word_end(s, j);
-        if fits_opt(&s[a..k], font, size, maxw, custom) {
+        let mut units = fit_units;
+        let mut sp = fit_end;
+        while sp < j {
+            units += glyph_w_opt(s[sp], font, custom) as i64;
+            sp += 1;
+        }
+        let mut k = j;
+        let mut fits = true;
+        while k < s.len() && s[k] != b' ' && s[k] != b'\n' {
+            units += glyph_w_opt(s[k], font, custom) as i64;
+            if units * sz > limit {
+                fits = false;
+                break;
+            }
+            k += 1;
+        }
+        if fits {
             fit_end = k;
+            fit_units = units;
             j = skip_spaces(s, k);
         } else if fit_end == a {
             let m = char_break(s, a, font, size, maxw, custom);

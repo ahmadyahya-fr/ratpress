@@ -1,9 +1,9 @@
-// `folio spec`: the compact language reference for AI agents.
+// `ratpress spec`: the compact language reference for AI agents.
 use alloc::vec::Vec;
 use crate::util::push;
 
 fn part1(out: &mut Vec<u8>) {
-    push(out, b"FOLIO v1.1 - declarative PDF documents & 16:9 slide decks. One command per line.
+    push(out, b"RATPRESS v1.1 - declarative PDF documents & 16:9 slide decks. One command per line.
 Strings use \"double quotes\" (escapes: \\\" \\\\ \\n). Lines starting with # are comments.
 Units are points (1pt = 1/72in). UTF-8 Latin-1 text, dashes, quotes, bullet and euro are supported.
 
@@ -59,7 +59,7 @@ TEMPLATES (--data data.json)
   {{key}} / {{a.b}}         substitute scalar or nested JSON value (missing = error)
   {{#each items}}...{{/each}}  repeat block for each element in JSON array
 
-LINTER (folio check / folio render)
+LINTER (ratpress check / ratpress render)
   Errors (exit 1): overflow, overlap, margin (off-canvas), contrast (WCAG 4.5 / 3.0), syntax.
   Warnings: orphan heading, wrap_truncated (>2001 lines), text wider than kpi/bar slot.
 ");
@@ -68,12 +68,12 @@ LINTER (folio check / folio render)
 fn part4(out: &mut Vec<u8>) {
     push(out, b"
 CLI
-  folio spec
-  folio check in.folio [--data data.json] [--embed-font path|sans]
-  folio render in.folio [--data data.json] [--embed-font path|sans] out.pdf
+  ratpress spec
+  ratpress check in.ratpress [--data data.json] [--embed-font path|sans]
+  ratpress render in.ratpress [--data data.json] [--embed-font path|sans] out.pdf
 
 RULES FOR AGENTS
-  Run `folio check` after every edit and fix each error at its line.
+  Run `ratpress check` after every edit and fix each error at its line.
   Decks: ~6 bullets or 1 chart/table per slide; split slides on overflow.
 ");
 }

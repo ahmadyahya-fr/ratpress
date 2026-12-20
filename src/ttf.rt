@@ -211,8 +211,8 @@ pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
     ];
     let mut i: usize = 0;
     while i < 3 {
-        if let Some(reg) = load(reg_paths[i], b"FolioSans") {
-            let bold = load(bold_paths[i], b"FolioSans-Bold");
+        if let Some(reg) = load(reg_paths[i], b"RatpressSans") {
+            let bold = load(bold_paths[i], b"RatpressSans-Bold");
             return Some((reg, bold));
         }
         i += 1;
