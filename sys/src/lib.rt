@@ -31,6 +31,9 @@ pub unsafe fn sys_renameat2(olddirfd: u32, oldpath: *const u8, newdirfd: u32, ne
 #[system_call = "unlinkat"]
 pub unsafe fn sys_unlinkat(dirfd: u32, path: *const u8, flags: u32, path_len: usize) -> isize;
 
+#[system_call = "fstat"]
+pub unsafe fn sys_fstat(fd: u32, statbuf: *mut u8) -> isize;
+
 // Linux x86-64 constants
 pub const AT_FDCWD: u32 = 0xffff_ff9c;
 pub const O_RDONLY: u32 = 0;
@@ -39,10 +42,56 @@ pub const O_CREAT: u32 = 64;
 pub const O_EXCL: u32 = 128;
 pub const O_NOCTTY: u32 = 256;
 pub const O_TRUNC: u32 = 512;
+pub const O_NONBLOCK: u32 = 2048;
+pub const O_DIRECTORY: u32 = 65536;
+pub const O_NOFOLLOW: u32 = 131072;
 
 /// Open a NUL-terminated path for reading. Returns fd >= 0 or negative errno.
 pub fn open_read_cstr(path_nul: &[u8]) -> isize {
     unsafe { sys_openat(AT_FDCWD, path_nul.as_ptr(), O_RDONLY | O_NOCTTY, 0, path_nul.len()) }
+}
+
+/// Open a NUL-terminated directory path (resolving the root itself at startup).
+pub fn open_dir_cstr(path_nul: &[u8]) -> isize {
+    unsafe { sys_openat(AT_FDCWD, path_nul.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOCTTY, 0, path_nul.len()) }
+}
+
+/// Open a single directory component relative to dirfd without following symlinks.
+pub fn openat_dir_nofollow(dirfd: u32, name_nul: &[u8]) -> isize {
+    unsafe { sys_openat(dirfd, name_nul.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOCTTY | O_NOFOLLOW, 0, name_nul.len()) }
+}
+
+/// Open a single file component relative to dirfd for reading without following symlinks or blocking on FIFOs.
+pub fn openat_read_nofollow(dirfd: u32, name_nul: &[u8]) -> isize {
+    unsafe { sys_openat(dirfd, name_nul.as_ptr(), O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK, 0, name_nul.len()) }
+}
+
+/// Check via fstat(fd) whether fd refers to a regular file (S_IFREG == 0o100000).
+/// On Linux x86-64, struct stat is 144 bytes and st_mode (u32) is at byte offset 24.
+pub fn fstat_is_regular(fd: u32) -> bool {
+    let mut buf: [u8; 144] = [0; 144];
+    let rc = unsafe { sys_fstat(fd, buf.as_mut_ptr()) };
+    if rc < 0 {
+        return false;
+    }
+    let mode: u32 = (buf[24] as u32)
+        | ((buf[25] as u32) << 8)
+        | ((buf[26] as u32) << 16)
+        | ((buf[27] as u32) << 24);
+    (mode & 0o170000) == 0o100000
+}
+
+/// Exclusively create a new file relative to dirfd for writing (0644) without following symlinks.
+pub fn openat_write_excl_nofollow(dirfd: u32, name_nul: &[u8]) -> isize {
+    unsafe {
+        sys_openat(
+            dirfd,
+            name_nul.as_ptr(),
+            O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_NOFOLLOW,
+            0o644,
+            name_nul.len(),
+        )
+    }
 }
 
 /// Open/create/truncate a NUL-terminated path for writing (0644). Returns fd >= 0 or negative errno.
@@ -58,13 +107,13 @@ pub fn open_write_cstr(path_nul: &[u8]) -> isize {
     }
 }
 
-/// Exclusively create a new NUL-terminated file for writing (0644). Returns fd >= 0 or negative errno.
+/// Exclusively create a new NUL-terminated file for writing (0644) without following symlinks.
 pub fn open_write_excl_cstr(path_nul: &[u8]) -> isize {
     unsafe {
         sys_openat(
             AT_FDCWD,
             path_nul.as_ptr(),
-            O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_NOFOLLOW,
             0o644,
             path_nul.len(),
         )
@@ -86,9 +135,29 @@ pub fn rename_cstr(old_nul: &[u8], new_nul: &[u8]) -> isize {
     }
 }
 
+/// Atomically rename within a directory fd.
+pub fn renameat_cstr(dirfd: u32, old_nul: &[u8], new_nul: &[u8]) -> isize {
+    unsafe {
+        sys_renameat2(
+            dirfd,
+            old_nul.as_ptr(),
+            dirfd,
+            new_nul.as_ptr(),
+            0,
+            old_nul.len(),
+            new_nul.len(),
+        )
+    }
+}
+
 /// Remove a NUL-terminated path.
 pub fn unlink_cstr(path_nul: &[u8]) -> isize {
     unsafe { sys_unlinkat(AT_FDCWD, path_nul.as_ptr(), 0, path_nul.len()) }
+}
+
+/// Remove a file relative to a directory fd.
+pub fn unlinkat_cstr(dirfd: u32, name_nul: &[u8]) -> isize {
+    unsafe { sys_unlinkat(dirfd, name_nul.as_ptr(), 0, name_nul.len()) }
 }
 
 pub fn read_chunk(fd: u32, buf: &mut [u8]) -> isize {

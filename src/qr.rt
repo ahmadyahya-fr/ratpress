@@ -1,5 +1,5 @@
-// Pure-Rattle ISO/IEC 18004 QR Code generator (v1.4).
-// Supports Versions 1..10, Error Correction Level M, Byte Mode (up to 213 bytes).
+// Pure-Rattle ISO/IEC 18004 QR Code generator (v1.5).
+// Supports Versions 1..40, Error Correction Level M, Byte Mode (up to 2331 bytes).
 // Emits a compact boolean module matrix (dim * dim bytes: 1 = dark, 0 = light)
 // that pdf.rt renders as crisp horizontal-run vector PDF rectangles.
 
@@ -31,25 +31,85 @@ fn ver_info(v: u8) -> VerInfo {
     if v == 7 { return VerInfo { total_data: 124, ec_per_blk: 18, g1_blks: 4, g1_data: 31, g2_blks: 0, g2_data: 0, max_bytes: 122 }; }
     if v == 8 { return VerInfo { total_data: 154, ec_per_blk: 22, g1_blks: 2, g1_data: 38, g2_blks: 2, g2_data: 39, max_bytes: 152 }; }
     if v == 9 { return VerInfo { total_data: 182, ec_per_blk: 22, g1_blks: 3, g1_data: 36, g2_blks: 2, g2_data: 37, max_bytes: 180 }; }
-    VerInfo { total_data: 216, ec_per_blk: 26, g1_blks: 4, g1_data: 43, g2_blks: 1, g2_data: 44, max_bytes: 213 }
+    if v == 10 { return VerInfo { total_data: 216, ec_per_blk: 26, g1_blks: 4, g1_data: 43, g2_blks: 1, g2_data: 44, max_bytes: 213 }; }
+    if v == 11 { return VerInfo { total_data: 254, ec_per_blk: 30, g1_blks: 1, g1_data: 50, g2_blks: 4, g2_data: 51, max_bytes: 251 }; }
+    if v == 12 { return VerInfo { total_data: 290, ec_per_blk: 22, g1_blks: 6, g1_data: 36, g2_blks: 2, g2_data: 37, max_bytes: 287 }; }
+    if v == 13 { return VerInfo { total_data: 334, ec_per_blk: 22, g1_blks: 8, g1_data: 37, g2_blks: 1, g2_data: 38, max_bytes: 331 }; }
+    if v == 14 { return VerInfo { total_data: 365, ec_per_blk: 24, g1_blks: 4, g1_data: 40, g2_blks: 5, g2_data: 41, max_bytes: 362 }; }
+    if v == 15 { return VerInfo { total_data: 415, ec_per_blk: 24, g1_blks: 5, g1_data: 41, g2_blks: 5, g2_data: 42, max_bytes: 412 }; }
+    if v == 16 { return VerInfo { total_data: 453, ec_per_blk: 28, g1_blks: 7, g1_data: 45, g2_blks: 3, g2_data: 46, max_bytes: 450 }; }
+    if v == 17 { return VerInfo { total_data: 507, ec_per_blk: 28, g1_blks: 10, g1_data: 46, g2_blks: 1, g2_data: 47, max_bytes: 504 }; }
+    if v == 18 { return VerInfo { total_data: 563, ec_per_blk: 26, g1_blks: 9, g1_data: 43, g2_blks: 4, g2_data: 44, max_bytes: 560 }; }
+    if v == 19 { return VerInfo { total_data: 627, ec_per_blk: 26, g1_blks: 3, g1_data: 44, g2_blks: 11, g2_data: 45, max_bytes: 624 }; }
+    if v == 20 { return VerInfo { total_data: 669, ec_per_blk: 26, g1_blks: 3, g1_data: 41, g2_blks: 13, g2_data: 42, max_bytes: 666 }; }
+    if v == 21 { return VerInfo { total_data: 714, ec_per_blk: 26, g1_blks: 17, g1_data: 42, g2_blks: 0, g2_data: 0, max_bytes: 711 }; }
+    if v == 22 { return VerInfo { total_data: 782, ec_per_blk: 28, g1_blks: 17, g1_data: 46, g2_blks: 0, g2_data: 0, max_bytes: 779 }; }
+    if v == 23 { return VerInfo { total_data: 860, ec_per_blk: 28, g1_blks: 4, g1_data: 47, g2_blks: 14, g2_data: 48, max_bytes: 857 }; }
+    if v == 24 { return VerInfo { total_data: 914, ec_per_blk: 28, g1_blks: 6, g1_data: 45, g2_blks: 14, g2_data: 46, max_bytes: 911 }; }
+    if v == 25 { return VerInfo { total_data: 1000, ec_per_blk: 28, g1_blks: 8, g1_data: 47, g2_blks: 13, g2_data: 48, max_bytes: 997 }; }
+    if v == 26 { return VerInfo { total_data: 1062, ec_per_blk: 28, g1_blks: 19, g1_data: 46, g2_blks: 4, g2_data: 47, max_bytes: 1059 }; }
+    if v == 27 { return VerInfo { total_data: 1128, ec_per_blk: 28, g1_blks: 22, g1_data: 45, g2_blks: 3, g2_data: 46, max_bytes: 1125 }; }
+    if v == 28 { return VerInfo { total_data: 1193, ec_per_blk: 28, g1_blks: 3, g1_data: 45, g2_blks: 23, g2_data: 46, max_bytes: 1190 }; }
+    if v == 29 { return VerInfo { total_data: 1267, ec_per_blk: 28, g1_blks: 21, g1_data: 45, g2_blks: 7, g2_data: 46, max_bytes: 1264 }; }
+    if v == 30 { return VerInfo { total_data: 1373, ec_per_blk: 28, g1_blks: 19, g1_data: 47, g2_blks: 10, g2_data: 48, max_bytes: 1370 }; }
+    if v == 31 { return VerInfo { total_data: 1455, ec_per_blk: 28, g1_blks: 2, g1_data: 46, g2_blks: 29, g2_data: 47, max_bytes: 1452 }; }
+    if v == 32 { return VerInfo { total_data: 1541, ec_per_blk: 28, g1_blks: 10, g1_data: 46, g2_blks: 23, g2_data: 47, max_bytes: 1538 }; }
+    if v == 33 { return VerInfo { total_data: 1631, ec_per_blk: 28, g1_blks: 14, g1_data: 46, g2_blks: 21, g2_data: 47, max_bytes: 1628 }; }
+    if v == 34 { return VerInfo { total_data: 1725, ec_per_blk: 28, g1_blks: 14, g1_data: 46, g2_blks: 23, g2_data: 47, max_bytes: 1722 }; }
+    if v == 35 { return VerInfo { total_data: 1812, ec_per_blk: 28, g1_blks: 12, g1_data: 47, g2_blks: 26, g2_data: 48, max_bytes: 1809 }; }
+    if v == 36 { return VerInfo { total_data: 1914, ec_per_blk: 28, g1_blks: 6, g1_data: 47, g2_blks: 34, g2_data: 48, max_bytes: 1911 }; }
+    if v == 37 { return VerInfo { total_data: 1992, ec_per_blk: 28, g1_blks: 29, g1_data: 46, g2_blks: 14, g2_data: 47, max_bytes: 1989 }; }
+    if v == 38 { return VerInfo { total_data: 2102, ec_per_blk: 28, g1_blks: 13, g1_data: 46, g2_blks: 32, g2_data: 47, max_bytes: 2099 }; }
+    if v == 39 { return VerInfo { total_data: 2216, ec_per_blk: 28, g1_blks: 40, g1_data: 47, g2_blks: 7, g2_data: 48, max_bytes: 2213 }; }
+    VerInfo { total_data: 2334, ec_per_blk: 28, g1_blks: 18, g1_data: 47, g2_blks: 31, g2_data: 48, max_bytes: 2331 }
 }
 
 struct AlignCoords {
-    c: [usize; 3],
+    c: [usize; 7],
     n: usize,
 }
 
 fn align_coords(v: u8) -> AlignCoords {
-    if v == 1 { return AlignCoords { c: [0, 0, 0], n: 0 }; }
-    if v == 2 { return AlignCoords { c: [6, 18, 0], n: 2 }; }
-    if v == 3 { return AlignCoords { c: [6, 22, 0], n: 2 }; }
-    if v == 4 { return AlignCoords { c: [6, 26, 0], n: 2 }; }
-    if v == 5 { return AlignCoords { c: [6, 30, 0], n: 2 }; }
-    if v == 6 { return AlignCoords { c: [6, 34, 0], n: 2 }; }
-    if v == 7 { return AlignCoords { c: [6, 22, 38], n: 3 }; }
-    if v == 8 { return AlignCoords { c: [6, 24, 42], n: 3 }; }
-    if v == 9 { return AlignCoords { c: [6, 26, 46], n: 3 }; }
-    AlignCoords { c: [6, 28, 50], n: 3 }
+    if v == 1 { return AlignCoords { c: [0, 0, 0, 0, 0, 0, 0], n: 0 }; }
+    if v == 2 { return AlignCoords { c: [6, 18, 0, 0, 0, 0, 0], n: 2 }; }
+    if v == 3 { return AlignCoords { c: [6, 22, 0, 0, 0, 0, 0], n: 2 }; }
+    if v == 4 { return AlignCoords { c: [6, 26, 0, 0, 0, 0, 0], n: 2 }; }
+    if v == 5 { return AlignCoords { c: [6, 30, 0, 0, 0, 0, 0], n: 2 }; }
+    if v == 6 { return AlignCoords { c: [6, 34, 0, 0, 0, 0, 0], n: 2 }; }
+    if v == 7 { return AlignCoords { c: [6, 22, 38, 0, 0, 0, 0], n: 3 }; }
+    if v == 8 { return AlignCoords { c: [6, 24, 42, 0, 0, 0, 0], n: 3 }; }
+    if v == 9 { return AlignCoords { c: [6, 26, 46, 0, 0, 0, 0], n: 3 }; }
+    if v == 10 { return AlignCoords { c: [6, 28, 50, 0, 0, 0, 0], n: 3 }; }
+    if v == 11 { return AlignCoords { c: [6, 30, 54, 0, 0, 0, 0], n: 3 }; }
+    if v == 12 { return AlignCoords { c: [6, 32, 58, 0, 0, 0, 0], n: 3 }; }
+    if v == 13 { return AlignCoords { c: [6, 34, 62, 0, 0, 0, 0], n: 3 }; }
+    if v == 14 { return AlignCoords { c: [6, 26, 46, 66, 0, 0, 0], n: 4 }; }
+    if v == 15 { return AlignCoords { c: [6, 26, 48, 70, 0, 0, 0], n: 4 }; }
+    if v == 16 { return AlignCoords { c: [6, 26, 50, 74, 0, 0, 0], n: 4 }; }
+    if v == 17 { return AlignCoords { c: [6, 30, 54, 78, 0, 0, 0], n: 4 }; }
+    if v == 18 { return AlignCoords { c: [6, 30, 56, 82, 0, 0, 0], n: 4 }; }
+    if v == 19 { return AlignCoords { c: [6, 30, 58, 86, 0, 0, 0], n: 4 }; }
+    if v == 20 { return AlignCoords { c: [6, 34, 62, 90, 0, 0, 0], n: 4 }; }
+    if v == 21 { return AlignCoords { c: [6, 28, 50, 72, 94, 0, 0], n: 5 }; }
+    if v == 22 { return AlignCoords { c: [6, 26, 50, 74, 98, 0, 0], n: 5 }; }
+    if v == 23 { return AlignCoords { c: [6, 30, 54, 78, 102, 0, 0], n: 5 }; }
+    if v == 24 { return AlignCoords { c: [6, 28, 54, 80, 106, 0, 0], n: 5 }; }
+    if v == 25 { return AlignCoords { c: [6, 32, 58, 84, 110, 0, 0], n: 5 }; }
+    if v == 26 { return AlignCoords { c: [6, 30, 58, 86, 114, 0, 0], n: 5 }; }
+    if v == 27 { return AlignCoords { c: [6, 34, 62, 90, 118, 0, 0], n: 5 }; }
+    if v == 28 { return AlignCoords { c: [6, 26, 50, 74, 98, 122, 0], n: 6 }; }
+    if v == 29 { return AlignCoords { c: [6, 30, 54, 78, 102, 126, 0], n: 6 }; }
+    if v == 30 { return AlignCoords { c: [6, 26, 52, 78, 104, 130, 0], n: 6 }; }
+    if v == 31 { return AlignCoords { c: [6, 30, 56, 82, 108, 134, 0], n: 6 }; }
+    if v == 32 { return AlignCoords { c: [6, 34, 60, 86, 112, 138, 0], n: 6 }; }
+    if v == 33 { return AlignCoords { c: [6, 30, 58, 86, 114, 142, 0], n: 6 }; }
+    if v == 34 { return AlignCoords { c: [6, 34, 62, 90, 118, 146, 0], n: 6 }; }
+    if v == 35 { return AlignCoords { c: [6, 30, 54, 78, 102, 126, 150], n: 7 }; }
+    if v == 36 { return AlignCoords { c: [6, 24, 50, 76, 102, 128, 154], n: 7 }; }
+    if v == 37 { return AlignCoords { c: [6, 28, 54, 80, 106, 132, 158], n: 7 }; }
+    if v == 38 { return AlignCoords { c: [6, 32, 58, 84, 110, 136, 162], n: 7 }; }
+    if v == 39 { return AlignCoords { c: [6, 26, 54, 82, 110, 138, 166], n: 7 }; }
+    AlignCoords { c: [6, 30, 58, 86, 114, 142, 170], n: 7 }
 }
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -466,14 +526,14 @@ pub fn generate(payload: &[u8]) -> Result<QrCode, &'static [u8]> {
         return Err(b"QR code payload cannot be empty");
     }
     let mut v: u8 = 1;
-    while v <= 10 {
+    while v <= 40 {
         if payload.len() <= ver_info(v).max_bytes {
             break;
         }
         v += 1;
     }
-    if v > 10 {
-        return Err(b"QR code payload exceeds Version 10 ECC-M limit (213 bytes)");
+    if v > 40 {
+        return Err(b"QR code payload exceeds Version 40 ECC-M limit (2331 bytes)");
     }
 
     let info = ver_info(v);

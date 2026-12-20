@@ -340,16 +340,25 @@ pub fn badge_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
 }
 
 fn kv_label_w(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, fs: i32) -> i32 {
-    let mut w: i32 = 0;
+    let gap = sz(l, 1600, 2000);
+    let mut max_kw: i32 = 0;
+    let mut max_vw: i32 = 0;
     let mut k = i;
     while k < j {
-        let lw = layout::text_w_l(l, cmds[k].arg(0), metrics::BOLD, fs, 0) + sz(l, 1600, 2000);
-        if lw > w { w = lw; }
+        let lw = layout::text_w_l(l, cmds[k].arg(0), metrics::BOLD, fs, 0) + gap;
+        if lw > max_kw { max_kw = lw; }
+        let vw = layout::text_w_l(l, cmds[k].arg(1), metrics::REG, fs, 0);
+        if vw > max_vw { max_vw = vw; }
         k += 1;
     }
     let lo = l.cw * 24 / 100;
-    let hi = l.cw * 45 / 100;
-    util::min_i(util::max_i(w, lo), util::max_i(hi, lo))
+    // When values are short (e.g. resume dates/locations), allow wider labels up to 68%
+    let hi = if max_vw <= l.cw * 32 / 100 {
+        util::min_i(l.cw * 68 / 100, util::max_i(l.cw - max_vw - sz(l, 400, 600), lo))
+    } else {
+        l.cw * 46 / 100
+    };
+    util::min_i(util::max_i(max_kw, lo), util::max_i(hi, lo))
 }
 
 pub fn kv_block(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
@@ -357,20 +366,23 @@ pub fn kv_block(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     let fs = sz(l, 950, 1300);
     let lh = fs * 135 / 100;
     let py = sz(l, 450, 600);
+    let gap = sz(l, 1400, 1800);
     space_before(l, sz(l, 400, 600));
     let lw = kv_label_w(l, cmds, i, j, fs);
+    let kw = util::max_i(lw - gap, 1000);
     let vw = util::max_i(l.cw - lw, 1000);
     let mut k = i;
     while k < j {
         let c = &cmds[k];
         l.cur_line = c.line;
+        let kh = layout::lines_h_l(l, c.arg(0), metrics::BOLD, fs, lh, kw);
         let vh = layout::lines_h_l(l, c.arg(1), metrics::REG, fs, lh, vw);
-        let rh = util::max_i(lh, vh) + 2 * py;
+        let rh = util::max_i(util::max_i(lh, kh), vh) + 2 * py;
         layout::need(l, rh);
         layout::mark_col(l);
         let (x, y) = (l.x0, l.y);
         let th = l.th;
-        layout::emit(l, model::text(x, y + py + layout::base_off(lh, fs), metrics::BOLD, fs, th.muted, c.arg(0)));
+        layout::draw_lines(l, c.arg(0), x, y + py, kw, metrics::BOLD, fs, lh, th.muted);
         layout::draw_lines(l, c.arg(1), x + lw, y + py, vw, metrics::REG, fs, lh, th.fg);
         layout::emit(l, model::line(x, y + rh, l.cw, 0, th.border, 50));
         let bg = layout::cur_bg(l);

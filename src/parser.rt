@@ -69,12 +69,18 @@ fn map_e2(b1: u8, b2: u8) -> u8 {
         if b2 == 0x94 { return 0x97; }
         if b2 == 0x98 { return 0x91; }
         if b2 == 0x99 { return 0x92; }
+        if b2 == 0x9A { return 0x82; } // ‚
         if b2 == 0x9C { return 0x93; }
         if b2 == 0x9D { return 0x94; }
+        if b2 == 0x9E { return 0x84; } // „
+        if b2 == 0xA0 { return 0x86; } // †
+        if b2 == 0xA1 { return 0x87; } // ‡
         if b2 == 0xA2 { return 0x95; }
         if b2 == 0xA6 { return 0x85; }
         if b2 == 0xAF { return 0xA0; } // U+202F NNBSP -> WinAnsi NBSP
         if b2 == 0xB0 { return 0x89; }
+        if b2 == 0xB9 { return 0x8B; } // ‹
+        if b2 == 0xBA { return 0x9B; } // ›
     }
     if b1 == 0x82 && b2 == 0xAC { return 0x80; }
     if b1 == 0x84 && b2 == 0xA2 { return 0x99; }
@@ -97,6 +103,22 @@ pub fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     if n == 2 && (c == 0xC2 || c == 0xC3) {
         let cp = ((c as u32 & 0x1F) << 6) | (s[i + 1] as u32 & 0x3F);
         out.push(if cp >= 0xA0 { cp as u8 } else { b'?' });
+    } else if n == 2 && c == 0xC5 {
+        let b1 = s[i + 1];
+        if b1 == 0x92 { out.push(0x8C); }      // Œ U+0152
+        else if b1 == 0x93 { out.push(0x9C); } // œ U+0153
+        else if b1 == 0xA0 { out.push(0x8A); } // Š U+0160
+        else if b1 == 0xA1 { out.push(0x9A); } // š U+0161
+        else if b1 == 0xB8 { out.push(0x9F); } // Ÿ U+0178
+        else if b1 == 0xBD { out.push(0x8E); } // Ž U+017D
+        else if b1 == 0xBE { out.push(0x9E); } // ž U+017E
+        else { out.push(b'?'); }
+    } else if n == 2 && c == 0xC6 && s[i + 1] == 0x92 {
+        out.push(0x83); // ƒ U+0192
+    } else if n == 2 && c == 0xCB && s[i + 1] == 0x86 {
+        out.push(0x88); // ˆ U+02C6
+    } else if n == 2 && c == 0xCB && s[i + 1] == 0x9C {
+        out.push(0x98); // ˜ U+02DC
     } else if n == 3 && c == 0xE2 && s[i + 1] == 0x86 && s[i + 2] == 0x92 {
         util::push(out, b"->");
     } else if n == 3 && c == 0xE2 {

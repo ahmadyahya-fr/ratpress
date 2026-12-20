@@ -199,6 +199,10 @@ fn handle_tool_call(
                     emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"invalid output_path (disallowed '-', NUL, or '..')\"}", true);
                     return;
                 }
+                if crate::sandbox::is_active() && !crate::sandbox::check_write(p) {
+                    emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"output_path blocked by --root sandbox\"}", true);
+                    return;
+                }
                 p
             }
             None => {
@@ -279,6 +283,14 @@ fn handle_tool_call(
                 *ret_bold = l.font_bold.take();
             }
             emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"invalid attach_xml path\"}", true);
+            return;
+        }
+        if attach_path.len() > 0 && crate::sandbox::is_active() && !crate::sandbox::check_read(attach_path) {
+            if use_retained {
+                *ret_reg = l.font_reg.take();
+                *ret_bold = l.font_bold.take();
+            }
+            emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"attach_xml blocked by --root sandbox\"}", true);
             return;
         }
         if attach_path.len() > 0 || facturx {
@@ -388,7 +400,7 @@ fn process_mcp_line(
     if method == b"initialize" {
         emit_rpc_result_raw(
             id_opt,
-            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.4.0\"}}",
+            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.5.0\"}}",
         );
         return;
     }
@@ -413,7 +425,7 @@ fn process_mcp_line(
     emit_rpc_error(id_opt, -32601, b"Method not found");
 }
 
-pub fn run_mcp(default_embed: &[u8], default_mode: u8) -> u8 {
+pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8]) -> u8 {
     if !hybrid::arena_init(16 * 1024 * 1024) {
         emit_rpc_error(None, -32000, b"cannot allocate MCP request arena");
         return 2;
@@ -428,6 +440,10 @@ pub fn run_mcp(default_embed: &[u8], default_mode: u8) -> u8 {
     if layout::apply_embed_font(&mut tmp_l, embed_init, b"") {
         ret_reg = tmp_l.font_reg.take();
         ret_bold = tmp_l.font_bold.take();
+    }
+    if root_dir.len() > 0 && !crate::sandbox::set_root(root_dir) {
+        os::write_stderr(b"error: invalid --root directory\n");
+        return 1;
     }
 
     let mut line_buf: Vec<u8> = Vec::with_capacity(65536);

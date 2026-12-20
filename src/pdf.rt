@@ -440,6 +440,62 @@ struct PreparedFont {
     flated: bool,
     first_char: usize,
     last_char: usize,
+    tounicode: Vec<u8>,
+    tounicode_flated: bool,
+}
+
+fn push_hex_u8(out: &mut Vec<u8>, v: u8) {
+    let hex = b"0123456789ABCDEF";
+    out.push(hex[(v >> 4) as usize]);
+    out.push(hex[(v & 0xF) as usize]);
+}
+
+fn push_hex_u16(out: &mut Vec<u8>, v: u16) {
+    push_hex_u8(out, (v >> 8) as u8);
+    push_hex_u8(out, (v & 0xFF) as u8);
+}
+
+fn build_tounicode_cmap(used: &[u8]) -> Vec<u8> {
+    let mut cm: Vec<u8> = Vec::with_capacity(384 + used.len() * 14);
+    push(&mut cm, b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+");
+    let mut idx: usize = 0;
+    while idx < used.len() {
+        let mut chunk = used.len() - idx;
+        if chunk > 100 { chunk = 100; }
+        util::push_uint(&mut cm, chunk as u64);
+        push(&mut cm, b" beginbfchar
+");
+        let mut k: usize = 0;
+        while k < chunk {
+            let b = used[idx + k];
+            let cp = ttf::winansi_to_unicode(b);
+            cm.push(b'<');
+            push_hex_u8(&mut cm, b);
+            push(&mut cm, b"> <");
+            push_hex_u16(&mut cm, cp);
+            push(&mut cm, b">
+");
+            k += 1;
+        }
+        push(&mut cm, b"endbfchar
+");
+        idx += chunk;
+    }
+    push(&mut cm, b"endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+");
+    cm
 }
 
 fn prepare_ttf(ctx: &mut FlateCtx, f: &TtfFont, seen: &[bool; 256], compress_mode: u8) -> PreparedFont {
@@ -458,15 +514,37 @@ fn prepare_ttf(ctx: &mut FlateCtx, f: &TtfFont, seen: &[bool; 256], compress_mod
             raw_bytes = util::to_vec(f.data.as_slice());
         }
     }
+    let raw_cm = build_tounicode_cmap(used.as_slice());
+    let mut cm_flated = false;
+    let cm_stream: Vec<u8> = if compress_mode != flate::MODE_FAST {
+        let c = flate::compress_with(ctx, raw_cm.as_slice(), compress_mode);
+        if c.len() + 22 < raw_cm.len() {
+            cm_flated = true;
+            c
+        } else {
+            raw_cm
+        }
+    } else {
+        raw_cm
+    };
     let raw_len = raw_bytes.len();
     if compress_mode == flate::MODE_FAST {
-        return PreparedFont { pdf_name: pdf_name, raw_len: raw_len, stream: raw_bytes, flated: false, first_char: first_c, last_char: last_c };
+        return PreparedFont {
+            pdf_name: pdf_name, raw_len: raw_len, stream: raw_bytes, flated: false,
+            first_char: first_c, last_char: last_c, tounicode: cm_stream, tounicode_flated: cm_flated,
+        };
     }
     let comp = flate::compress_with(ctx, raw_bytes.as_slice(), compress_mode);
     if comp.len() < raw_len {
-        PreparedFont { pdf_name: pdf_name, raw_len: raw_len, stream: comp, flated: true, first_char: first_c, last_char: last_c }
+        PreparedFont {
+            pdf_name: pdf_name, raw_len: raw_len, stream: comp, flated: true,
+            first_char: first_c, last_char: last_c, tounicode: cm_stream, tounicode_flated: cm_flated,
+        }
     } else {
-        PreparedFont { pdf_name: pdf_name, raw_len: raw_len, stream: raw_bytes, flated: false, first_char: first_c, last_char: last_c }
+        PreparedFont {
+            pdf_name: pdf_name, raw_len: raw_len, stream: raw_bytes, flated: false,
+            first_char: first_c, last_char: last_c, tounicode: cm_stream, tounicode_flated: cm_flated,
+        }
     }
 }
 
@@ -511,6 +589,8 @@ fn ttf_font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, f: &TtfFont
     util::push_uint(out, pf.last_char as u64);
     push(out, b" /Encoding /WinAnsiEncoding /FontDescriptor ");
     util::push_uint(out, desc_id as u64);
+    push(out, b" 0 R /ToUnicode ");
+    util::push_uint(out, (desc_id + 2) as u64);
     push(out, b" 0 R /Widths [");
     let mut c = pf.first_char;
     while c <= pf.last_char {
@@ -552,6 +632,16 @@ fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &T
     util::push_uint(out, pf.raw_len as u64);
     push(out, b" >>\nstream\n");
     push(out, pf.stream.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+    obj_start(out, offs, desc_id + 2);
+    push(out, b"<< ");
+    if pf.tounicode_flated {
+        push(out, b"/Filter /FlateDecode ");
+    }
+    push(out, b"/Length ");
+    util::push_uint(out, pf.tounicode.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, pf.tounicode.as_slice());
     push(out, b"\nendstream\nendobj\n");
 }
 
@@ -710,7 +800,7 @@ fn attach_objs(
 
     if meta_id != 0 {
         let mut xmp: Vec<u8> = Vec::with_capacity(2048);
-        push(&mut xmp, b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n<pdfaid:part>3</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n<pdf:Producer>ratpress v1.4 - pure Rattle</pdf:Producer>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:fx=\"urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#\">\n<fx:DocumentType>INVOICE</fx:DocumentType>\n<fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>\n<fx:Version>1.0</fx:Version>\n<fx:ConformanceLevel>");
+        push(&mut xmp, b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n<pdfaid:part>3</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n<dc:format>application/pdf</dc:format>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n<xmp:CreatorTool>ratpress</xmp:CreatorTool>\n<xmp:CreateDate>2026-01-01T00:00:00Z</xmp:CreateDate>\n<xmp:ModifyDate>2026-01-01T00:00:00Z</xmp:ModifyDate>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n<pdf:Producer>ratpress v1.5 - pure Rattle</pdf:Producer>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:fx=\"urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#\">\n<fx:DocumentType>INVOICE</fx:DocumentType>\n<fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>\n<fx:Version>1.0</fx:Version>\n<fx:ConformanceLevel>");
         push(&mut xmp, fx_level);
         push(&mut xmp, b"</fx:ConformanceLevel>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\" xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\" xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">\n<pdfaSchema:schema>Factur-X PDFA Extension Schema</pdfaSchema:schema>\n<pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>\n<pdfaSchema:prefix>fx</pdfaSchema:prefix>\n<pdfaSchema:property><rdf:Seq>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>DocumentFileName</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Name of the embedded XML invoice file</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>DocumentType</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>INVOICE</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>Version</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Factur-X version</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>ConformanceLevel</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Factur-X conformance level</pdfaProperty:description></rdf:li>\n</rdf:Seq></pdfaSchema:property>\n</rdf:li></rdf:Bag></pdfaExtension:schemas>\n</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"r\"?>");
         obj_start(out, offs, meta_id);
@@ -931,8 +1021,8 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
     let reg_desc: usize = info_id + 1;
     let has_reg = l.font_reg.is_some();
     let has_bold = l.font_bold.is_some();
-    let bold_desc: usize = reg_desc + if has_reg { 2 } else { 0 };
-    let mut next_id: usize = bold_desc + if has_bold { 2 } else { 0 };
+    let bold_desc: usize = reg_desc + if has_reg { 3 } else { 0 };
+    let mut next_id: usize = bold_desc + if has_bold { 3 } else { 0 };
 
     let mut img_ids: Vec<usize> = Vec::with_capacity(l.images.len());
     let mut smask_ids: Vec<usize> = Vec::with_capacity(l.images.len());
@@ -1037,7 +1127,11 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
         }
     }
     obj_start(&mut out, &mut offs, info_id);
-    push(&mut out, b"<< /Producer (ratpress v1.4 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
+    if has_attach && l.facturx {
+        push(&mut out, b"<< /Producer (ratpress v1.5 - pure Rattle) /Creator (ratpress) /CreationDate (D:20260101000000Z) /ModDate (D:20260101000000Z) >>\nendobj\n");
+    } else {
+        push(&mut out, b"<< /Producer (ratpress v1.5 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
+    }
 
     if let (Some(f), Some(pf)) = (&l.font_reg, &pref_reg) {
         ttf_desc_objs(&mut out, &mut offs, reg_desc, f, pf);

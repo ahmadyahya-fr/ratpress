@@ -401,9 +401,9 @@ def main():
         check(hist[0] > 5000 and hist[255] > 50000, "rasterized QR PDF has crisp black modules on white quiet zone")
     # Oversized QR payload (> 213 bytes) cleanly rejected
     qr_big = tmp / "qr_big.ratpress"
-    qr_big.write_text('doc\nqr "' + ('X' * 220) + '" 100\n')
+    qr_big.write_text('doc\nqr "' + ('X' * 2400) + '" 100\n')
     r = run_cli(["render", str(qr_big), "-o", str(tmp / "qr_big.pdf")])
-    check(r.returncode != 0, "QR payload > 213 bytes cleanly rejected")
+    check(r.returncode != 0, "QR payload > 2331 bytes cleanly rejected")
 
     print("== 5. Stdio MCP Server protocol + failure isolation + determinism")
     mcp_pdf_doc = tmp / "mcp_doc.pdf"

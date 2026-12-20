@@ -26,6 +26,12 @@ static A_START: PtrSlot;
 static A_END: PtrSlot;
 #[thread_local]
 static A_TOP: PtrSlot;
+#[thread_local]
+static ROOT_PTR: PtrSlot;
+#[thread_local]
+static ROOT_LEN: PtrSlot;
+#[thread_local]
+static ROOT_FD: PtrSlot;
 
 #[inline]
 unsafe fn zero_fast(p: *mut u8, n: usize) {
@@ -133,5 +139,48 @@ pub fn arena_exit() {
         if lo > 0 && hi > lo {
             zero_fast(top, hi - lo);
         }
+    }
+}
+
+pub fn root_set(src: &[u8], fd_plus_one: usize) -> bool {
+    if src.len() == 0 || fd_plus_one == 0 {
+        return false;
+    }
+    match PerThread.allocate(src.len(), 1) {
+        Ok(dst) => {
+            unsafe {
+                let mut i: usize = 0;
+                while i < src.len() {
+                    *dst.add(i) = src[i];
+                    i += 1;
+                }
+                store(&raw const ROOT_PTR.0 as *mut *mut u8, dst);
+                store(&raw const ROOT_LEN.0 as *mut *mut u8, with_addr(0 as *const u8, src.len()));
+                store(&raw const ROOT_FD.0 as *mut *mut u8, with_addr(0 as *const u8, fd_plus_one));
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn root_len() -> usize {
+    unsafe {
+        let p = load(&raw const ROOT_LEN.0 as *const *mut u8);
+        addr(p as *const u8)
+    }
+}
+
+pub fn root_fd_raw() -> usize {
+    unsafe {
+        let p = load(&raw const ROOT_FD.0 as *const *mut u8);
+        addr(p as *const u8)
+    }
+}
+
+pub fn root_byte(i: usize) -> u8 {
+    unsafe {
+        let p = load(&raw const ROOT_PTR.0 as *const *mut u8);
+        *p.add(i)
     }
 }

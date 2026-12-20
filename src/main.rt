@@ -27,6 +27,7 @@ mod invoice;
 mod img;
 mod qr;
 mod presets;
+mod sandbox;
 mod mcp;
 
 use crate::flate::FlateCtx;
@@ -89,6 +90,12 @@ pub fn read_file_path_only(path: &[u8]) -> Option<Vec<u8>> {
     if path.len() == 0 || path == b"-" || path_has_nul(path) {
         return None;
     }
+    if sandbox::is_active() {
+        let fd = sandbox::open_read_confined(path)?;
+        let res = read_fd_all(fd, 16 * 1024 * 1024);
+        os::close_fd(fd);
+        return res;
+    }
     let mut p = util::to_vec(path);
     p.push(0);
     let fd = os::open_read_cstr(p.as_slice());
@@ -102,6 +109,9 @@ pub fn read_file_path_only(path: &[u8]) -> Option<Vec<u8>> {
 
 pub fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     if path == b"-" {
+        if sandbox::is_active() {
+            return None;
+        }
         return read_fd_all(0, 16 * 1024 * 1024);
     }
     read_file_path_only(path)
@@ -119,7 +129,13 @@ fn build_tmp_path(path: &[u8], pid: u64, seq: u64) -> Vec<u8> {
 }
 
 pub fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+    if path.len() == 0 || path == b"-" || path_has_nul(path) {
+        return false;
+    }
     let pid = clock::now_ns();
+    if sandbox::is_active() {
+        return sandbox::write_atomic_confined(path, data, pid);
+    }
     let mut attempt: u64 = 0;
     let mut fd: isize = -1;
     let mut tmp: Vec<u8> = Vec::new();
@@ -397,6 +413,7 @@ struct CliArgs {
     profile: bool,
     attach_xml: Vec<u8>,
     facturx: bool,
+    root_dir: Vec<u8>,
 }
 
 fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
@@ -587,6 +604,10 @@ fn process_batch_line(
             return;
         }
     };
+    if sandbox::is_active() && !sandbox::check_write(dest) {
+        emit_batch_err(id_val, b"output path blocked by --root sandbox");
+        return;
+    }
 
     let req_locale = match json::obj_get(&req, b"locale") {
         Some(v) => match parse_locale_arg(v.text.as_slice()) {
@@ -626,7 +647,7 @@ fn process_batch_line(
                 cmds = presets::build(preset_name, dv, req_locale, &mut errs);
             }
             _ => match json::obj_get(&req, b"data_path") {
-                Some(dp) => match read_file(dp.text.as_slice()) {
+                Some(dp) => match read_file_path_only(dp.text.as_slice()) {
                     Some(raw) => match json::parse(raw.as_slice()) {
                         Some(dv) => cmds = presets::build(preset_name, &dv, req_locale, &mut errs),
                         None => { emit_batch_err(id_val, b"invalid JSON in data_path"); return; }
@@ -640,7 +661,7 @@ fn process_batch_line(
         let raw_src: Vec<u8> = match json::obj_get(&req, b"source") {
             Some(sv) => util::to_vec(sv.text.as_slice()),
             None => match json::obj_get(&req, b"input") {
-                Some(iv) => match read_file(iv.text.as_slice()) {
+                Some(iv) => match read_file_path_only(iv.text.as_slice()) {
                     Some(b) => b,
                     None => { emit_batch_err(id_val, b"cannot read input file"); return; }
                 },
@@ -741,6 +762,9 @@ fn cmd_batch(args: &CliArgs) -> u8 {
             ret_bold = tmp_l.font_bold.take();
         }
     }
+    if args.root_dir.len() > 0 && !sandbox::set_root(args.root_dir.as_slice()) {
+        return fail(b"invalid --root directory");
+    }
 
     // Retained stdin reader buffer & line buffer (allocated once in PerThread)
     let mut line_buf: Vec<u8> = Vec::with_capacity(65536);
@@ -798,7 +822,7 @@ fn cmd_batch(args: &CliArgs) -> u8 {
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice|report|resume|letter|proposal) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--attach-xml <file>] [--facturx] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast]\n  ratpress mcp [--embed-font <path|sans>] [--auto|--compact|--fast]\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--root <dir>] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice|report|resume|letter|proposal) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--attach-xml <file>] [--facturx] [--root <dir>] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--root <dir>]\n  ratpress mcp [--embed-font <path|sans>] [--auto|--compact|--fast] [--root <dir>]\n");
     2
 }
 
@@ -815,6 +839,7 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         profile: false,
         attach_xml: Vec::new(),
         facturx: false,
+        root_dir: Vec::new(),
     };
     let mut i: usize = 2;
     while i < argc {
@@ -861,6 +886,10 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         } else if a == b"--facturx" {
             res.facturx = true;
             i += 1;
+        } else if a == b"--root" {
+            if i + 1 >= argc { return None; }
+            res.root_dir = util::to_vec(os::argv_get(i + 1));
+            i += 2;
         } else if a == b"--deterministic" {
             // Deterministic mode is always on by default in v1.3
             i += 1;
@@ -891,7 +920,10 @@ fn main() -> u8 {
         return cmd_batch(&args);
     }
     if cmd == b"mcp" {
-        return mcp::run_mcp(args.embed_font.as_slice(), args.compress_mode);
+        return mcp::run_mcp(args.embed_font.as_slice(), args.compress_mode, args.root_dir.as_slice());
+    }
+    if args.root_dir.len() > 0 && !sandbox::set_root(args.root_dir.as_slice()) {
+        return fail(b"invalid --root directory");
     }
     if cmd == b"check" || cmd == b"lint" {
         if args.preset.len() > 0 {
