@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Build & Test (Linux x86_64)
+    runs-on: ubuntu-latest
+    env:
+      RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+      RATTLE_ROOT: /tmp/rattle-lang
+    steps:
+      - name: Checkout ratpress
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils qpdf python3-pil
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sparse-checkout anthropics/rattle
+        run: |
+          mkdir -p "$RATTLE_ROOT"
+          cd "$RATTLE_ROOT"
+          git init
+          git remote add origin https://github.com/anthropics/rattle.git
+          git config core.sparseCheckout true
+          cat > .git/info/sparse-checkout <<'EOF'
+          /rattle/
+          /antt/Cargo.toml
+          /antt/Cargo.lock
+          /antt/crates/
+          /antt/kernels/
+          /antt/tools/
+          EOF
+          git fetch --depth 1 --filter=blob:none origin "$RATTLE_COMMIT"
+          git checkout FETCH_HEAD
+
+      - name: Cache antt compiler binary
+        id: cache-antt
+        uses: actions/cache@v4
+        with:
+          path: /tmp/rattle-lang/antt/target/release/antt
+          key: antt-${{ runner.os }}-${{ env.RATTLE_COMMIT }}
+
+      - name: Build antt compiler
+        if: steps.cache-antt.outputs.cache-hit != 'true'
+        working-directory: /tmp/rattle-lang/antt
+        run: cargo build --release -p antt
+
+      - name: Cache Rattle stage0 build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/rattle-lang/stage0-work
+            /tmp/rattle-lang/antt-cache
+          key: stage0-${{ runner.os }}-${{ env.RATTLE_COMMIT }}-${{ hashFiles('sys/src/**', 'tools/build.sh') }}
+          restore-keys: |
+            stage0-${{ runner.os }}-${{ env.RATTLE_COMMIT }}-
+
+      - name: Build ratpress binary
+        env:
+          RATTLE: /tmp/rattle-lang/rattle
+          ANTT: /tmp/rattle-lang/antt/target/release/antt
+          WORK: /tmp/rattle-lang/stage0-work
+          ANTT_CACHE_DIR: /tmp/rattle-lang/antt-cache
+          JOBS: "4"
+          JOB_MEMORY: "3"
+        run: ./tools/build.sh
+
+      - name: Run v1 core test suite (test.sh)
+        run: ./tools/test.sh
+
+      - name: Run v1.4 test suite (test_v14.py)
+        run: python3 tools/test_v14.py
+
+      - name: Run v1.5 test suite (test_v15.py)
+        run: python3 tools/test_v15.py

@@ -1,5 +1,7 @@
 # ratpress v1.5.1
 
+[![CI](https://github.com/ahmadyahya-fr/ratpress/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmadyahya-fr/ratpress/actions/workflows/ci.yml)
+
 **PDF generation built for AI agents.**
 One standalone Linux x86_64 binary. No browser. No JavaScript runtime. Zero shared-library dependencies. Compact declarative templates, built-in layout validation, atomic PDF output, and embedded TrueType font compression — written in **100% pure Rattle** (`core` + `alloc`, zero `std`).
 
