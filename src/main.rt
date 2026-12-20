@@ -280,7 +280,7 @@ fn fail(msg: &[u8]) -> u8 {
     2
 }
 
-fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Vec<u8>, &'static [u8]> {
+fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>, data_out: &mut Option<json::JVal>) -> Result<Vec<u8>, &'static [u8]> {
     if data_path.len() == 0 {
         return Ok(util::to_vec(src));
     }
@@ -292,7 +292,9 @@ fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Ve
         Some(v) => v,
         None => return Err(b"invalid JSON in --data file"),
     };
-    Ok(json::expand(src, &val, errs))
+    let out = json::expand(src, &val, errs);
+    *data_out = Some(val);
+    Ok(out)
 }
 
 pub fn build_from_cmds(
@@ -732,6 +734,264 @@ pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
     }
 }
 
+struct XmlHit {
+    found: bool,
+    bad: bool,
+    text: Vec<u8>,
+    next: usize,
+}
+
+/// Decode the five predefined XML entities; anything else is kept as written.
+fn xml_unescape(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'&' {
+            let rest = &s[i..];
+            if rest.len() >= 5 && &rest[..5] == b"&amp;" { out.push(b'&'); i += 5; continue; }
+            if rest.len() >= 4 && &rest[..4] == b"&lt;" { out.push(b'<'); i += 4; continue; }
+            if rest.len() >= 4 && &rest[..4] == b"&gt;" { out.push(b'>'); i += 4; continue; }
+            if rest.len() >= 6 && &rest[..6] == b"&quot;" { out.push(b'"'); i += 6; continue; }
+            if rest.len() >= 6 && &rest[..6] == b"&apos;" { out.push(b'\''); i += 6; continue; }
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Find the next `<[prefix:]local>text</...>` element at or after `start` and return its
+/// trimmed text. With `direct_only`, only elements at nesting depth 0 relative to `start`
+/// are considered (children of the element whose body `xml` is). `bad` is set when the
+/// element holds something other than plain text.
+fn xml_next_text(xml: &[u8], local: &[u8], start: usize, direct_only: bool) -> XmlHit {
+    let mut depth: i64 = 0;
+    let mut i: usize = start;
+    while i < xml.len() {
+        if xml[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
+            match find_bytes(xml, b"-->", i + 4) {
+                Some(end) => { i = end + 3; continue; }
+                None => break,
+            }
+        }
+        if i + 9 <= xml.len() && &xml[i..i + 9] == b"<![CDATA[" {
+            match find_bytes(xml, b"]]>", i + 9) {
+                Some(end) => { i = end + 3; continue; }
+                None => break,
+            }
+        }
+        if i + 1 < xml.len() && xml[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
+            j += 1;
+        }
+        if j == name_start || j >= xml.len() {
+            i += 1;
+            continue;
+        }
+        let gt = match find_bytes(xml, b">", j) {
+            Some(g) => g,
+            None => break,
+        };
+        let self_closing = xml[gt - 1] == b'/';
+        if (is_xml_ws(xml[j]) || xml[j] == b'>' || xml[j] == b'/')
+            && matches_local_name(&xml[name_start..j], local)
+            && (!direct_only || depth == 0)
+        {
+            if self_closing {
+                return XmlHit { found: true, bad: false, text: Vec::new(), next: gt + 1 };
+            }
+            let lt = match find_bytes(xml, b"<", gt + 1) {
+                Some(p) => p,
+                None => return XmlHit { found: true, bad: true, text: Vec::new(), next: xml.len() },
+            };
+            if lt + 1 >= xml.len() || xml[lt + 1] != b'/' {
+                return XmlHit { found: true, bad: true, text: Vec::new(), next: lt };
+            }
+            return XmlHit { found: true, bad: false, text: xml_unescape(trim_xml_ws(&xml[gt + 1..lt])), next: lt };
+        }
+        if !self_closing {
+            depth += 1;
+        }
+        i = gt + 1;
+    }
+    XmlHit { found: false, bad: false, text: Vec::new(), next: xml.len() }
+}
+
+/// Body (between the start and end tags) of the first `<[prefix:]local ...>` element.
+fn xml_element_body<'a>(xml: &'a [u8], local: &[u8]) -> Option<&'a [u8]> {
+    let mut body_start: usize = 0;
+    let mut have_open = false;
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
+            match find_bytes(xml, b"-->", i + 4) {
+                Some(end) => { i = end + 3; continue; }
+                None => return None,
+            }
+        }
+        let closing = i + 1 < xml.len() && xml[i + 1] == b'/';
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let mut j = name_start;
+        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
+            j += 1;
+        }
+        if j > name_start && j < xml.len() && matches_local_name(&xml[name_start..j], local) {
+            if closing {
+                if have_open {
+                    return Some(&xml[body_start..i]);
+                }
+            } else if !have_open && (is_xml_ws(xml[j]) || xml[j] == b'>') {
+                if let Some(gt) = find_bytes(xml, b">", j) {
+                    if xml[gt - 1] != b'/' {
+                        have_open = true;
+                        body_start = gt + 1;
+                        i = gt + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_printable(msg: &mut Vec<u8>, s: &[u8]) {
+    let mut k: usize = 0;
+    while k < s.len() && k < 60 {
+        let c = s[k];
+        msg.push(if c >= 0x20 && c < 0x7F { c } else { b'?' });
+        k += 1;
+    }
+}
+
+fn push_facturx_field_mismatch(l: &mut L, what: &[u8], elem: &[u8], xml_val: &[u8], data_val: &[u8]) {
+    let mut msg: Vec<u8> = Vec::with_capacity(200);
+    push(&mut msg, b"Factur-X XML ");
+    push(&mut msg, what);
+    push(&mut msg, b" <");
+    push(&mut msg, elem);
+    push(&mut msg, b"> (");
+    push_printable(&mut msg, xml_val);
+    push(&mut msg, b") does not match the invoice data ");
+    push(&mut msg, what);
+    push(&mut msg, b" (");
+    push_printable(&mut msg, data_val);
+    push(&mut msg, b")");
+    l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg.as_slice()));
+}
+
+/// Factur-X consistency between the invoice JSON data and the attached CII XML:
+/// - invoice number: `<ID>` directly inside `<ExchangedDocument>` must equal the data's
+///   invoice number (invoice.number, invoice_number or number) exactly, after trimming;
+/// - currency: every `<InvoiceCurrencyCode>` must equal the data's `currency` as an ISO
+///   4217 code, compared case-insensitively.
+/// Each check applies only when the value is present on both sides. A disagreement is an
+/// error, so no PDF is written.
+pub fn facturx_data_cross_check(l: &mut L, data: &json::JVal) {
+    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
+        return;
+    }
+    let mut id_bad: Option<Vec<u8>> = None;
+    let mut cur_bad: Option<Vec<u8>> = None;
+    let want_id = invoice::data_invoice_number(data);
+    let want_cur = invoice::data_currency_iso(data);
+    if let Some(want) = want_id {
+        if let Some(body) = xml_element_body(l.attach_xml.as_slice(), b"ExchangedDocument") {
+            let hit = xml_next_text(body, b"ID", 0, true);
+            if hit.found && (hit.bad || hit.text.as_slice() != want) {
+                id_bad = Some(if hit.bad { util::to_vec(b"not plain text") } else { hit.text });
+            }
+        }
+    }
+    if let Some(want) = &want_cur {
+        let xml = l.attach_xml.as_slice();
+        let mut pos: usize = 0;
+        loop {
+            let hit = xml_next_text(xml, b"InvoiceCurrencyCode", pos, false);
+            if !hit.found {
+                break;
+            }
+            let mut same = !hit.bad && hit.text.len() == want.len();
+            let mut k: usize = 0;
+            while same && k < want.len() {
+                let c = hit.text[k];
+                let u = if c >= b'a' && c <= b'z' { c - 32 } else { c };
+                if u != want[k] { same = false; }
+                k += 1;
+            }
+            if !same {
+                cur_bad = Some(if hit.bad { util::to_vec(b"not plain text") } else { hit.text });
+                break;
+            }
+            pos = if hit.next > pos { hit.next } else { pos + 1 };
+        }
+    }
+    if let Some(got) = id_bad {
+        if let Some(want) = want_id {
+            push_facturx_field_mismatch(l, b"invoice number", b"ExchangedDocument/ID", got.as_slice(), want);
+        }
+    }
+    if let Some(got) = cur_bad {
+        if let Some(want) = &want_cur {
+            push_facturx_field_mismatch(l, b"currency", b"InvoiceCurrencyCode", got.as_slice(), want.as_slice());
+        }
+    }
+}
+
+/// Run every Factur-X cross-check that applies. `preset_total` is the Total (TTC) the
+/// invoice preset computed. For a custom template (`is_custom`) rendered with invoice-like
+/// `--data` (items, total / grand_total, invoice number or currency), the expected total is
+/// derived from the data with the invoice math rules instead. Non-invoice presets and
+/// documents without data are not checked.
+pub fn facturx_cross_check_all(l: &mut L, preset_total: Option<i64>, data: Option<&json::JVal>, is_custom: bool, is_invoice_preset: bool, locale: u8) {
+    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
+        return;
+    }
+    if is_invoice_preset {
+        facturx_cross_check(l, preset_total);
+        if let Some(d) = data {
+            facturx_data_cross_check(l, d);
+        }
+        return;
+    }
+    if !is_custom {
+        return;
+    }
+    let d = match data {
+        Some(d) => d,
+        None => return,
+    };
+    if !invoice::data_has_invoice_fields(d) {
+        return;
+    }
+    let mut errs: Vec<Issue> = Vec::new();
+    let expect = invoice::data_expected_total(d, locale, &mut errs);
+    let had_err = errs.len() > 0;
+    for e in errs {
+        l.issues.push(e);
+    }
+    if had_err {
+        return;
+    }
+    facturx_cross_check(l, expect);
+    facturx_data_cross_check(l, d);
+}
+
 pub fn apply_attach_xml(l: &mut L, path: &[u8], facturx: bool) -> bool {
     apply_attach_xml_checked(l, path, facturx).is_ok()
 }
@@ -785,7 +1045,8 @@ fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
             Some(s) => s,
             None => return fail(b"cannot read input file"),
         };
-        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs) {
+        let mut unused_data: Option<json::JVal> = None;
+        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs, &mut unused_data) {
             Ok(s) => s,
             Err(msg) => return fail(msg),
         };
@@ -814,6 +1075,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
     let mut inv_total: Option<i64> = None;
+    let mut data_val: Option<json::JVal> = None;
 
     if args.preset.len() > 0 {
         if !presets::is_valid_preset(args.preset.as_slice()) {
@@ -832,6 +1094,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             None => return fail(b"invalid JSON in --data file"),
         };
         cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, &mut errs, &mut inv_total);
+        data_val = Some(val);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {
             prof.read_us = (tr1 - tr0) / 1000;
@@ -842,7 +1105,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             Some(s) => s,
             None => return fail(b"cannot read input file"),
         };
-        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs) {
+        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs, &mut data_val) {
             Ok(s) => s,
             Err(msg) => return fail(msg),
         };
@@ -871,7 +1134,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             os::write_stderr(b"\n");
             return fail(msg);
         }
-        facturx_cross_check(&mut l, inv_total);
+        facturx_cross_check_all(&mut l, inv_total, data_val.as_ref(), args.preset.len() == 0, args.preset == b"invoice", args.locale);
     }
     let nerr = count_errors(&l.issues);
     if nerr > 0 {
@@ -1008,10 +1271,11 @@ fn process_batch_line(
                 None => { emit_batch_err(id_val, b"batch request requires 'preset', 'input', or 'source'"); return; }
             },
         };
+        let mut unused_batch_data: Option<json::JVal> = None;
         let src: Vec<u8> = match json::obj_get(&req, b"data") {
             Some(dv) if dv.kind == json::J_OBJ => json::expand(raw_src.as_slice(), dv, &mut errs),
             _ => match json::obj_get(&req, b"data_path") {
-                Some(dp) => match expand_data(raw_src.as_slice(), dp.text.as_slice(), &mut errs) {
+                Some(dp) => match expand_data(raw_src.as_slice(), dp.text.as_slice(), &mut errs, &mut unused_batch_data) {
                     Ok(s) => s,
                     Err(msg) => { emit_batch_err(id_val, msg); return; }
                 },

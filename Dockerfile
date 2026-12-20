@@ -12,7 +12,7 @@ ARG RATPRESS_VERSION=1.5.1
 # unverified binary; override with --build-arg RATPRESS_VERSION=... RATPRESS_SHA256=... if needed.
 ARG RATPRESS_SHA256=50453ae6ad1961f430c3a033dbaca19f05ac4f736fe42cbf9547c65d54b228fd
 WORKDIR /out
-RUN wget -q -O ratpress.zip "https://github.com/RNGLILO02/ratpress/releases/download/v${RATPRESS_VERSION}/ratpress-v${RATPRESS_VERSION}-linux-x86_64.zip" \
+RUN wget -q -O ratpress.zip "https://github.com/ahmadyahya-fr/ratpress/releases/download/v${RATPRESS_VERSION}/ratpress-v${RATPRESS_VERSION}-linux-x86_64.zip" \
  && echo "${RATPRESS_SHA256}  ratpress.zip" | sha256sum -c - \
  && unzip -q ratpress.zip ratpress 'fonts/*' \
  && rm ratpress.zip \

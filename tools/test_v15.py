@@ -9,6 +9,8 @@
 9. v1.5.1 audit fixes: 1-bit/sub-byte PNG, corrupt PNG/JPEG rejection + image fuzz (qpdf --check),
    long seller name footer wrapping (pdftotext -bbox), strict invoice math, Factur-X total
    cross-check, Dockerfile pin. Needs qpdf and Pillow. RATPRESS_IMGFUZZ_N sets the fuzz size (default 600).
+10. v1.5.1 polish: Factur-X invoice number + currency cross-check (CLI + MCP), the same checks for
+   custom templates rendered with --data, NOTICE attribution, MCP serverInfo.version, repo URLs.
 """
 import hashlib
 import json
@@ -337,7 +339,7 @@ try:
     r = run(["mcp", "--root", sand, "--embed-font", FONT_REG], stdin_bytes=mcp_in)
     check(r.returncode == 0, f"MCP --root exited 0 (rc={r.returncode})")
     resps = {json.loads(ln)["id"]: json.loads(ln) for ln in r.stdout.decode().splitlines() if ln.strip()}
-    check(resps[1]["result"]["serverInfo"]["version"] == "1.5.0", "MCP serverInfo version is 1.5.0")
+    check(resps[1]["result"]["serverInfo"]["version"] == "1.5.1", "MCP serverInfo version is 1.5.1")
     for bad_id, label in [
         (2, "absolute output escape"),
         (3, "../ output escape"),
@@ -1239,6 +1241,267 @@ try:
     check(re.search(r"^ARG RATPRESS_SHA256=[0-9a-f]{64}$", dockerfile, re.M) is not None
           and "v1.5.1" in sha_note and "SHA-256" in sha_note and "published" in sha_note,
           "Dockerfile documents that RATPRESS_SHA256 must be replaced with the v1.5.1 release zip SHA-256 once published")
+
+    print("== 10. v1.5.1 Polish: Factur-X Invoice Number & Currency, Custom Template Cross-Check, NOTICE, MCP Version")
+
+    def cii2(inv_id="AS-2026-0418", cur="EUR", grand="13680.00", due="13680.00", prefix=True):
+        """CII XML with an ExchangedDocument/ID and an InvoiceCurrencyCode; None leaves the element out."""
+        rsm, ram = ("rsm:", "ram:") if prefix else ("", "")
+        ns = (' xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
+              ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"') if prefix \
+            else ' xmlns="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
+        idx = f"<{ram}ID>{inv_id}</{ram}ID>" if inv_id is not None else ""
+        curx = f"<{ram}InvoiceCurrencyCode>{cur}</{ram}InvoiceCurrencyCode>" if cur is not None else ""
+        g = f"<{ram}GrandTotalAmount>{grand}</{ram}GrandTotalAmount>" if grand is not None else ""
+        d = f"<{ram}DuePayableAmount>{due}</{ram}DuePayableAmount>" if due is not None else ""
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                f'<{rsm}CrossIndustryInvoice{ns}>\n'
+                f'<{rsm}ExchangedDocumentContext><{ram}GuidelineSpecifiedDocumentContextParameter>'
+                f'<{ram}ID>urn:cen.eu:en16931:2017</{ram}ID></{ram}GuidelineSpecifiedDocumentContextParameter></{rsm}ExchangedDocumentContext>\n'
+                f'<{rsm}ExchangedDocument><{ram}IncludedNote><{ram}ID>NOTE-ID-NOT-THE-NUMBER</{ram}ID></{ram}IncludedNote>'
+                f'{idx}<{ram}TypeCode>380</{ram}TypeCode></{rsm}ExchangedDocument>\n'
+                f'<{rsm}SupplyChainTradeTransaction><{ram}ApplicableHeaderTradeSettlement>{curx}'
+                f'<{ram}SpecifiedTradeSettlementHeaderMonetarySummation>{g}{d}'
+                f'</{ram}SpecifiedTradeSettlementHeaderMonetarySummation>'
+                f'</{ram}ApplicableHeaderTradeSettlement></{rsm}SupplyChainTradeTransaction>\n'
+                f'</{rsm}CrossIndustryInvoice>\n')
+
+    def fx_errors(r):
+        try:
+            jf = json.loads(r.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            return None, ""
+        return jf.get("ok"), " | ".join(e.get("message", "") for e in jf.get("errors", []))
+
+    def expect_fx(r, pdf, want_ok, needle, desc):
+        if want_ok:
+            check(r.returncode == 0 and os.path.exists(pdf) and qpdf_ok(pdf),
+                  f"{desc}: exit 0, PDF written, qpdf --check clean (out={r.stdout.decode()[:160]!r})")
+        else:
+            okv, msgs = fx_errors(r)
+            check(r.returncode != 0 and okv is False and needle in msgs and not os.path.exists(pdf),
+                  f"{desc}: non-zero exit, error mentions '{needle}', no PDF written (rc={r.returncode}, msgs={msgs[:160]!r})")
+
+    # ---- 10a. --preset invoice: invoice number cross-check
+    num_cases = [
+        ("matching invoice number (invoice_number)", study_inv, cii2(), True),
+        ("matching invoice number with whitespace around the XML text", study_inv, cii2(inv_id="\n   AS-2026-0418  \n"), True),
+        ("matching invoice number without namespace prefixes", study_inv, cii2(prefix=False), True),
+        ("XML without ExchangedDocument/ID (nothing to compare)", study_inv, cii2(inv_id=None), True),
+        ("mismatched invoice number (AS-2026-0419)", study_inv, cii2(inv_id="AS-2026-0419"), False),
+        ("mismatched invoice number differing only by case", study_inv, cii2(inv_id="as-2026-0418"), False),
+        ("mismatched invoice number without namespace prefixes", study_inv, cii2(inv_id="OTHER-1", prefix=False), False),
+        ("empty XML ExchangedDocument/ID", study_inv, cii2(inv_id=""), False),
+    ]
+    inv_number_key = {k: v for k, v in study_inv.items() if k != "invoice_number"}
+    inv_number_key["number"] = "N-77"
+    num_cases += [
+        ("matching invoice number given as 'number'", inv_number_key, cii2(inv_id="N-77"), True),
+        ("mismatched invoice number given as 'number'", inv_number_key, cii2(inv_id="N-78"), False),
+    ]
+    inv_nested = {k: v for k, v in study_inv.items() if k != "invoice_number"}
+    inv_nested["invoice"] = {"number": "NEST-9"}
+    num_cases += [
+        ("matching invoice number given as invoice.number", inv_nested, cii2(inv_id="NEST-9"), True),
+        ("mismatched invoice number given as invoice.number", inv_nested, cii2(inv_id="NEST-8"), False),
+    ]
+    for desc, inv, xml_text, want_ok in num_cases:
+        r_n, n_pdf, _ = render_fx(xml_text, "fx_num", inv=inv)
+        expect_fx(r_n, n_pdf, want_ok, "invoice number", f"Factur-X {'accepted' if want_ok else 'rejected'} {desc}")
+        if want_ok and "given as 'number'" in desc and r_n.returncode == 0:
+            check("N-77" in subprocess.check_output(["pdftotext", n_pdf, "-"]).decode("utf-8"),
+                  "Invoice preset prints the invoice number given as 'number' (the value that is cross-checked)")
+
+    # ---- 10b. --preset invoice: currency cross-check
+    cur_cases = [
+        ("currency EUR vs <InvoiceCurrencyCode>EUR", inv_variant(currency="EUR"), cii2(cur="EUR"), True),
+        ("currency symbol \u20ac vs <InvoiceCurrencyCode>EUR", inv_variant(currency="\u20ac"), cii2(cur="EUR"), True),
+        ("currency eur (lower case) vs <InvoiceCurrencyCode> EUR (whitespace)", inv_variant(currency="eur"), cii2(cur=" EUR\n"), True),
+        ("currency EUR vs lower-case <InvoiceCurrencyCode>eur", inv_variant(currency="EUR"), cii2(cur="eur"), True),
+        ("currency symbol $ vs <InvoiceCurrencyCode>USD", inv_variant(currency="$"), cii2(cur="USD"), True),
+        ("currency symbol \u00a3 vs <InvoiceCurrencyCode>GBP", inv_variant(currency="\u00a3"), cii2(cur="GBP"), True),
+        ("currency EUR vs unprefixed <InvoiceCurrencyCode>EUR", inv_variant(currency="EUR"), cii2(cur="EUR", prefix=False), True),
+        ("XML without InvoiceCurrencyCode (nothing to compare)", inv_variant(currency="EUR"), cii2(cur=None), True),
+        ("currency EUR vs <InvoiceCurrencyCode>USD", inv_variant(currency="EUR"), cii2(cur="USD"), False),
+        ("currency symbol \u20ac vs <InvoiceCurrencyCode>USD", inv_variant(currency="\u20ac"), cii2(cur="USD"), False),
+        ("currency symbol $ vs <InvoiceCurrencyCode>EUR", inv_variant(currency="$"), cii2(cur="EUR"), False),
+        ("currency GBP vs unprefixed <InvoiceCurrencyCode>EUR", inv_variant(currency="GBP"), cii2(cur="EUR", prefix=False), False),
+    ]
+    for desc, inv, xml_text, want_ok in cur_cases:
+        r_c, c_pdf, _ = render_fx(xml_text, "fx_cur", inv=inv)
+        expect_fx(r_c, c_pdf, want_ok, "currency", f"Factur-X {'accepted' if want_ok else 'rejected'} {desc}")
+    for desc, xml_text, needle in [
+        ("invoice number mismatch", cii2(inv_id="WRONG-1"), "invoice number"),
+        ("currency mismatch", cii2(cur="USD"), "currency"),
+    ]:
+        r_k, k_pdf, k_xml = render_fx(xml_text, "fx_keep")
+        kept = os.path.join(tmp, "fx_keep_existing.pdf")
+        with open(kept, "wb") as f:
+            f.write(sentinel)
+        r_k2 = run(["render", "--preset", "invoice", "--data", os.path.join(tmp, "fx_keep.json"), "--embed-font", "sans", "--locale", "en",
+                    "--attach-xml", k_xml, "--facturx", kept])
+        with open(kept, "rb") as f:
+            check(r_k.returncode != 0 and r_k2.returncode != 0 and f.read() == sentinel,
+                  f"Factur-X {desc} leaves an existing target PDF untouched")
+
+    # ---- 10c. Custom template + --data + --facturx runs the same cross-check
+    ct_src = os.path.join(tmp, "custom_invoice.ratpress")
+    with open(ct_src, "w", encoding="utf-8") as f:
+        f.write('doc A4\nh1 "Invoice {{invoice_number}}"\np "Billed in {{currency}}"\n'
+                'table "Description|>Qty|>Unit Price"\n{{#each items}}\nrow "{{description}}|{{qty}}|{{unit_price}}"\n{{/each}}\n')
+    ct_plain = os.path.join(tmp, "custom_plain.ratpress")
+    with open(ct_plain, "w", encoding="utf-8") as f:
+        f.write('doc A4\nh1 "Statement"\np "Reference document"\n')
+
+    def render_custom(data, xml_text, name, src=ct_src, extra=()):
+        jp = os.path.join(tmp, name + ".json")
+        xp = os.path.join(tmp, name + ".xml")
+        pp = os.path.join(tmp, name + ".pdf")
+        if os.path.exists(pp):
+            os.remove(pp)
+        with open(jp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        with open(xp, "w", encoding="utf-8") as f:
+            f.write(xml_text)
+        r = run(["render", src, "--data", jp, "--locale", "en", "--attach-xml", xp, "--facturx"] + list(extra) + [pp])
+        return r, pp, jp, xp
+
+    ct_cases = [
+        ("valid match (items total 13680.00, number, currency)", study_inv, cii2(), ct_src, True, ""),
+        ("valid match with currency symbol \u20ac", inv_variant(currency="\u20ac"), cii2(), ct_src, True, ""),
+        ("valid match on a 10% discounted total (12312.00)", inv_variant(discount_pct=10), cii2(grand="12312.00", due="12312.00"), ct_src, True, ""),
+        ("valid match with items + agreeing explicit total", inv_variant(total="13680.00"), cii2(), ct_src, True, ""),
+        ("total mismatch (GrandTotalAmount 13680.01)", study_inv, cii2(grand="13680.01"), ct_src, False, "GrandTotalAmount"),
+        ("total mismatch (DuePayableAmount 9999.00)", study_inv, cii2(due="9999.00"), ct_src, False, "DuePayableAmount"),
+        ("undiscounted XML total on a discounted invoice", inv_variant(discount_pct=10), cii2(), ct_src, False, "GrandTotalAmount"),
+        ("invoice number mismatch", study_inv, cii2(inv_id="AS-2026-9999"), ct_src, False, "invoice number"),
+        ("currency mismatch (EUR vs USD)", study_inv, cii2(cur="USD"), ct_src, False, "currency"),
+        ("currency mismatch (\u20ac vs GBP)", inv_variant(currency="\u20ac"), cii2(cur="GBP"), ct_src, False, "currency"),
+        ("explicit total disagreeing with the items", inv_variant(total="13000.00"), cii2(grand="13000.00", due="13000.00"), ct_src, False, "computed from items"),
+        ("items that break the invoice math rules (missing qty)",
+         inv_variant(items=[{"description": "No quantity", "unit_price": 100}]), cii2(grand="120.00", due="120.00"), ct_plain, False, "invoice math rules"),
+        ("explicit total without items: match", {"total": "13680.00"}, cii2(), ct_plain, True, ""),
+        ("explicit grand_total without items: match (\u20ac13,680.00)", {"grand_total": "\u20ac13,680.00"}, cii2(), ct_plain, True, ""),
+        ("explicit numeric total without items: match", {"total": 13680}, cii2(), ct_plain, True, ""),
+        ("explicit total without items: mismatch", {"total": "13000.00"}, cii2(), ct_plain, False, "GrandTotalAmount"),
+        ("explicit grand_total without items: mismatch", {"grand_total": "1.00"}, cii2(), ct_plain, False, "GrandTotalAmount"),
+        ("only invoice_number in data: match", {"invoice_number": "AS-2026-0418"}, cii2(grand="1.00", due="1.00"), ct_plain, True, ""),
+        ("only invoice_number in data: mismatch", {"invoice_number": "AS-1"}, cii2(), ct_plain, False, "invoice number"),
+        ("only 'number' in data: mismatch", {"number": "AS-1"}, cii2(), ct_plain, False, "invoice number"),
+        ("only currency in data: match", {"currency": "eur"}, cii2(grand="1.00", due="1.00"), ct_plain, True, ""),
+        ("only currency in data: mismatch", {"currency": "USD"}, cii2(), ct_plain, False, "currency"),
+        ("non-invoice data (no invoice fields): no cross-check", {"title": "Statement", "author": "Ops"}, cii2(grand="1.00", due="2.00"), ct_plain, True, ""),
+    ]
+    for desc, data, xml_text, src, want_ok, needle in ct_cases:
+        r_ct, ct_pdf, _, ct_xml = render_custom(data, xml_text, "ct_case", src=src)
+        expect_fx(r_ct, ct_pdf, want_ok, needle, f"Custom template + --data + --facturx {'accepted' if want_ok else 'rejected'} {desc}")
+        if want_ok and r_ct.returncode == 0 and desc.startswith("valid match (items"):
+            ct_dir = os.path.join(tmp, "ct_ext")
+            shutil.rmtree(ct_dir, ignore_errors=True)
+            os.makedirs(ct_dir)
+            subprocess.run(["pdfdetach", "-saveall", "-o", ct_dir, ct_pdf], check=True)
+            with open(os.path.join(ct_dir, "factur-x.xml"), "rb") as fa, open(ct_xml, "rb") as fb:
+                check(fa.read() == fb.read(), "Custom template Factur-X PDF embeds the XML byte-for-byte")
+    for desc, xml_text in [
+        ("total mismatch", cii2(grand="1.00")),
+        ("invoice number mismatch", cii2(inv_id="NOPE")),
+        ("currency mismatch", cii2(cur="CHF")),
+    ]:
+        _, _, ct_jp, ct_xp = render_custom(study_inv, xml_text, "ct_keep")
+        kept = os.path.join(tmp, "ct_keep_existing.pdf")
+        with open(kept, "wb") as f:
+            f.write(sentinel)
+        r_ck = run(["render", ct_src, "--data", ct_jp, "--locale", "en", "--attach-xml", ct_xp, "--facturx", kept])
+        with open(kept, "rb") as f:
+            check(r_ck.returncode != 0 and f.read() == sentinel, f"Custom template Factur-X {desc} leaves an existing target PDF untouched")
+    # Without --facturx the attachment is a plain XML attachment: no cross-check.
+    with open(os.path.join(tmp, "ct_plain_attach.json"), "w", encoding="utf-8") as f:
+        json.dump(study_inv, f)
+    with open(os.path.join(tmp, "ct_plain_attach.xml"), "w", encoding="utf-8") as f:
+        f.write(cii2(inv_id="OTHER", cur="USD", grand="1.00"))
+    r_pa = run(["render", ct_src, "--data", os.path.join(tmp, "ct_plain_attach.json"), "--locale", "en",
+                "--attach-xml", os.path.join(tmp, "ct_plain_attach.xml"), os.path.join(tmp, "ct_plain_attach.pdf")])
+    check(r_pa.returncode == 0 and os.path.exists(os.path.join(tmp, "ct_plain_attach.pdf")),
+          "Custom template + --data + --attach-xml without --facturx is not cross-checked")
+    # Bundled example template + data still renders as Factur-X with a matching XML.
+    r_ex_fx, ex_fx_pdf, _, _ = render_custom(ex_inv, cii2(), "ct_example", src=os.path.join(ROOT, "examples", "invoice_template.ratpress"))
+    expect_fx(r_ex_fx, ex_fx_pdf, True, "", "examples/invoice_template.ratpress + atelier_solis.json + matching Factur-X XML accepted")
+    r_ex_bad, ex_bad_pdf, _, _ = render_custom(ex_inv, cii2(inv_id="AS-2026-0000"), "ct_example_bad", src=os.path.join(ROOT, "examples", "invoice_template.ratpress"))
+    expect_fx(r_ex_bad, ex_bad_pdf, False, "invoice number", "examples/invoice_template.ratpress + atelier_solis.json rejected on invoice.number mismatch")
+
+    # ---- 10d. MCP: render_preset + render_document run the same checks
+    mx = {}
+    for name, xml_text in [("ok", cii2()), ("num", cii2(inv_id="MCP-BAD")), ("cur", cii2(cur="USD")), ("tot", cii2(grand="5.00"))]:
+        mx[name] = os.path.join(tmp, f"mcp10_{name}.xml")
+        with open(mx[name], "w", encoding="utf-8") as f:
+            f.write(xml_text)
+    with open(ct_src, "r", encoding="utf-8") as f:
+        ct_source_text = f.read()
+
+    def mcp_call(i, tool, key, out_name, **more):
+        a = {"data": study_inv, "locale": "en", "output_path": os.path.join(tmp, out_name), "attach_xml": mx[key], "facturx": True}
+        a.update(more)
+        return {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": tool, "arguments": a}}
+
+    mcp10 = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        mcp_call(2, "render_preset", "ok", "m10_p_ok.pdf", preset="invoice"),
+        mcp_call(3, "render_preset", "num", "m10_p_num.pdf", preset="invoice"),
+        mcp_call(4, "render_preset", "cur", "m10_p_cur.pdf", preset="invoice"),
+        mcp_call(5, "render_document", "ok", "m10_d_ok.pdf", source=ct_source_text),
+        mcp_call(6, "render_document", "num", "m10_d_num.pdf", source=ct_source_text),
+        mcp_call(7, "render_document", "cur", "m10_d_cur.pdf", source=ct_source_text),
+        mcp_call(8, "render_document", "tot", "m10_d_tot.pdf", source=ct_source_text),
+        mcp_call(9, "render_document", "ok", "m10_d_after.pdf", source=ct_source_text),
+    ]
+    r_m10 = run(["mcp", "--embed-font", "sans"], stdin_bytes=("\n".join(json.dumps(q) for q in mcp10) + "\n").encode())
+    m10 = {json.loads(ln)["id"]: json.loads(ln) for ln in r_m10.stdout.decode().splitlines() if ln.strip()}
+    check(m10.get(1, {}).get("result", {}).get("serverInfo", {}).get("version") == "1.5.1", "MCP initialize reports serverInfo.version == \"1.5.1\"")
+
+    def m10_ok(i, out_name):
+        return m10.get(i, {}).get("result", {}).get("isError") is False and qpdf_ok(os.path.join(tmp, out_name))
+
+    def m10_bad(i, out_name, needle):
+        return (m10.get(i, {}).get("result", {}).get("isError") is True and needle in json.dumps(m10.get(i, {}))
+                and not os.path.exists(os.path.join(tmp, out_name)))
+
+    check(m10_ok(2, "m10_p_ok.pdf"), "MCP render_preset invoice + matching number/currency/total succeeds")
+    check(m10_bad(3, "m10_p_num.pdf", "invoice number"), "MCP render_preset invoice rejects an invoice number mismatch and writes no PDF")
+    check(m10_bad(4, "m10_p_cur.pdf", "currency"), "MCP render_preset invoice rejects a currency mismatch and writes no PDF")
+    check(m10_ok(5, "m10_d_ok.pdf"), "MCP render_document (custom source + data) + matching Factur-X XML succeeds")
+    check(m10_bad(6, "m10_d_num.pdf", "invoice number"), "MCP render_document (custom source + data) rejects an invoice number mismatch and writes no PDF")
+    check(m10_bad(7, "m10_d_cur.pdf", "currency"), "MCP render_document (custom source + data) rejects a currency mismatch and writes no PDF")
+    check(m10_bad(8, "m10_d_tot.pdf", "GrandTotalAmount"), "MCP render_document (custom source + data) rejects a total mismatch and writes no PDF")
+    check(m10_ok(9, "m10_d_after.pdf"), "MCP server keeps rendering correctly after rejected Factur-X requests")
+
+    # ---- 10e. NOTICE attribution, repo URLs, docs version sync
+    notice_path = os.path.join(ROOT, "NOTICE")
+    check(os.path.isfile(notice_path), "NOTICE file exists at the repository root")
+    notice = open(notice_path, "r", encoding="utf-8").read() if os.path.isfile(notice_path) else ""
+    check("Copyright 2026 Ahmad Yahya" in notice and "Apache License" in notice, "NOTICE attributes ratpress (Copyright 2026 Ahmad Yahya, Apache License 2.0)")
+    check("Copyright 2026 Anthropic PBC" in notice and "This product includes software developed at Anthropic PBC." in notice,
+          "NOTICE carries the Rattle attribution (Copyright 2026 Anthropic PBC)")
+    check("OpenSauceSans-Regular.ttf" in notice and "OpenSauceSans-Bold.ttf" in notice and "SIL Open Font License" in notice
+          and "fonts/OFL.txt" in notice, "NOTICE covers the bundled Open Sauce Sans fonts (SIL OFL 1.1, fonts/OFL.txt)")
+    tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, stdout=subprocess.PIPE).stdout.decode().split()
+    old_refs = []
+    for rel in tracked:
+        try:
+            with open(os.path.join(ROOT, rel), "r", encoding="utf-8") as f:
+                if ("RNGLILO" + "02/ratpress") in f.read():
+                    old_refs.append(rel)
+        except (UnicodeDecodeError, OSError):
+            pass
+    check(len(tracked) > 0 and old_refs == [], f"No tracked file still references the old repository URL (found={old_refs})")
+    readme = open(os.path.join(ROOT, "README.md"), "r", encoding="utf-8").read()
+    skill = open(os.path.join(ROOT, "SKILL.md"), "r", encoding="utf-8").read()
+    check("github.com/ahmadyahya-fr/ratpress" in dockerfile and "github.com/ahmadyahya-fr/ratpress" in readme,
+          "Dockerfile and README point at github.com/ahmadyahya-fr/ratpress")
+    check(readme.startswith("# ratpress v1.5.1") and "ratpress:1.5.1" in readme and "ratpress:1.5.0" not in readme
+          and "planned for v1.3" not in readme and "NOTICE" in readme,
+          "README is synced to v1.5.1 (header, Docker tags, no stale v1.3 note, NOTICE mentioned)")
+    check("ratpress v1.5.1" in skill and "v1.2" not in skill and all(w in skill for w in ("proposal", "Factur-X", "--root", "mcp", "Docker")),
+          "SKILL.md is synced to v1.5.1 (presets, Factur-X, --root, MCP, Docker)")
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

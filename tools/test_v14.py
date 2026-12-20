@@ -322,7 +322,7 @@ def main():
         ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">\n'
         '  <rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
         '<ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\n'
-        '  <rsm:ExchangedDocument><ram:ID>INV-2026-0042</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>\n'
+        '  <rsm:ExchangedDocument><ram:ID>AS-2026-0418</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>\n'
         '  <rsm:SupplyChainTradeTransaction>'
         '<ram:ApplicableHeaderTradeSettlement>'
         '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>'

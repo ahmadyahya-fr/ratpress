@@ -2,8 +2,9 @@
 """Reproducible benchmark for ratpress (zero third-party dependencies).
 
 Measures median/min/p95 wall time (ms), output PDF size (bytes), and peak RSS
-memory (KB via Linux os.wait4 ru_maxrss) for Base-14 and --embed-font sans on
-examples/invoice_template.ratpress + examples/atelier_solis.json.
+memory (KB via Linux os.wait4 ru_maxrss) on examples/atelier_solis.json for:
+  - the custom template examples/invoice_template.ratpress (Base-14 and --embed-font sans)
+  - the built-in --preset invoice (Base-14, --embed-font sans, and --embed-font sans --fast)
 
 Optionally benchmarks headless Chromium or WeasyPrint on a minimal HTML
 equivalent if installed on the machine.
@@ -90,23 +91,46 @@ def main():
     print(f"ratpress benchmark — {platform.system()} {platform.machine()}, Python {platform.python_version()}")
     print(f"binary:   {ratpress} ({os.path.getsize(ratpress):,} bytes)")
     print(f"template: examples/invoice_template.ratpress + examples/atelier_solis.json")
+    print(f"preset:   --preset invoice + examples/atelier_solis.json")
     print(f"runs:     {args.runs} timed runs (+1 warmup) per mode\n")
 
     results = []
     with tempfile.TemporaryDirectory(prefix="ratpress-bench-") as td:
         out_b14 = os.path.join(td, "invoice_base14.pdf")
         out_ttf = os.path.join(td, "invoice_embed_sans.pdf")
+        out_p_b14 = os.path.join(td, "preset_invoice_base14.pdf")
+        out_p_ttf = os.path.join(td, "preset_invoice_embed_sans.pdf")
+        out_p_fast = os.path.join(td, "preset_invoice_embed_sans_fast.pdf")
 
         results.append(bench_cmd(
-            "ratpress (Base-14)",
+            "template (Base-14)",
             [ratpress, "render", tpl, "--data", data, out_b14],
             out_b14,
             args.runs,
         ))
         results.append(bench_cmd(
-            "ratpress (--embed-font sans)",
+            "template (--embed-font sans)",
             [ratpress, "render", tpl, "--data", data, "--embed-font", "sans", "--verify-totals", out_ttf],
             out_ttf,
+            args.runs,
+        ))
+        preset = [ratpress, "render", "--preset", "invoice", "--data", data]
+        results.append(bench_cmd(
+            "--preset invoice (Base-14)",
+            preset + [out_p_b14],
+            out_p_b14,
+            args.runs,
+        ))
+        results.append(bench_cmd(
+            "--preset invoice (--embed-font sans)",
+            preset + ["--embed-font", "sans", out_p_ttf],
+            out_p_ttf,
+            args.runs,
+        ))
+        results.append(bench_cmd(
+            "--preset invoice (--embed-font sans --fast)",
+            preset + ["--embed-font", "sans", "--fast", out_p_fast],
+            out_p_fast,
             args.runs,
         ))
 
@@ -144,13 +168,13 @@ def main():
             else:
                 print("[skip] weasyprint not installed")
 
-    hdr = f"{'Mode':<30} {'PDF (bytes)':>12} {'Median (ms)':>12} {'Min (ms)':>10} {'p95 (ms)':>10} {'Peak RSS':>12}"
+    hdr = f"{'Mode':<44} {'PDF (bytes)':>12} {'Median (ms)':>12} {'Min (ms)':>10} {'p95 (ms)':>10} {'Peak RSS':>12}"
     print(hdr)
     print("-" * len(hdr))
     for r in results:
         rss_mb = r["peak_rss_kb"] / 1024.0
         print(
-            f"{r['label']:<30} {r['pdf_bytes']:>12,} {r['median_ms']:>12.2f} "
+            f"{r['label']:<44} {r['pdf_bytes']:>12,} {r['median_ms']:>12.2f} "
             f"{r['min_ms']:>10.2f} {r['p95_ms']:>10.2f} {r['peak_rss_kb']:>7,} KB ({rss_mb:.1f} MiB)"
         )
 

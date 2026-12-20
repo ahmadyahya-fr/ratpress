@@ -307,7 +307,12 @@ fn handle_tool_call(
                 emit_tool_result(id_opt, err_buf.as_slice(), true);
                 return;
             }
-            crate::facturx_cross_check(&mut l, inv_total);
+            let fx_data = match json::obj_get(tool_args, b"data") {
+                Some(dv) if dv.kind == json::J_OBJ => Some(dv),
+                _ => None,
+            };
+            let fx_invoice_preset = is_render_preset && opt_str(tool_args, b"preset") == Some(b"invoice".as_slice());
+            crate::facturx_cross_check_all(&mut l, inv_total, fx_data, is_render_doc, fx_invoice_preset, locale);
         }
     }
 
@@ -402,7 +407,7 @@ fn process_mcp_line(
     if method == b"initialize" {
         emit_rpc_result_raw(
             id_opt,
-            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.5.0\"}}",
+            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.5.1\"}}",
         );
         return;
     }

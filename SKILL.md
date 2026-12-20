@@ -1,21 +1,97 @@
 ---
 name: ratpress
-description: Create polished PDF documents (A4/letter reports, invoices, briefs, memos) and 16:9 slide decks (pitch decks, board updates) from a compact declarative `.ratpress` text file, with opt-in embedded TrueType fonts, JSON template compilation (`--data`), and a deterministic layout linter that reports overflow, overlap, margin, contrast, orphan and truncation defects as JSON. Use whenever the user wants a PDF report, invoice, executive brief, one-pager, slide deck or presentation rendered to PDF.
+description: Create polished PDF documents (invoices, reports, resumes, letters, proposals, briefs, memos) and 16:9 slide decks from structured JSON presets or a compact declarative `.ratpress` text file. Supports Factur-X / PDF/A-3b e-invoices with strict XML cross-validation, embedded TrueType fonts, JPEG/PNG images, vector QR codes, JSON templates (`--data`), a `--root` filesystem sandbox, a stdio MCP server, and a deterministic layout linter that reports overflow, overlap, margin, contrast, orphan and truncation defects as JSON. Use whenever the user wants a PDF invoice, Factur-X e-invoice, report, resume, letter, proposal, one-pager, slide deck or presentation rendered to PDF.
 ---
 
-# ratpress v1.2: agent-first PDF & slide deck engine
+# ratpress v1.5.1: agent-first PDF & slide deck engine
 
-`ratpress` turns a small line-based `.ratpress` file into a self-contained PDF 1.4. It is a standalone single Linux x86_64 binary (`./ratpress` in release archives or `./bin/ratpress` when built from source — 100% pure Rattle, zero shared-library or browser/runtime dependencies). Default Base-14 Helvetica PDFs are ~10 KB (~5 ms); opt-in TrueType font embedding (`font sans` / `--embed-font sans`) uses the bundled OFL Open Sauce Sans fonts in `./fonts/` with pure-Rattle glyph subsetting + FlateDecode compression (~23 KB PDFs). `ratpress render` writes atomically and never creates or overwrites a PDF when validation fails.
+`ratpress` turns structured JSON (built-in presets) or a small line-based `.ratpress` file into a self-contained PDF. It is a single static Linux x86_64 binary (`./ratpress` in release archives, `./bin/ratpress` when built from source — 100% pure Rattle, static-PIE, zero shared-library, browser or runtime dependencies). On macOS and Windows, run the same binary through the `FROM scratch` Docker image (see "Install & run"). Default Base-14 Helvetica PDFs are ~10 KB (~5 ms); `font sans` / `--embed-font sans` embeds a subset of the bundled OFL Open Sauce Sans fonts in `./fonts/` (~23 KB PDFs). `ratpress render` validates everything first, writes atomically, and never creates or overwrites a PDF when validation fails.
 
-## Workflow
+## Pick a path
 
-1. Run `ratpress spec` once to get the full language reference (~950 tokens).
+| Goal | Command |
+|---|---|
+| Standard business document from JSON | `ratpress render --preset invoice\|report\|resume\|letter\|proposal --data data.json --embed-font sans out.pdf` |
+| Custom layout or slide deck | Write `name.ratpress`, then `ratpress check` and `ratpress render` (workflow below) |
+| Recurring document from one template | `ratpress render template.ratpress --data data.json out.pdf` |
+| Factur-X e-invoice (PDF/A-3b) | Add `--attach-xml invoice.xml --facturx` to an invoice render |
+| Many documents in one process | `ratpress batch` (NDJSON requests on stdin) or `ratpress mcp` |
+
+## Presets (`--preset <name> --data data.json`)
+
+No markup needed: pass JSON and get a finished document. `ratpress mcp` → `list_presets` returns the catalog.
+
+| Preset | Use for | Main JSON fields |
+|---|---|---|
+| `invoice` | Invoices and credit notes | `invoice_number` (or `invoice.number` / `number`), `currency`, `issued`, `due`, `terms`, `from` / `issuer.{name,legal}`, `to` / `client.{name,contact,address,tax_id}`, `items[].{description,qty,unit_price,vat_rate,discount_pct,total}`, `vat_rate` / `tax_pct`, `discount_pct`, `payment.{bank,iban,bic,reference,note}`, `logo`, `qr`, `kind: "credit_note"` |
+| `report` | Executive / technical reports | `title`, `subtitle`, `author`, `date`, `summary`, `kpis[]`, `sections[].{heading,body,bullets[],callout,table}`, `logo`, `qr` |
+| `resume` | CVs | `name`, `role`, `contact.{...}`, `summary`, `experience[]`, `projects[]`, `education[]`, `skills[]`, `photo`, `qr` |
+| `letter` | Formal letters | `sender`, `recipient`, `place`, `date`, `subject`, `reference`, `salutation`, `paragraphs[]`, `closing`, `signature_name` |
+| `proposal` | Client proposals / SOWs | `title`, `client`, `prepared_by`, `executive_summary`, `objectives[]`, `deliverables[]`, `timeline[]`, `investment_summary`, `next_steps[]` |
+
+### Strict invoice math
+
+The `invoice` preset computes every amount itself in integer cents (half-away-from-zero rounding, 0-cent tolerance): line totals (`qty * unit_price`), line and invoice `discount_pct`, VAT per rate, and the Total TTC. It refuses to render (exit 1, `math_mismatch`) when:
+
+- an item has no `qty`, or an invalid / ambiguous `qty` or `unit_price` (pass `--locale fr` or `--locale en` for amounts like `1.234`);
+- a supplied `items[].total`, `totals.ht`, `totals.vat` or `totals.ttc` disagrees with the computed value;
+- `items` is empty, currencies are mixed, a `discount_pct` is outside 0–100, or the ambiguous `discount` field is used.
+
+If no VAT rate is given (`vat_rate` / `tax_pct`, or per item), 20% is applied; pass `"vat_rate": "0"` for no VAT.
+
+## Factur-X / PDF/A-3b (`--attach-xml <file> --facturx`)
+
+```bash
+ratpress render --preset invoice --data invoice.json --attach-xml factur-x.xml --facturx invoice.pdf
+```
+
+Embeds the XML as `factur-x.xml` in a PDF/A-3b file (embedded fonts with `/ToUnicode`, XMP metadata, output intent). `--facturx` turns on `--embed-font sans` when no font is given. Before anything is written, ratpress checks:
+
+1. **CII structure** — the root element is `CrossIndustryInvoice` in the UN/CEFACT CII namespace, with `ExchangedDocumentContext`, `ExchangedDocument`, `SupplyChainTradeTransaction`, `ApplicableHeaderTradeSettlement`, and a `GrandTotalAmount` or `DuePayableAmount`.
+2. **Totals** — every `GrandTotalAmount` and `DuePayableAmount` equals the invoice's Total TTC to the cent.
+3. **Invoice number** — `<ID>` directly inside `<ExchangedDocument>` equals the data's `invoice.number` / `invoice_number` / `number` exactly (after trimming).
+4. **Currency** — `<InvoiceCurrencyCode>` equals the data's `currency` as an ISO code, case-insensitively (`€` → `EUR`, `$` → `USD`, `£` → `GBP`).
+
+Checks 3 and 4 run only when the value is present on both sides. Element names match with any namespace prefix or none. On a failure the command exits non-zero (2 for an unreadable or structurally invalid XML, 1 for a total / number / currency mismatch) with the reason in `errors`, writes no PDF, and leaves an existing output file untouched.
+
+**Custom templates are checked too.** With `ratpress render template.ratpress --data data.json --attach-xml x.xml --facturx` (or MCP `render_document` with `data`), checks 2–4 run when the data has an `items` array, `total` / `grand_total`, an invoice number, or `currency`. With `items`, the expected total is computed by the invoice math rules above (so the items must follow the invoice item shape, and an explicit `total` must agree with them); with `total` / `grand_total` and no `items`, that value is compared directly. Data without any of these fields is not cross-checked.
+
+## `.ratpress` workflow
+
+1. Run `ratpress spec` once to get the language reference (~950 tokens).
 2. Write `name.ratpress` (or a reusable template with `{{key}}` and `{{#each items}}...{{/each}}`).
 3. Run `ratpress check name.ratpress [--data data.json] [--embed-font sans] [--verify-totals]`. Fix every entry in `errors` at the `line` it names until `"ok":true`.
-4. Run `ratpress render name.ratpress [--data data.json] [--embed-font sans] [--verify-totals] name.pdf`.
+4. Run `ratpress render name.ratpress [--data data.json] [--embed-font sans] [--verify-totals] name.pdf` (`-o name.pdf` also works).
 5. Optional: run `pdftoppm -png -r 150 name.pdf preview` and inspect the pages.
 
-Exit codes are `0` when there are no errors, `1` when there are lint or syntax errors, and `2` for usage or I/O failures.
+Exit codes are `0` when there are no errors, `1` when there are lint, syntax, math or Factur-X cross-check errors, and `2` for usage or I/O failures (including an invalid Factur-X XML file). Size/speed modes: `--auto` (default), `--compact`, `--fast`.
+
+## Sandbox (`--root <dir>`)
+
+`--root <dir>` (on `render`, `check`, `batch`, `mcp`) confines every path a document or request names — input, `--data`, images, `--attach-xml`, output — to that directory. Absolute paths outside it, `..`, symlinks, FIFOs and devices are refused. Always pass it when rendering untrusted input or running a server.
+
+## MCP server & batch mode
+
+`ratpress mcp [--root <dir>] [--embed-font sans]` is a stdio JSON-RPC 2.0 MCP server (`serverInfo.version` `1.5.1`) with four tools:
+
+| Tool | Purpose |
+|---|---|
+| `render_document` | `.ratpress` `source` (+ optional `data`) → PDF at `output_path`. |
+| `render_preset` | `preset` + `data` → PDF at `output_path`. |
+| `validate_document` | Dry-run lint of `source` or `preset` + `data`; writes nothing. |
+| `list_presets` | Preset catalog. |
+
+Render tools accept `embed_font`, `locale`, `verify_totals`, `mode`, `attach_xml` and `facturx`, and apply the same Factur-X checks as the CLI. `ratpress batch` reads one JSON request per line (`preset` + `data`, or `input` / `source`, plus `output`) and prints one JSON result per line.
+
+## Images & QR codes
+
+- `image "logo.png" [width_pt] [left|center|right]` — PNG (grayscale, RGB, RGBA, palette; 1–8 bit) and JPEG (baseline and progressive, gray / YCbCr / CMYK). Files are fully validated (signatures, chunk CRCs, sizes, decoded-size budget); a corrupt or truncated image is an error and no PDF is written.
+- `qr "payload" [size_pt] [left|center|right]` — vector QR code, versions 1–40, ECC level M (up to 2,331 bytes).
+
+## Install & run
+
+- **Linux x86_64:** unzip the release from `https://github.com/ahmadyahya-fr/ratpress/releases` and run `./ratpress`. Check it is static with `readelf -d ./ratpress` (no `NEEDED` entries).
+- **macOS / Windows / other:** `git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress && docker build --platform linux/amd64 -t ratpress:1.5.1 .`, then `docker run --rm --platform linux/amd64 -v "$PWD:/work" ratpress:1.5.1 render ... -o /work/out.pdf`.
 
 ## Elements at a glance
 
@@ -34,6 +110,7 @@ Exit codes are `0` when there are no errors, `1` when there are lint or syntax e
 | `table "A\|>B"` + `row "a\|b"` | Header fill (`>` forces right-align), zebra rows, wrapped cells, numeric right-alignment, repeated headers. |
 | `subtotal` / `total` | Summary rows under a table: `subtotal "VAT|€2,280"`, `subtotal auto "Subtotal"`, `total "Total Due|€13,680"`. |
 | `callout "Title" "Body"` | Tinted card with a left accent bar. |
+| `image "f.png" [w] [align]` · `qr "payload" [size] [align]` | Embedded PNG/JPEG image, or a vector QR code. |
 | `columns [2-4]` / `col` / `endcolumns` | Side-by-side flows (nesting disallowed). |
 | `divider` · `spacer 24` | Thin rule, or vertical space in pt. |
 | `box x= y= w= h= "Text"` | Absolutely positioned card (pt from top-left). |
@@ -60,5 +137,5 @@ ratpress render examples/invoice_template.ratpress --data examples/atelier_solis
 | `contrast` | WCAG 2.1 ratio < 4.5:1 (or < 3:1 for >=18pt). Darken/lighten fg or bg. |
 | `orphan` (warning) | Heading sits at page bottom with nothing below it. |
 | `wrap_truncated` (warning) | A single text block exceeded 2,001 wrapped lines. Split into paragraphs. |
-| `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. |
-| `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, or unterminated quote. |
+| `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. Also: invoice preset arithmetic errors, and a Factur-X XML total that differs from the invoice total. |
+| `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, unterminated quote, an unreadable or corrupt image, or a Factur-X invoice number / currency that differs from the invoice data. |

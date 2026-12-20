@@ -207,7 +207,8 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
 
     let issuer_name = str_or(root, b"issuer.name", b"from", b"Issuer");
     let issuer_legal = str_at(root, b"issuer.legal");
-    let inv_num = str_or(root, b"invoice.number", b"invoice_number", b"INV-0001");
+    let inv_num_main = str_or(root, b"invoice.number", b"invoice_number", b"");
+    let inv_num = if inv_num_main.len() > 0 { inv_num_main } else { str_or(root, b"number", b"number", b"INV-0001") };
     let inv_kind = str_or(root, b"invoice.kind", b"kind", b"invoice");
     let is_credit = inv_kind == b"credit_note" || inv_kind == b"avoir" || inv_kind == b"credit";
 
@@ -538,4 +539,118 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
     }
 
     cmds
+}
+
+fn data_scalar<'a>(root: &'a JVal, path: &[u8]) -> Option<&'a [u8]> {
+    match json::lookup(root, path) {
+        Some(v) if v.kind == json::J_STR || v.kind == json::J_NUM => {
+            let t = util::trim(v.text.as_slice());
+            if t.len() > 0 { Some(t) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Invoice number carried by invoice JSON data (raw UTF-8, trimmed), if any.
+pub fn data_invoice_number(root: &JVal) -> Option<&[u8]> {
+    if let Some(v) = data_scalar(root, b"invoice.number") { return Some(v); }
+    if let Some(v) = data_scalar(root, b"invoice_number") { return Some(v); }
+    data_scalar(root, b"number")
+}
+
+/// Currency carried by invoice JSON data, normalised to an upper-case ISO 4217 code
+/// (the symbols for EUR, USD and GBP are mapped to their codes).
+pub fn data_currency_iso(root: &JVal) -> Option<Vec<u8>> {
+    let raw = match data_scalar(root, b"currency") {
+        Some(v) => v,
+        None => return None,
+    };
+    if raw == b"\xE2\x82\xAC" { return Some(util::to_vec(b"EUR")); }
+    if raw == b"$" { return Some(util::to_vec(b"USD")); }
+    if raw == b"\xC2\xA3" { return Some(util::to_vec(b"GBP")); }
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    for &c in raw.iter() {
+        out.push(if c >= b'a' && c <= b'z' { c - 32 } else { c });
+    }
+    Some(out)
+}
+
+/// True when `--data` JSON given to a custom template looks like invoice data.
+pub fn data_has_invoice_fields(root: &JVal) -> bool {
+    if root.kind != json::J_OBJ { return false; }
+    let has_items = match json::lookup(root, b"items") {
+        Some(v) => v.kind == json::J_ARR,
+        None => false,
+    };
+    has_items
+        || data_scalar(root, b"total").is_some()
+        || data_scalar(root, b"grand_total").is_some()
+        || data_invoice_number(root).is_some()
+        || data_scalar(root, b"currency").is_some()
+}
+
+/// Expected Total (TTC) in cents for invoice data rendered through a custom template, for
+/// the Factur-X cross-check. With an `items` array the total is computed by the same
+/// arithmetic as the invoice preset (and an explicit `total` / `grand_total` must agree with
+/// it); without items an explicit `total` / `grand_total` is used as is. Returns None when
+/// the data carries no total, or after pushing an error to `errs`.
+pub fn data_expected_total(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Option<i64> {
+    let has_items = match json::lookup(root, b"items") {
+        Some(v) => v.kind == json::J_ARR,
+        None => false,
+    };
+    let explicit_raw = match data_scalar(root, b"total") {
+        Some(v) => Some(v),
+        None => data_scalar(root, b"grand_total"),
+    };
+    let loc_s = str_at(root, b"locale");
+    let locale: u8 = if cli_locale != 0 {
+        cli_locale
+    } else if loc_s == b"fr" || loc_s == b"FR" {
+        table::LOCALE_FR
+    } else if loc_s == b"en" || loc_s == b"EN" {
+        table::LOCALE_EN
+    } else {
+        table::LOCALE_AUTO
+    };
+    let mut explicit: Option<i64> = None;
+    if let Some(raw) = explicit_raw {
+        let wa = parser::utf8_to_winansi(raw);
+        let mv = table::parse_money_ex(wa.as_slice(), locale);
+        if mv.status != table::M_OK {
+            err_math(errs, b"Factur-X cross-check: cannot read --data total / grand_total as a monetary amount (use --locale fr or --locale en if it is ambiguous)");
+            return None;
+        }
+        explicit = Some(mv.cents);
+    }
+    if !has_items {
+        return explicit;
+    }
+    let mut item_errs: Vec<Issue> = Vec::new();
+    let mut computed: Option<i64> = None;
+    let _ = build_cmds(root, cli_locale, &mut item_errs, &mut computed);
+    let mut first_err: Option<&[u8]> = None;
+    for is in item_errs.iter() {
+        if is.err {
+            first_err = Some(is.msg.as_slice());
+            break;
+        }
+    }
+    if let Some(m) = first_err {
+        let mut msg = util::to_vec(b"Factur-X cross-check: --data items do not satisfy the invoice math rules, so the XML total cannot be verified: ");
+        util::push(&mut msg, m);
+        err_math(errs, msg.as_slice());
+        return None;
+    }
+    let total = match computed {
+        Some(t) => t,
+        None => return None,
+    };
+    if let Some(e) = explicit {
+        if e != total {
+            err_math(errs, b"Factur-X cross-check: --data total / grand_total does not match the Total TTC computed from items (0-cent tolerance)");
+            return None;
+        }
+    }
+    Some(total)
 }
