@@ -1,0 +1,231 @@
+// Byte-buffer helpers: number formatting, parsing, JSON escaping.
+use alloc::vec::Vec;
+
+pub fn push(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend_from_slice(s);
+}
+
+pub fn max_i(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+pub fn min_i(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+pub fn to_vec(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(s);
+    v
+}
+
+pub fn push_uint(out: &mut Vec<u8>, n: u64) {
+    let mut buf: [u8; 24] = [0; 24];
+    let mut i: usize = 0;
+    let mut m = n;
+    if m == 0 {
+        out.push(b'0');
+        return;
+    }
+    while m > 0 {
+        buf[i] = b'0' + (m % 10) as u8;
+        m = m / 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i]);
+    }
+}
+
+pub fn push_int(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+        push_uint(out, (0 - n) as u64);
+    } else {
+        push_uint(out, n as u64);
+    }
+}
+
+fn pow10(d: u32) -> i64 {
+    let mut p: i64 = 1;
+    let mut i: u32 = 0;
+    while i < d {
+        p = p * 10;
+        i += 1;
+    }
+    p
+}
+
+/// Fixed-point decimal: value / 10^digits, trailing zeros trimmed.
+pub fn push_dec(out: &mut Vec<u8>, v: i64, digits: u32) {
+    let mut a = v;
+    if a < 0 {
+        out.push(b'-');
+        a = 0 - a;
+    }
+    let div = pow10(digits);
+    push_uint(out, (a / div) as u64);
+    let mut frac = a % div;
+    if frac == 0 {
+        return;
+    }
+    out.push(b'.');
+    let mut d = div / 10;
+    while frac > 0 && d > 0 {
+        out.push(b'0' + (frac / d) as u8);
+        frac = frac % d;
+        d = d / 10;
+    }
+}
+
+/// Centi-points (100 = 1pt) as a decimal.
+pub fn push_cp(out: &mut Vec<u8>, v: i64) {
+    push_dec(out, v, 2);
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+/// Parses "-12.345" into value * 10^digits (extra decimals truncated).
+pub fn parse_dec(s: &[u8], digits: u32) -> Option<i64> {
+    let mut i: usize = 0;
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'-' || s[i] == b'+') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    let mut seen = false;
+    while i < s.len() && is_digit(s[i]) {
+        if v < 100_000_000_000 {
+            v = v * 10 + (s[i] - b'0') as i64;
+        }
+        seen = true;
+        i += 1;
+    }
+    let mut d: u32 = 0;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && is_digit(s[i]) {
+            if d < digits {
+                v = v * 10 + (s[i] - b'0') as i64;
+                d += 1;
+            }
+            seen = true;
+            i += 1;
+        }
+    }
+    if !seen || i != s.len() {
+        return None;
+    }
+    v = v * pow10(digits - d);
+    if neg { Some(0 - v) } else { Some(v) }
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        return Some((c - b'0') as u32);
+    }
+    if c >= b'a' && c <= b'f' {
+        return Some((c - b'a') as u32 + 10);
+    }
+    if c >= b'A' && c <= b'F' {
+        return Some((c - b'A') as u32 + 10);
+    }
+    None
+}
+
+/// "#RRGGBB" or "RRGGBB" -> 0xRRGGBB
+pub fn parse_hex_color(s: &[u8]) -> Option<u32> {
+    let mut i: usize = 0;
+    if s.len() > 0 && s[0] == b'#' {
+        i = 1;
+    }
+    if s.len() - i != 6 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    while i < s.len() {
+        match hex_val(s[i]) {
+            Some(h) => v = v * 16 + h,
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(v)
+}
+
+pub fn trim(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b: usize = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+fn push_hex2(out: &mut Vec<u8>, c: u8) {
+    let digits = b"0123456789abcdef";
+    out.push(digits[(c >> 4) as usize]);
+    out.push(digits[(c & 15) as usize]);
+}
+
+/// JSON string literal. Input bytes are WinAnsi; 0xA0..0xFF map to U+00A0..U+00FF.
+pub fn push_json_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    for &c in s.iter() {
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+            out.push(c);
+        } else if c == b'\n' {
+            push(out, b"\\n");
+        } else if c < 32 || c == 127 {
+            push(out, b"\\u00");
+            push_hex2(out, c);
+        } else if c >= 128 && c < 160 {
+            out.push(b'?');
+        } else if c >= 160 {
+            push(out, b"\\u00");
+            push_hex2(out, c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b'"');
+}
+
+/// Replace every occurrence of `pat` in `s` with `rep`.
+pub fn replace(s: &[u8], pat: &[u8], rep: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        if pat.len() > 0 && i + pat.len() <= s.len() && &s[i..i + pat.len()] == pat {
+            push(&mut out, rep);
+            i += pat.len();
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Split on '|' and trim each cell.
+pub fn split_cells(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut a: usize = 0;
+    let mut i: usize = 0;
+    while i <= s.len() {
+        if i == s.len() || s[i] == b'|' {
+            out.push(to_vec(trim(&s[a..i])));
+            a = i + 1;
+        }
+        i += 1;
+    }
+    out
+}

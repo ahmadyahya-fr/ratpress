@@ -1,0 +1,423 @@
+// Flow layout: page state, settings, text blocks and columns.
+use alloc::vec::Vec;
+use crate::blocks;
+use crate::metrics;
+use crate::model;
+use crate::model::{Elem, Issue, Op, Page};
+use crate::parser::Cmd;
+use crate::table;
+use crate::theme;
+use crate::theme::Theme;
+use crate::util;
+
+pub struct L {
+    pub deck: bool,
+    pub pw: i32,
+    pub ph: i32,
+    pub m: i32,
+    pub margin_set: bool,
+    pub th: Theme,
+    pub pages: Vec<Page>,
+    pub elems: Vec<Elem>,
+    pub issues: Vec<Issue>,
+    pub y: i32,
+    pub x0: i32,
+    pub cw: i32,
+    pub in_cols: bool,
+    pub ncols: i32,
+    pub col_idx: i32,
+    pub col_used: bool,
+    pub col_top: i32,
+    pub col_max: i32,
+    pub header: Vec<Vec<u8>>,
+    pub footer: Vec<Vec<u8>>,
+}
+
+pub fn new_state() -> L {
+    L {
+        deck: false, pw: 59500, ph: 84200, m: 5400, margin_set: false, th: theme::light(),
+        pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
+        y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
+        col_top: 0, col_max: 0, header: Vec::new(), footer: Vec::new(),
+    }
+}
+
+/// Pick a size: doc value or deck value (both centi-points).
+pub fn sz(l: &L, doc: i32, deck: i32) -> i32 {
+    if l.deck { deck } else { doc }
+}
+
+pub fn cur_page(l: &L) -> usize {
+    if l.pages.len() == 0 { 0 } else { l.pages.len() - 1 }
+}
+
+pub fn is_cover(l: &L) -> bool {
+    l.pages.len() > 0 && l.pages[l.pages.len() - 1].cover
+}
+
+pub fn page_top(l: &L) -> i32 {
+    if l.pages.len() == 0 { l.m } else { l.pages[l.pages.len() - 1].top }
+}
+
+pub fn bottom(l: &L) -> i32 {
+    l.ph - l.m
+}
+
+pub fn cur_bg(l: &L) -> u32 {
+    if l.pages.len() == 0 { l.th.bg } else { l.pages[l.pages.len() - 1].theme.bg }
+}
+
+pub fn emit(l: &mut L, op: Op) {
+    ensure_page(l);
+    let n = l.pages.len() - 1;
+    l.pages[n].ops.push(op);
+}
+
+pub fn new_page(l: &mut L, cover: bool) {
+    let top = if cover { l.ph * 30 / 100 } else { l.m };
+    let pg = Page { theme: l.th, cover: cover, w: l.pw, h: l.ph, m: l.m, top: top, ops: Vec::new() };
+    l.pages.push(pg);
+    l.y = top;
+    l.x0 = l.m;
+    l.cw = l.pw - 2 * l.m;
+    l.in_cols = false;
+    if cover {
+        let bar = sz(l, 1200, 1600);
+        emit(l, model::rect(0, 0, bar, l.ph, l.th.accent, model::NONE));
+        l.x0 = l.m + bar;
+        l.cw = l.pw - 2 * l.m - bar;
+    } else if l.deck {
+        emit(l, model::rect(0, 0, l.pw, 400, l.th.accent, model::NONE));
+    }
+}
+
+pub fn ensure_page(l: &mut L) {
+    if l.pages.len() == 0 {
+        new_page(l, false);
+    }
+}
+
+/// Doc mode: break to a new page when `h` doesn't fit below the cursor.
+pub fn need(l: &mut L, h: i32) {
+    ensure_page(l);
+    if !l.deck && !l.in_cols && l.y + h > bottom(l) && l.y > page_top(l) {
+        new_page(l, false);
+    }
+}
+
+pub fn mark_col(l: &mut L) {
+    if l.in_cols {
+        l.col_used = true;
+    }
+}
+
+pub fn add_elem(l: &mut L, line: u32, kind: u8, x: i32, y: i32, w: i32, h: i32, fg: u32, bg: u32, size: i32) {
+    let page = cur_page(l);
+    l.elems.push(Elem {
+        page: page, line: line, kind: kind, x: x, y: y, w: w, h: h,
+        fg: fg, fg2: model::NONE, bg: bg, size: size, inner_over: 0,
+    });
+}
+
+pub fn syntax(l: &mut L, line: u32, msg: &[u8]) {
+    l.issues.push(model::issue(true, model::I_SYNTAX, 0, line, 0, msg));
+}
+
+/// Baseline offset of a text line inside a line box of height lh.
+pub fn base_off(lh: i32, size: i32) -> i32 {
+    (lh + size * 70 / 100) / 2
+}
+
+/// Emit wrapped lines at (x, y); returns (height, widest line).
+pub fn draw_lines(l: &mut L, s: &[u8], x: i32, y: i32, maxw: i32, font: u8, size: i32, lh: i32, color: u32) -> (i32, i32) {
+    let lines = metrics::wrap(s, font, size, maxw);
+    let mut k: i32 = 0;
+    for &(a, b) in lines.iter() {
+        if b > a {
+            emit(l, model::text(x, y + k * lh + base_off(lh, size), font, size, color, &s[a..b]));
+        }
+        k += 1;
+    }
+    (k * lh, metrics::max_line_w(s, &lines, font, size))
+}
+
+pub fn lines_h(s: &[u8], font: u8, size: i32, lh: i32, maxw: i32) -> i32 {
+    metrics::wrap(s, font, size, maxw).len() as i32 * lh
+}
+
+pub struct Style {
+    pub kind: u8,
+    pub font: u8,
+    pub size: i32,
+    pub lh: i32,
+    pub color: u32,
+    pub before: i32,
+    pub after: i32,
+    pub keep: i32,
+    pub tc: i32,
+}
+
+fn style(kind: u8, font: u8, size: i32, lh_pct: i32, color: u32, before: i32, after: i32) -> Style {
+    Style { kind: kind, font: font, size: size, lh: size * lh_pct / 100, color: color, before: before, after: after, keep: 0, tc: 0 }
+}
+
+fn heading_style(l: &L, kind: u8) -> Style {
+    let cover = is_cover(l);
+    if kind == model::K_H1 {
+        let size = if cover { sz(l, 3600, 5000) } else { sz(l, 2600, 3600) };
+        let mut s = style(kind, metrics::BOLD, size, 115, l.th.fg, sz(l, 1000, 800), sz(l, 800, 1000));
+        s.keep = sz(l, 4000, 0);
+        return s;
+    }
+    if kind == model::K_H2 {
+        let color = if cover { l.th.muted } else { l.th.fg };
+        let mut s = style(kind, metrics::BOLD, sz(l, 1700, 2400), 120, color, sz(l, 1000, 600), sz(l, 600, 800));
+        if cover {
+            s.font = metrics::REG;
+        }
+        s.keep = sz(l, 4000, 0);
+        return s;
+    }
+    let mut s = style(kind, metrics::BOLD, sz(l, 1250, 1800), 125, l.th.fg, sz(l, 800, 600), sz(l, 400, 600));
+    s.keep = sz(l, 3000, 0);
+    s
+}
+
+fn body_style(l: &L, kind: u8) -> Style {
+    let color = if is_cover(l) { l.th.muted } else { l.th.fg };
+    if kind == model::K_KICKER {
+        let mut s = style(kind, metrics::BOLD, sz(l, 900, 1200), 140, l.th.accent, sz(l, 600, 400), sz(l, 300, 400));
+        s.tc = sz(l, 120, 200);
+        s.keep = sz(l, 4000, 0);
+        return s;
+    }
+    if kind == model::K_BULLET {
+        return style(kind, metrics::REG, sz(l, 1050, 1600), 145, color, 0, sz(l, 400, 600));
+    }
+    style(kind, metrics::REG, sz(l, 1050, 1600), 145, color, 0, sz(l, 800, 1000))
+}
+
+/// Kicker, headings, paragraphs and bullets.
+pub fn text_elem(l: &mut L, c: &Cmd, kind: u8) {
+    let st = if kind >= model::K_H1 && kind <= model::K_H3 { heading_style(l, kind) } else { body_style(l, kind) };
+    let indent = if kind == model::K_BULLET { st.size * 150 / 100 } else { 0 };
+    let s = c.arg(0);
+    ensure_page(l);
+    if l.y > page_top(l) && !(l.in_cols && l.y == l.col_top) {
+        l.y += st.before;
+    }
+    let h = lines_h(s, st.font, st.size, st.lh, l.cw - indent);
+    need(l, h + st.keep);
+    mark_col(l);
+    let x = l.x0 + indent;
+    let y = l.y;
+    let (h2, w) = draw_text_style(l, s, x, y, l.cw - indent, &st);
+    if kind == model::K_BULLET {
+        let r = st.size * 21 / 100;
+        emit(l, model::dot(l.x0 + r + st.size * 10 / 100, y + st.lh / 2 + st.size * 8 / 100, r, l.th.accent));
+    }
+    let bg = cur_bg(l);
+    add_elem(l, c.line, kind, l.x0, y, w + indent, h2, st.color, bg, st.size);
+    l.y = y + h2 + st.after;
+    if kind == model::K_H1 && is_cover(l) {
+        emit(l, model::rect(l.x0, l.y, sz(l, 5600, 8000), sz(l, 300, 500), l.th.accent, model::NONE));
+        l.y += sz(l, 1600, 2400);
+    }
+}
+
+fn draw_text_style(l: &mut L, s: &[u8], x: i32, y: i32, maxw: i32, st: &Style) -> (i32, i32) {
+    if st.tc == 0 {
+        return draw_lines(l, s, x, y, maxw, st.font, st.size, st.lh, st.color);
+    }
+    let mut op = model::text(x, y + base_off(st.lh, st.size), st.font, st.size, st.color, s);
+    op.tc = st.tc;
+    emit(l, op);
+    (st.lh, metrics::text_w(s, st.font, st.size, st.tc))
+}
+
+fn set_color(l: &mut L, c: &Cmd) {
+    let v = match util::parse_hex_color(c.arg(0)) {
+        Some(v) => v,
+        None => {
+            syntax(l, c.line, b"expected a color like #RRGGBB");
+            return;
+        }
+    };
+    let k = c.kw.as_slice();
+    if k == b"bg" { l.th.bg = v; }
+    if k == b"fg" { l.th.fg = v; }
+    if k == b"accent" { l.th.accent = v; }
+    if k == b"muted" { l.th.muted = v; }
+    if k == b"card" { l.th.card = v; }
+    if k == b"border" { l.th.border = v; }
+}
+
+fn set_format(l: &mut L, c: &Cmd) {
+    let k = c.kw.as_slice();
+    let a = c.arg(0);
+    if k == b"deck" {
+        l.deck = true;
+        l.pw = if a == b"4:3" { 72000 } else { 96000 };
+        l.ph = 54000;
+        if !l.margin_set { l.m = 4800; }
+        if a != b"16:9" && a != b"4:3" && a.len() > 0 {
+            syntax(l, c.line, b"deck size must be 16:9 or 4:3");
+        }
+        return;
+    }
+    l.deck = false;
+    if a == b"letter" {
+        l.pw = 61200;
+        l.ph = 79200;
+    } else {
+        l.pw = 59500;
+        l.ph = 84200;
+        if a != b"A4" && a != b"a4" && a.len() > 0 {
+            syntax(l, c.line, b"doc size must be A4 or letter");
+        }
+    }
+}
+
+fn set_theme(l: &mut L, c: &Cmd) {
+    match theme::named(c.arg(0)) {
+        Some(t) => l.th = t,
+        None => syntax(l, c.line, b"theme must be dark, light or slate"),
+    }
+}
+
+fn set_margin(l: &mut L, c: &Cmd) {
+    match util::parse_dec(c.arg(0), 2) {
+        Some(v) if v >= 1200 && v <= 20000 => {
+            l.m = v as i32;
+            l.margin_set = true;
+        }
+        _ => syntax(l, c.line, b"margin must be a number of points between 12 and 200"),
+    }
+}
+
+fn set_band(l: &mut L, c: &Cmd) {
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    v.push(util::to_vec(c.arg(0)));
+    v.push(util::to_vec(c.arg(1)));
+    if c.kw.as_slice() == b"header" { l.header = v; } else { l.footer = v; }
+}
+
+/// Settings and structure commands. Returns false if `c` is not one.
+fn setting(l: &mut L, c: &Cmd) -> bool {
+    let k = c.kw.as_slice();
+    if k == b"doc" || k == b"deck" {
+        set_format(l, c);
+    } else if k == b"theme" {
+        set_theme(l, c);
+    } else if k == b"margin" {
+        set_margin(l, c);
+    } else if k == b"header" || k == b"footer" {
+        set_band(l, c);
+    } else if k == b"page" || k == b"slide" {
+        new_page(l, c.arg(0) == b"cover");
+    } else if k == b"columns" || k == b"col" || k == b"endcolumns" {
+        columns(l, c);
+    } else if k == b"bg" || k == b"fg" || k == b"accent" || k == b"muted" || k == b"card" || k == b"border" {
+        set_color(l, c);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn col_x(l: &L, idx: i32) -> i32 {
+    let g = sz(l, 2400, 3200);
+    let left = if is_cover(l) { l.m + sz(l, 1200, 1600) } else { l.m };
+    left + idx * (l.cw + g)
+}
+
+fn columns(l: &mut L, c: &Cmd) {
+    let k = c.kw.as_slice();
+    ensure_page(l);
+    if k == b"columns" {
+        let n = match util::parse_dec(c.arg(0), 0) { Some(v) if v >= 2 && v <= 4 => v as i32, _ => 2 };
+        let full = l.cw;
+        let g = sz(l, 2400, 3200);
+        l.in_cols = true;
+        l.ncols = n;
+        l.col_idx = 0;
+        l.col_used = false;
+        l.col_top = l.y;
+        l.col_max = l.y;
+        l.cw = (full - g * (n - 1)) / n;
+        return;
+    }
+    if !l.in_cols {
+        syntax(l, c.line, b"`col`/`endcolumns` without `columns`");
+        return;
+    }
+    l.col_max = util::max_i(l.col_max, l.y);
+    if k == b"col" {
+        if l.col_used && l.col_idx + 1 < l.ncols {
+            l.col_idx += 1;
+        }
+        l.col_used = true;
+        l.y = l.col_top;
+        l.x0 = col_x(l, l.col_idx);
+        return;
+    }
+    let g = sz(l, 2400, 3200);
+    l.cw = l.cw * l.ncols + g * (l.ncols - 1);
+    l.x0 = col_x(l, 0);
+    l.y = l.col_max;
+    l.in_cols = false;
+}
+
+fn element(l: &mut L, c: &Cmd) {
+    let k = c.kw.as_slice();
+    if k == b"kicker" { text_elem(l, c, model::K_KICKER); }
+    else if k == b"h1" || k == b"title" { text_elem(l, c, model::K_H1); }
+    else if k == b"h2" || k == b"subtitle" { text_elem(l, c, model::K_H2); }
+    else if k == b"h3" { text_elem(l, c, model::K_H3); }
+    else if k == b"p" || k == b"text" { text_elem(l, c, model::K_P); }
+    else if k == b"bullet" { text_elem(l, c, model::K_BULLET); }
+    else if k == b"callout" { blocks::callout(l, c); }
+    else if k == b"box" { blocks::boxed(l, c); }
+    else if k == b"divider" { blocks::divider(l, c); }
+    else if k == b"spacer" { blocks::spacer(l, c); }
+    else if k == b"row" { syntax(l, c.line, b"`row` must follow a `table` line"); }
+}
+
+fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
+    let c = &cmds[i];
+    let k = c.kw.as_slice();
+    if setting(l, c) {
+        return i + 1;
+    }
+    if k == b"kpi" {
+        return blocks::kpi_row(l, cmds, i);
+    }
+    if k == b"bar" {
+        return blocks::bar_chart(l, cmds, i);
+    }
+    if k == b"table" {
+        return table::table(l, cmds, i);
+    }
+    element(l, c);
+    i + 1
+}
+
+pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>) -> L {
+    let mut l = new_state();
+    l.issues = parse_errs;
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        i = step(&mut l, cmds, i);
+    }
+    ensure_page(&mut l);
+    l
+}
+
+/// Index just past a run of consecutive commands with keyword `kw`.
+pub fn run_end(cmds: &Vec<Cmd>, i: usize, kw: &[u8]) -> usize {
+    let mut j = i;
+    while j < cmds.len() && cmds[j].kw.as_slice() == kw {
+        j += 1;
+    }
+    j
+}

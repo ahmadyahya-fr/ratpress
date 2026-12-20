@@ -1,0 +1,56 @@
+# Northwind AI — Series A investor deck (5 slides, dark executive theme)
+deck 16:9
+theme dark
+footer "Northwind AI  ·  Confidential" "{page} / {pages}"
+
+slide cover
+kicker "SERIES A  ·  2027"
+h1 "Northwind AI"
+h2 "Autonomous freight planning for mid-market logistics"
+p "Raising $18M to scale our planning engine across Europe and North America."
+
+slide
+kicker "TRACTION"
+h2 "Revenue is compounding quarter over quarter"
+kpi "ARR" "$6.4M" "+212% year over year"
+kpi "Customers" "84" "+29 net new in Q4"
+kpi "Net revenue retention" "148%" "Top-quartile SaaS"
+kpi "Gross margin" "81%" "+6 pts since Series Seed"
+p "Every cohort since launch expands within two quarters: planners start with one lane and roll the engine out to their whole network."
+
+slide
+kicker "MARKET"
+h2 "Freight spend under management by segment ($B)"
+bar "Mid-market carriers" 412 "$412B"
+bar "3PL brokers" 296 "$296B"
+bar "Enterprise shippers" 188 "$188B"
+bar "Regional fleets" 121 "$121B"
+bar "Cold chain" 64 "$64B"
+p "We start where software is weakest and spend is largest: mid-market carriers still plan 70% of loads by hand."
+
+slide
+kicker "ROADMAP"
+h2 "From planning copilot to autonomous network"
+columns
+col
+h3 "2027  ·  Scale"
+bullet "Launch EU data region and 6 new languages"
+bullet "Self-serve onboarding in under one day"
+bullet "Carrier marketplace with 2,000 vetted fleets"
+col
+h3 "2028  ·  Autonomy"
+bullet "Closed-loop dispatch with human approval"
+bullet "Real-time re-planning on weather and traffic"
+bullet "Usage-based pricing on optimized miles"
+endcolumns
+callout "Why now" "Fuel volatility and driver shortages made manual planning the single largest controllable cost for carriers."
+
+slide
+kicker "THE ROUND"
+h2 "Use of funds  ·  $18M Series A"
+table "Area|Allocation|Share|Milestone"
+row "Engineering & AI research|$7.9M|44%|Autonomous dispatch GA"
+row "Go-to-market (EU + NA)|$5.4M|30%|250 customers"
+row "Customer success|$2.7M|15%|NRR above 140%"
+row "Operations & compliance|$2.0M|11%|SOC 2 Type II, ISO 27001"
+p "18 months of runway to $20M ARR with a clear path to cash-flow breakeven in 2029."

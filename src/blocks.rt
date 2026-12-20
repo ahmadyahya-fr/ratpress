@@ -1,0 +1,260 @@
+// Composite blocks: KPI card rows, bar charts, callouts, boxes, dividers.
+use alloc::vec::Vec;
+use crate::layout;
+use crate::layout::{sz, L};
+use crate::metrics;
+use crate::model;
+use crate::parser::Cmd;
+use crate::util;
+
+fn space_before(l: &mut L, v: i32) {
+    layout::ensure_page(l);
+    if l.y > layout::page_top(l) && !(l.in_cols && l.y == l.col_top) {
+        l.y += v;
+    }
+}
+
+fn fit_warn(l: &mut L, line: u32, what: &[u8], excess: i32) {
+    let mut m = util::to_vec(what);
+    util::push(&mut m, b" is ");
+    util::push_cp(&mut m, excess as i64);
+    util::push(&mut m, b"pt wider than its slot; shorten it");
+    let page = layout::cur_page(l) + 1;
+    l.issues.push(model::issue(false, model::I_OVERFLOW, page, line, excess as i64, m.as_slice()));
+}
+
+struct Kpi {
+    w: i32,
+    h: i32,
+    pad: i32,
+    ls: i32,
+    vs: i32,
+    ss: i32,
+    sub_lines: i32,
+}
+
+fn kpi_value_size(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, inner: i32) -> i32 {
+    let start = sz(l, 2200, 3400);
+    let mut best = start;
+    let mut k = i;
+    while k < j {
+        let v = cmds[k].arg(1);
+        while best > start * 55 / 100 && metrics::text_w(v, metrics::BOLD, best, 0) > inner {
+            best -= 50;
+        }
+        k += 1;
+    }
+    best
+}
+
+fn kpi_geom(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize) -> Kpi {
+    let n = (j - i) as i32;
+    let g = sz(l, 1200, 1600);
+    let w = (l.cw - g * (n - 1)) / n;
+    let pad = sz(l, 1200, 1600);
+    let ss = sz(l, 850, 1150);
+    let mut sub_lines: i32 = 1;
+    let mut k = i;
+    while k < j {
+        let c = metrics::wrap(cmds[k].arg(2), metrics::REG, ss, w - 2 * pad).len() as i32;
+        sub_lines = util::max_i(sub_lines, c);
+        k += 1;
+    }
+    let mut g2 = Kpi { w: w, h: 0, pad: pad, ls: sz(l, 800, 1100), vs: 0, ss: ss, sub_lines: sub_lines };
+    g2.vs = kpi_value_size(l, cmds, i, j, w - 2 * pad);
+    g2.h = 300 + pad * 2 + g2.ls * 14 / 10 + 300 + g2.vs * 115 / 100 + 300 + sub_lines * ss * 14 / 10;
+    g2
+}
+
+fn sub_color(l: &L, s: &[u8]) -> u32 {
+    if s.len() > 0 && s[0] == b'+' {
+        return l.th.pos;
+    }
+    if s.len() > 0 && (s[0] == b'-' || s[0] == 0x96) {
+        return l.th.neg;
+    }
+    l.th.muted
+}
+
+fn kpi_card(l: &mut L, c: &Cmd, x: i32, y: i32, g: &Kpi) {
+    let th = l.th;
+    let inner = g.w - 2 * g.pad;
+    layout::emit(l, model::rect(x, y, g.w, g.h, th.card, th.border));
+    layout::emit(l, model::rect(x, y, g.w, 300, th.accent, model::NONE));
+    let mut yy = y + 300 + g.pad;
+    let llh = g.ls * 14 / 10;
+    let mut op = model::text(x + g.pad, yy + layout::base_off(llh, g.ls), metrics::BOLD, g.ls, th.muted, c.arg(0));
+    op.tc = sz(l, 40, 60);
+    layout::emit(l, op);
+    yy += llh + 300;
+    let vlh = g.vs * 115 / 100;
+    layout::emit(l, model::text(x + g.pad, yy + layout::base_off(vlh, g.vs), metrics::BOLD, g.vs, th.fg, c.arg(1)));
+    yy += vlh + 300;
+    let sc = sub_color(l, c.arg(2));
+    layout::draw_lines(l, c.arg(2), x + g.pad, yy, inner, metrics::REG, g.ss, g.ss * 14 / 10, sc);
+    layout::add_elem(l, c.line, model::K_KPI, x, y, g.w, g.h, th.muted, th.card, g.ls);
+    let n = l.elems.len() - 1;
+    l.elems[n].fg2 = sc;
+    let lw = metrics::text_w(c.arg(0), metrics::BOLD, g.ls, sz(l, 40, 60));
+    let vw = metrics::text_w(c.arg(1), metrics::BOLD, g.vs, 0);
+    if lw > inner { fit_warn(l, c.line, b"kpi label", lw - inner); }
+    if vw > inner { fit_warn(l, c.line, b"kpi value", vw - inner); }
+}
+
+pub fn kpi_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
+    let j = layout::run_end(cmds, i, b"kpi");
+    space_before(l, sz(l, 600, 800));
+    let g = kpi_geom(l, cmds, i, j);
+    layout::need(l, g.h);
+    layout::mark_col(l);
+    let gap = sz(l, 1200, 1600);
+    let y = l.y;
+    let mut k = i;
+    let mut x = l.x0;
+    while k < j {
+        kpi_card(l, &cmds[k], x, y, &g);
+        x += g.w + gap;
+        k += 1;
+    }
+    l.y = y + g.h + sz(l, 1400, 1600);
+    j
+}
+
+fn bar_value(l: &mut L, c: &Cmd) -> i64 {
+    match util::parse_dec(c.arg(1), 2) {
+        Some(v) if v >= 0 => v,
+        _ => {
+            layout::syntax(l, c.line, b"bar needs a non-negative number: bar \"Label\" 42 \"42%\"");
+            0
+        }
+    }
+}
+
+fn bar_row(l: &mut L, c: &Cmd, y: i32, v: i64, max: i64) {
+    let th = l.th;
+    let rh = sz(l, 2200, 3400);
+    let fs = sz(l, 950, 1400);
+    let labw = l.cw * 28 / 100;
+    let valw = l.cw * 14 / 100;
+    let gap = sz(l, 800, 1200);
+    let tx = l.x0 + labw + gap;
+    let tw = l.cw - labw - valw - 2 * gap;
+    let bt = rh * 52 / 100;
+    let by = y + (rh - bt) / 2;
+    let bl = if max > 0 { (v * tw as i64 / max) as i32 } else { 0 };
+    let base = y + layout::base_off(rh, fs);
+    layout::emit(l, model::text(l.x0, base, metrics::REG, fs, th.fg, c.arg(0)));
+    layout::emit(l, model::rect(tx, by, tw, bt, th.card, model::NONE));
+    layout::emit(l, model::rect(tx, by, bl, bt, th.accent, model::NONE));
+    let shown = if c.args.len() > 2 { c.arg(2) } else { c.arg(1) };
+    let mut op = model::text(l.x0 + l.cw, base, metrics::BOLD, fs, th.fg, shown);
+    op.align = model::AL_RIGHT;
+    layout::emit(l, op);
+    let bg = layout::cur_bg(l);
+    layout::add_elem(l, c.line, model::K_BAR, l.x0, y, l.cw, rh, th.fg, bg, fs);
+    let lw = metrics::text_w(c.arg(0), metrics::REG, fs, 0);
+    if lw > labw + gap / 2 { fit_warn(l, c.line, b"bar label", lw - labw - gap / 2); }
+}
+
+pub fn bar_chart(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
+    let j = layout::run_end(cmds, i, b"bar");
+    let mut vals: Vec<i64> = Vec::new();
+    let mut max: i64 = 0;
+    let mut k = i;
+    while k < j {
+        let v = bar_value(l, &cmds[k]);
+        if v > max { max = v; }
+        vals.push(v);
+        k += 1;
+    }
+    space_before(l, sz(l, 600, 800));
+    let rh = sz(l, 2200, 3400);
+    layout::need(l, rh * (j - i) as i32);
+    layout::mark_col(l);
+    let y = l.y;
+    k = i;
+    while k < j {
+        bar_row(l, &cmds[k], y + rh * (k - i) as i32, vals[k - i], max);
+        k += 1;
+    }
+    l.y = y + rh * (j - i) as i32 + sz(l, 1200, 1600);
+    j
+}
+
+pub fn callout(l: &mut L, c: &Cmd) {
+    let th = l.th;
+    let pad = sz(l, 1200, 1600);
+    let bar = sz(l, 400, 500);
+    let ts = sz(l, 1100, 1600);
+    let bs = sz(l, 1000, 1400);
+    let (tl, bl) = (ts * 130 / 100, bs * 145 / 100);
+    space_before(l, sz(l, 600, 800));
+    let inner = l.cw - bar - 2 * pad;
+    let title_h = if c.arg(0).len() == 0 { 0 } else { layout::lines_h(c.arg(0), metrics::BOLD, ts, tl, inner) + 300 };
+    let h = 2 * pad + title_h + layout::lines_h(c.arg(1), metrics::REG, bs, bl, inner);
+    layout::need(l, h);
+    layout::mark_col(l);
+    let (x, y) = (l.x0, l.y);
+    layout::emit(l, model::rect(x, y, l.cw, h, th.card, model::NONE));
+    layout::emit(l, model::rect(x, y, bar, h, th.accent, model::NONE));
+    layout::draw_lines(l, c.arg(0), x + bar + pad, y + pad, inner, metrics::BOLD, ts, tl, th.fg);
+    layout::draw_lines(l, c.arg(1), x + bar + pad, y + pad + title_h, inner, metrics::REG, bs, bl, th.fg);
+    layout::add_elem(l, c.line, model::K_CALLOUT, x, y, l.cw, h, th.fg, th.card, bs);
+    l.y = y + h + sz(l, 1400, 1600);
+}
+
+fn box_num(l: &mut L, c: &Cmd, key: &[u8]) -> Option<i32> {
+    match c.kv(key) {
+        Some(v) => match util::parse_dec(v, 2) {
+            Some(n) if n > -100000000 && n < 100000000 => Some(n as i32),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub fn boxed(l: &mut L, c: &Cmd) {
+    let x = box_num(l, c, b"x");
+    let y = box_num(l, c, b"y");
+    let w = box_num(l, c, b"w");
+    let h = box_num(l, c, b"h");
+    if x.is_none() || y.is_none() || w.is_none() || h.is_none() {
+        layout::syntax(l, c.line, b"box needs x= y= w= h= in points: box x=40 y=80 w=200 h=100 \"Text\"");
+        return;
+    }
+    let (x, y, w, h) = (x.unwrap(), y.unwrap(), util::max_i(w.unwrap(), 100), util::max_i(h.unwrap(), 100));
+    let th = l.th;
+    let pad = sz(l, 800, 1200);
+    let fs = sz(l, 1050, 1600);
+    layout::ensure_page(l);
+    layout::emit(l, model::rect(x, y, w, h, th.card, th.border));
+    let inner = util::max_i(w - 2 * pad, 100);
+    let (tht, _) = layout::draw_lines(l, c.qstr(0), x + pad, y + pad, inner, metrics::REG, fs, fs * 14 / 10, th.fg);
+    layout::add_elem(l, c.line, model::K_BOX, x, y, w, h, th.fg, th.card, fs);
+    let n = l.elems.len() - 1;
+    l.elems[n].inner_over = util::max_i(0, tht - (h - 2 * pad));
+}
+
+pub fn divider(l: &mut L, c: &Cmd) {
+    let sp = sz(l, 1000, 1200);
+    layout::ensure_page(l);
+    layout::mark_col(l);
+    l.y += sp;
+    let th = l.th;
+    layout::emit(l, model::line(l.x0, l.y, l.cw, 0, th.border, 75));
+    let bg = layout::cur_bg(l);
+    layout::add_elem(l, c.line, model::K_DIVIDER, l.x0, l.y, l.cw, 75, model::NONE, bg, 0);
+    l.y += sp;
+}
+
+pub fn spacer(l: &mut L, c: &Cmd) {
+    let v = match util::parse_dec(c.arg(0), 2) {
+        Some(n) if n >= 0 && n < 100000 => n as i32,
+        _ => {
+            layout::syntax(l, c.line, b"spacer needs a point value: spacer 12");
+            0
+        }
+    };
+    layout::ensure_page(l);
+    l.y += v;
+}

@@ -1,0 +1,20 @@
+// Process CPU clock. stage0's backend has no clock_gettime, so we read the
+// scheduler's nanosecond run-time counter from /proc/self/schedstat instead
+// (openat + read are supported). Returns 0 if /proc is unavailable.
+
+pub fn now_ns() -> u64 {
+    let fd = os::open_read_cstr(b"/proc/self/schedstat\0");
+    if fd < 0 {
+        return 0;
+    }
+    let mut buf: [u8; 128] = [0; 128];
+    let n = os::read_chunk(fd as u32, &mut buf);
+    os::close_fd(fd as u32);
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while n > 0 && i < n as usize && buf[i] >= b'0' && buf[i] <= b'9' {
+        v = v * 10 + (buf[i] - b'0') as u64;
+        i += 1;
+    }
+    v
+}

@@ -1,0 +1,97 @@
+// `folio spec`: the compact language reference for AI agents.
+use alloc::vec::Vec;
+use crate::util::push;
+
+fn part1(out: &mut Vec<u8>) {
+    push(out, b"FOLIO v1 - declarative PDF documents & 16:9 slide decks. One command per line.
+Strings use \"double quotes\" (escapes: \\\" \\\\ \\n). Lines starting with # are comments.
+Units are points (1pt = 1/72in). UTF-8 Latin-1 text, dashes, quotes, bullet and euro are supported.
+
+SETUP (put first)
+  doc A4 | doc letter       portrait document, 595x842 / 612x792pt, auto page breaks
+  deck 16:9                 960x540pt slides; content never auto-breaks (overflow is an error)
+  theme dark|light|slate    executive palettes (default light)
+  bg|fg|accent|muted|card|border #RRGGBB   palette override, applies from that line on
+  margin 48                 page margin in pt (doc 54, deck 48)
+  header \"Left\" \"Right\"     running header; {page} and {pages} are substituted
+  footer \"Left\" \"Right\"     running footer (decks show \"{page} / {pages}\" by default)
+");
+}
+
+fn part2(out: &mut Vec<u8>) {
+    push(out, b"
+PAGES
+  page | slide              start a new page / slide
+  slide cover               hero layout: accent bar, large title, starts 30% down
+
+TEXT
+  kicker \"EYEBROW\"          small bold accent label above a title
+  h1 \"Title\"  h2 \"Subtitle\"  h3 \"Section\"
+  p \"Paragraph...\"          wrapped with real Helvetica metrics
+  bullet \"Item...\"          accent dot + hanging indent
+
+DATA
+  kpi \"Label\" \"Value\" \"Subtext\"   consecutive kpi lines form one row of equal cards;
+                            subtext starting with + is green, with - is red
+  bar \"Label\" 42 \"42%\"      consecutive bar lines form one horizontal bar chart;
+                            bar length = value / max value, 3rd arg is the label shown
+  table \"Col A|Col B|Col C\" header row, then one line per row:
+  row \"a|b|c\"               cells split on |, wrapped; numeric columns right-aligned
+  callout \"Title\" \"Body...\"  tinted card with accent bar
+");
+}
+
+fn part3(out: &mut Vec<u8>) {
+    push(out, b"
+LAYOUT
+  columns [2|3|4]           start side-by-side columns (default 2)
+  col                       start the next column
+  endcolumns                continue full width below the tallest column
+  divider                   thin rule
+  spacer 24                 vertical gap in pt
+  box x=60 y=120 w=240 h=90 \"Text\"   absolutely positioned card (pt from top-left)
+
+LINTER (folio check / folio render)
+  Every element records page, source line and bounding box. Errors (exit 1):
+  overflow  content below the bottom margin, or text taller than its box (overflow_pt)
+  overlap   two elements intersect by >1pt (overlap_pt, other_line)
+  margin    element outside the canvas (error) or margins (warning)
+  contrast  WCAG 2.1 ratio < 4.5, or < 3.0 for text >= 18pt (ratio_x100)
+  syntax    unknown keyword, bad number/color, unterminated string
+  Warnings: orphan heading at page bottom, text wider than a kpi/bar slot.
+");
+}
+
+fn part4(out: &mut Vec<u8>) {
+    push(out, b"
+CLI
+  folio spec                          this text
+  folio check in.folio                JSON lint report, exit 0 if no errors
+  folio render in.folio out.pdf       write PDF 1.4 + JSON stats (exit 1 on lint errors)
+
+EXAMPLE
+  deck 16:9
+  theme dark
+  slide cover
+  kicker \"SERIES A\"
+  h1 \"Acme Robotics\"
+  p \"Autonomous warehouses, 10x cheaper.\"
+  slide
+  h2 \"Traction\"
+  kpi \"ARR\" \"$4.2M\" \"+180% YoY\"
+  kpi \"Customers\" \"38\" \"+12 this quarter\"
+
+RULES FOR AGENTS
+  Run `folio check` after every edit and fix each error at its line.
+  Decks: ~6 bullets or 1 chart/table per slide; split slides on overflow.
+");
+}
+
+pub fn spec_text() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    part1(&mut out);
+    part2(&mut out);
+    part3(&mut out);
+    part4(&mut out);
+    out
+}

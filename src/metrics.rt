@@ -1,0 +1,163 @@
+// Standard 14 font metrics (Adobe AFM widths, 1/1000 em) and word wrapping.
+use alloc::vec::Vec;
+
+pub const REG: u8 = 1;
+pub const BOLD: u8 = 2;
+pub const MONO: u8 = 3;
+
+static HELV: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+static HELV_BOLD: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+
+/// Widths of common WinAnsi glyphs above 0x7F.
+fn high_width(c: u8, bold: bool) -> u32 {
+    if c == 0x85 || c == 0x97 || c == 0x99 || c == 0x89 {
+        return 1000;
+    }
+    if c == 0x91 || c == 0x92 {
+        return if bold { 278 } else { 222 };
+    }
+    if c == 0x93 || c == 0x94 {
+        return if bold { 500 } else { 333 };
+    }
+    if c == 0x95 {
+        return 350;
+    }
+    if c == 0xA0 {
+        return 278;
+    }
+    if c == 0xA9 || c == 0xAE {
+        return 737;
+    }
+    if c == 0xB0 {
+        return 400;
+    }
+    if c == 0xD7 {
+        return 584;
+    }
+    556
+}
+
+pub fn glyph_width(c: u8, font: u8) -> u32 {
+    if font == MONO {
+        return 600;
+    }
+    let bold = font == BOLD;
+    if c >= 32 && c <= 126 {
+        let i = (c - 32) as usize;
+        return if bold { HELV_BOLD[i] as u32 } else { HELV[i] as u32 };
+    }
+    if c < 32 {
+        return 0;
+    }
+    high_width(c, bold)
+}
+
+pub fn text_units(s: &[u8], font: u8) -> i64 {
+    let mut sum: i64 = 0;
+    for &c in s.iter() {
+        sum += glyph_width(c, font) as i64;
+    }
+    sum
+}
+
+/// Width in centi-points for a font size in centi-points, plus char spacing.
+pub fn text_w(s: &[u8], font: u8, size: i32, tc: i32) -> i32 {
+    let w = text_units(s, font) * size as i64 / 1000 + tc as i64 * s.len() as i64;
+    w as i32
+}
+
+fn fits(s: &[u8], font: u8, size: i32, maxw: i32) -> bool {
+    text_units(s, font) * (size as i64) <= (maxw as i64) * 1000
+}
+
+fn word_end(s: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < s.len() && s[k] != b' ' && s[k] != b'\n' {
+        k += 1;
+    }
+    k
+}
+
+fn skip_spaces(s: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < s.len() && s[k] == b' ' {
+        k += 1;
+    }
+    k
+}
+
+/// Break an over-long word at the last character that still fits.
+fn char_break(s: &[u8], a: usize, font: u8, size: i32, maxw: i32) -> usize {
+    let mut m = a + 1;
+    while m < s.len() && fits(&s[a..m + 1], font, size, maxw) {
+        m += 1;
+    }
+    m
+}
+
+/// Returns (line_start, line_end, next_start).
+fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32) -> (usize, usize, usize) {
+    let a = skip_spaces(s, start);
+    let mut fit_end = a;
+    let mut j = a;
+    loop {
+        if j >= s.len() {
+            return (a, fit_end, s.len());
+        }
+        if s[j] == b'\n' {
+            return (a, fit_end, j + 1);
+        }
+        let k = word_end(s, j);
+        if fits(&s[a..k], font, size, maxw) {
+            fit_end = k;
+            j = skip_spaces(s, k);
+        } else if fit_end == a {
+            let m = char_break(s, a, font, size, maxw);
+            return (a, m, m);
+        } else {
+            return (a, fit_end, j);
+        }
+    }
+}
+
+/// Greedy word wrap. Always returns at least one (possibly empty) line.
+pub fn wrap(s: &[u8], font: u8, size: i32, maxw: i32) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i: usize = 0;
+    loop {
+        let (a, b, next) = next_line(s, i, font, size, maxw);
+        out.push((a, b));
+        if next >= s.len() || out.len() > 2000 {
+            break;
+        }
+        i = next;
+    }
+    out
+}
+
+/// Widest wrapped line, in centi-points.
+pub fn max_line_w(s: &[u8], lines: &Vec<(usize, usize)>, font: u8, size: i32) -> i32 {
+    let mut w: i32 = 0;
+    for &(a, b) in lines.iter() {
+        let lw = text_w(&s[a..b], font, size, 0);
+        if lw > w {
+            w = lw;
+        }
+    }
+    w
+}

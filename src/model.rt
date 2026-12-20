@@ -1,0 +1,171 @@
+// Shared data model: drawing ops, pages, linted elements and issues.
+use alloc::vec::Vec;
+use crate::theme::Theme;
+
+pub const NONE: u32 = 0xFFFF_FFFF;
+
+pub const OP_RECT: u8 = 1;
+pub const OP_LINE: u8 = 2;
+pub const OP_DOT: u8 = 3;
+pub const OP_TEXT: u8 = 4;
+
+pub const AL_LEFT: u8 = 0;
+pub const AL_RIGHT: u8 = 1;
+
+/// One drawing operation. Coordinates in centi-points, origin top-left.
+pub struct Op {
+    pub kind: u8,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub fill: u32,
+    pub stroke: u32,
+    pub lw: i32,
+    pub font: u8,
+    pub size: i32,
+    pub tc: i32,
+    pub align: u8,
+    pub subst: bool,
+    pub text: Vec<u8>,
+}
+
+fn blank(kind: u8) -> Op {
+    Op {
+        kind: kind, x: 0, y: 0, w: 0, h: 0, fill: NONE, stroke: NONE, lw: 0,
+        font: 1, size: 0, tc: 0, align: AL_LEFT, subst: false, text: Vec::new(),
+    }
+}
+
+pub fn rect(x: i32, y: i32, w: i32, h: i32, fill: u32, stroke: u32) -> Op {
+    let mut o = blank(OP_RECT);
+    o.x = x;
+    o.y = y;
+    o.w = w;
+    o.h = h;
+    o.fill = fill;
+    o.stroke = stroke;
+    o.lw = 75;
+    o
+}
+
+pub fn line(x: i32, y: i32, w: i32, h: i32, color: u32, lw: i32) -> Op {
+    let mut o = blank(OP_LINE);
+    o.x = x;
+    o.y = y;
+    o.w = w;
+    o.h = h;
+    o.stroke = color;
+    o.lw = lw;
+    o
+}
+
+pub fn dot(cx: i32, cy: i32, r: i32, color: u32) -> Op {
+    let mut o = blank(OP_DOT);
+    o.x = cx;
+    o.y = cy;
+    o.w = r;
+    o.fill = color;
+    o
+}
+
+/// Text run; y is the baseline.
+pub fn text(x: i32, baseline: i32, font: u8, size: i32, color: u32, s: &[u8]) -> Op {
+    let mut o = blank(OP_TEXT);
+    o.x = x;
+    o.y = baseline;
+    o.font = font;
+    o.size = size;
+    o.fill = color;
+    o.text.extend_from_slice(s);
+    o
+}
+
+pub struct Page {
+    pub theme: Theme,
+    pub cover: bool,
+    pub w: i32,
+    pub h: i32,
+    pub m: i32,
+    pub top: i32,
+    pub ops: Vec<Op>,
+}
+
+pub const K_KICKER: u8 = 1;
+pub const K_H1: u8 = 2;
+pub const K_H2: u8 = 3;
+pub const K_H3: u8 = 4;
+pub const K_P: u8 = 5;
+pub const K_BULLET: u8 = 6;
+pub const K_KPI: u8 = 7;
+pub const K_BAR: u8 = 8;
+pub const K_TABLE: u8 = 9;
+pub const K_ROW: u8 = 10;
+pub const K_CALLOUT: u8 = 11;
+pub const K_DIVIDER: u8 = 12;
+pub const K_BOX: u8 = 13;
+
+pub fn kind_name(k: u8) -> &'static [u8] {
+    if k == K_KICKER { return b"kicker"; }
+    if k == K_H1 { return b"h1"; }
+    if k == K_H2 { return b"h2"; }
+    if k == K_H3 { return b"h3"; }
+    if k == K_P { return b"p"; }
+    if k == K_BULLET { return b"bullet"; }
+    if k == K_KPI { return b"kpi"; }
+    if k == K_BAR { return b"bar"; }
+    if k == K_TABLE { return b"table"; }
+    if k == K_ROW { return b"row"; }
+    if k == K_CALLOUT { return b"callout"; }
+    if k == K_DIVIDER { return b"divider"; }
+    b"box"
+}
+
+/// A placed element, as seen by the linter.
+pub struct Elem {
+    pub page: usize,
+    pub line: u32,
+    pub kind: u8,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub fg: u32,
+    pub fg2: u32,
+    pub bg: u32,
+    pub size: i32,
+    pub inner_over: i32,
+}
+
+pub const I_SYNTAX: u8 = 0;
+pub const I_OVERFLOW: u8 = 1;
+pub const I_OVERLAP: u8 = 2;
+pub const I_MARGIN: u8 = 3;
+pub const I_CONTRAST: u8 = 4;
+pub const I_ORPHAN: u8 = 5;
+
+pub struct Issue {
+    pub err: bool,
+    pub kind: u8,
+    pub page: usize,
+    pub line: u32,
+    pub other: u32,
+    pub val: i64,
+    pub req: i64,
+    pub msg: Vec<u8>,
+}
+
+pub fn issue(err: bool, kind: u8, page: usize, line: u32, val: i64, msg: &[u8]) -> Issue {
+    let mut m = Vec::new();
+    m.extend_from_slice(msg);
+    Issue { err: err, kind: kind, page: page, line: line, other: 0, val: val, req: 0, msg: m }
+}
+
+pub fn issue_name(k: u8) -> &'static [u8] {
+    if k == I_SYNTAX { return b"syntax"; }
+    if k == I_OVERFLOW { return b"overflow"; }
+    if k == I_OVERLAP { return b"overlap"; }
+    if k == I_MARGIN { return b"margin"; }
+    if k == I_CONTRAST { return b"contrast"; }
+    b"orphan"
+}

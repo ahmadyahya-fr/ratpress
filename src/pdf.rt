@@ -1,0 +1,298 @@
+// Direct PDF 1.4 writer: Type1 base fonts, uncompressed content streams,
+// byte-accurate xref table.
+use alloc::vec::Vec;
+use crate::layout::{sz, L};
+use crate::metrics;
+use crate::model;
+use crate::model::{Op, Page};
+use crate::util;
+use crate::util::push;
+
+fn num(out: &mut Vec<u8>, cp: i32) {
+    util::push_cp(out, cp as i64);
+    out.push(b' ');
+}
+
+fn comp(out: &mut Vec<u8>, c: u32) {
+    let v = ((c & 255) as i64 * 1000 + 127) / 255;
+    util::push_dec(out, v, 3);
+    out.push(b' ');
+}
+
+fn color(out: &mut Vec<u8>, c: u32, op: &[u8]) {
+    comp(out, c >> 16);
+    comp(out, c >> 8);
+    comp(out, c);
+    push(out, op);
+    out.push(b'\n');
+}
+
+fn rect_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
+    if o.fill != model::NONE {
+        color(out, o.fill, b"rg");
+    }
+    if o.stroke != model::NONE {
+        color(out, o.stroke, b"RG");
+        num(out, o.lw);
+        push(out, b"w\n");
+    }
+    num(out, o.x);
+    num(out, pg.h - o.y - o.h);
+    num(out, o.w);
+    num(out, o.h);
+    push(out, b"re ");
+    if o.fill != model::NONE && o.stroke != model::NONE {
+        push(out, b"B\n");
+    } else if o.fill != model::NONE {
+        push(out, b"f\n");
+    } else {
+        push(out, b"S\n");
+    }
+}
+
+fn line_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
+    color(out, o.stroke, b"RG");
+    num(out, o.lw);
+    push(out, b"w\n");
+    num(out, o.x);
+    num(out, pg.h - o.y);
+    push(out, b"m ");
+    num(out, o.x + o.w);
+    num(out, pg.h - o.y - o.h);
+    push(out, b"l S\n");
+}
+
+fn pt(out: &mut Vec<u8>, x: i32, y: i32) {
+    num(out, x);
+    num(out, y);
+}
+
+fn dot_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
+    let (cx, cy, r) = (o.x, pg.h - o.y, o.w);
+    let k = r * 5523 / 10000;
+    color(out, o.fill, b"rg");
+    pt(out, cx + r, cy);
+    push(out, b"m\n");
+    pt(out, cx + r, cy + k); pt(out, cx + k, cy + r); pt(out, cx, cy + r);
+    push(out, b"c\n");
+    pt(out, cx - k, cy + r); pt(out, cx - r, cy + k); pt(out, cx - r, cy);
+    push(out, b"c\n");
+    pt(out, cx - r, cy - k); pt(out, cx - k, cy - r); pt(out, cx, cy - r);
+    push(out, b"c\n");
+    pt(out, cx + k, cy - r); pt(out, cx + r, cy - k); pt(out, cx + r, cy);
+    push(out, b"c f\n");
+}
+
+fn pdf_string(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'(');
+    for &c in s.iter() {
+        if c == b'(' || c == b')' || c == b'\\' {
+            out.push(b'\\');
+            out.push(c);
+        } else if c < 32 || c >= 127 {
+            out.push(b'\\');
+            out.push(b'0' + (c >> 6));
+            out.push(b'0' + ((c >> 3) & 7));
+            out.push(b'0' + (c & 7));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b')');
+}
+
+fn subst(s: &[u8], page: usize, pages: usize) -> Vec<u8> {
+    let mut a: Vec<u8> = Vec::new();
+    util::push_uint(&mut a, page as u64);
+    let mut b: Vec<u8> = Vec::new();
+    util::push_uint(&mut b, pages as u64);
+    let t = util::replace(s, b"{pages}", b.as_slice());
+    util::replace(t.as_slice(), b"{page}", a.as_slice())
+}
+
+fn text_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
+    let s = if o.subst { subst(o.text.as_slice(), page, pages) } else { util::to_vec(o.text.as_slice()) };
+    let mut x = o.x;
+    if o.align == model::AL_RIGHT {
+        x -= metrics::text_w(s.as_slice(), o.font, o.size, o.tc);
+    }
+    color(out, o.fill, b"rg");
+    push(out, b"BT /F");
+    out.push(b'0' + o.font);
+    out.push(b' ');
+    num(out, o.size);
+    push(out, b"Tf ");
+    if o.tc != 0 {
+        num(out, o.tc);
+        push(out, b"Tc ");
+    }
+    push(out, b"1 0 0 1 ");
+    pt(out, x, pg.h - o.y);
+    push(out, b"Tm ");
+    pdf_string(out, s.as_slice());
+    push(out, b" Tj");
+    if o.tc != 0 {
+        push(out, b" 0 Tc");
+    }
+    push(out, b" ET\n");
+}
+
+fn draw_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
+    if o.kind == model::OP_RECT {
+        rect_op(out, pg, o);
+    } else if o.kind == model::OP_LINE {
+        line_op(out, pg, o);
+    } else if o.kind == model::OP_DOT {
+        dot_op(out, pg, o);
+    } else {
+        text_op(out, pg, o, page, pages);
+    }
+}
+
+/// Header/footer bands and slide counters, added at render time.
+fn band_ops(l: &L, pg: &Page) -> Vec<Op> {
+    let mut v: Vec<Op> = Vec::new();
+    if pg.cover {
+        return v;
+    }
+    let th = pg.theme;
+    let fs = sz(l, 800, 1000);
+    let (left, right) = (pg.m, pg.w - pg.m);
+    if l.header.len() == 2 {
+        let ry = util::max_i(pg.m - 1000, 600);
+        v.push(model::line(left, ry, right - left, 0, th.border, 50));
+        band_text(&mut v, &l.header, left, right, ry - 500, fs, th.muted);
+    }
+    let fy = util::min_i(pg.h - pg.m + 1000, pg.h - 600);
+    if l.footer.len() == 2 {
+        v.push(model::line(left, fy, right - left, 0, th.border, 50));
+        band_text(&mut v, &l.footer, left, right, fy + 500 + fs, fs, th.muted);
+    } else if l.deck {
+        let mut f: Vec<Vec<u8>> = Vec::new();
+        f.push(Vec::new());
+        f.push(util::to_vec(b"{page} / {pages}"));
+        band_text(&mut v, &f, left, right, fy + 500 + fs, fs, th.muted);
+    }
+    v
+}
+
+fn band_text(v: &mut Vec<Op>, parts: &Vec<Vec<u8>>, left: i32, right: i32, base: i32, fs: i32, c: u32) {
+    let mut a = model::text(left, base, metrics::REG, fs, c, parts[0].as_slice());
+    a.subst = true;
+    v.push(a);
+    let mut b = model::text(right, base, metrics::REG, fs, c, parts[1].as_slice());
+    b.subst = true;
+    b.align = model::AL_RIGHT;
+    v.push(b);
+}
+
+fn content(l: &L, idx: usize) -> Vec<u8> {
+    let pg = &l.pages[idx];
+    let mut out: Vec<u8> = Vec::new();
+    color(&mut out, pg.theme.bg, b"rg");
+    push(&mut out, b"0 0 ");
+    num(&mut out, pg.w);
+    num(&mut out, pg.h);
+    push(&mut out, b"re f\n");
+    for o in pg.ops.iter() {
+        draw_op(&mut out, pg, o, idx + 1, l.pages.len());
+    }
+    let bands = band_ops(l, pg);
+    for o in bands.iter() {
+        draw_op(&mut out, pg, o, idx + 1, l.pages.len());
+    }
+    out
+}
+
+fn obj_start(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize) {
+    offs.push(out.len());
+    util::push_uint(out, id as u64);
+    push(out, b" 0 obj\n");
+}
+
+fn font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, name: &[u8]) {
+    obj_start(out, offs, id);
+    push(out, b"<< /Type /Font /Subtype /Type1 /BaseFont /");
+    push(out, name);
+    push(out, b" /Encoding /WinAnsiEncoding >>\nendobj\n");
+}
+
+fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, npages: usize) {
+    push(out, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    obj_start(out, offs, 1);
+    push(out, b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    obj_start(out, offs, 2);
+    push(out, b"<< /Type /Pages /Count ");
+    util::push_uint(out, npages as u64);
+    push(out, b" /Kids [");
+    let mut i: usize = 0;
+    while i < npages {
+        util::push_uint(out, (7 + 2 * i) as u64);
+        push(out, b" 0 R ");
+        i += 1;
+    }
+    push(out, b"] >>\nendobj\n");
+    font_obj(out, offs, 3, b"Helvetica");
+    font_obj(out, offs, 4, b"Helvetica-Bold");
+    font_obj(out, offs, 5, b"Courier");
+    obj_start(out, offs, 6);
+    push(out, b"<< /Producer (folio v1 - pure Rattle) /Creator (folio) >>\nendobj\n");
+}
+
+fn page_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L, i: usize) {
+    let pg = &l.pages[i];
+    let body = content(l, i);
+    obj_start(out, offs, 7 + 2 * i);
+    push(out, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
+    num(out, pg.w);
+    num(out, pg.h);
+    push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents ");
+    util::push_uint(out, (8 + 2 * i) as u64);
+    push(out, b" 0 R >>\nendobj\n");
+    obj_start(out, offs, 8 + 2 * i);
+    push(out, b"<< /Length ");
+    util::push_uint(out, body.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, body.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+}
+
+fn pad10(out: &mut Vec<u8>, v: usize) {
+    let mut d: Vec<u8> = Vec::new();
+    util::push_uint(&mut d, v as u64);
+    let mut k = d.len();
+    while k < 10 {
+        out.push(b'0');
+        k += 1;
+    }
+    push(out, d.as_slice());
+}
+
+fn xref(out: &mut Vec<u8>, offs: &Vec<usize>) {
+    let start = out.len();
+    push(out, b"xref\n0 ");
+    util::push_uint(out, (offs.len() + 1) as u64);
+    push(out, b"\n0000000000 65535 f \n");
+    for &o in offs.iter() {
+        pad10(out, o);
+        push(out, b" 00000 n \n");
+    }
+    push(out, b"trailer\n<< /Size ");
+    util::push_uint(out, (offs.len() + 1) as u64);
+    push(out, b" /Root 1 0 R /Info 6 0 R >>\nstartxref\n");
+    util::push_uint(out, start as u64);
+    push(out, b"\n%%EOF\n");
+}
+
+pub fn write(l: &L) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut offs: Vec<usize> = Vec::new();
+    header_objs(&mut out, &mut offs, l.pages.len());
+    let mut i: usize = 0;
+    while i < l.pages.len() {
+        page_objs(&mut out, &mut offs, l, i);
+        i += 1;
+    }
+    xref(&mut out, &offs);
+    out
+}

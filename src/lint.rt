@@ -1,0 +1,152 @@
+// Deterministic layout linter: overflow, overlap, margin, contrast, orphan.
+use alloc::vec::Vec;
+use crate::layout::L;
+use crate::model;
+use crate::model::{Elem, Issue};
+use crate::theme;
+use crate::util;
+
+fn msg_kind(m: &mut Vec<u8>, e: &Elem) {
+    util::push(m, model::kind_name(e.kind));
+    util::push(m, b" on line ");
+    util::push_uint(m, e.line as u64);
+}
+
+fn overflow(l: &L, e: &Elem, out: &mut Vec<Issue>) {
+    let pg = &l.pages[e.page];
+    let mut m: Vec<u8> = Vec::new();
+    if e.kind == model::K_BOX {
+        if e.inner_over > 0 {
+            util::push(&mut m, b"text in box on line ");
+            util::push_uint(&mut m, e.line as u64);
+            util::push(&mut m, b" needs ");
+            util::push_cp(&mut m, e.inner_over as i64);
+            util::push(&mut m, b"pt more height; enlarge h= or shorten the text");
+            out.push(model::issue(true, model::I_OVERFLOW, e.page + 1, e.line, e.inner_over as i64, m.as_slice()));
+        }
+        return;
+    }
+    let over = e.y + e.h - (pg.h - pg.m);
+    if over > 50 {
+        msg_kind(&mut m, e);
+        util::push(&mut m, b" ends ");
+        util::push_cp(&mut m, over as i64);
+        util::push(&mut m, b"pt below the bottom margin; cut content or split the slide/page");
+        out.push(model::issue(true, model::I_OVERFLOW, e.page + 1, e.line, over as i64, m.as_slice()));
+    }
+}
+
+fn margin(l: &L, e: &Elem, out: &mut Vec<Issue>) {
+    let pg = &l.pages[e.page];
+    let off_canvas = e.x < -50 || e.y < -50 || e.x + e.w > pg.w + 50 || e.y + e.h > pg.h + 50;
+    let left = if pg.cover { 0 } else { pg.m };
+    let bottom_out = e.kind == model::K_BOX && e.y + e.h > pg.h - pg.m + 50;
+    let out_m = e.x < left - 50 || e.x + e.w > pg.w - pg.m + 50 || e.y < pg.m - 50 || bottom_out;
+    if !off_canvas && !out_m {
+        return;
+    }
+    let mut m: Vec<u8> = Vec::new();
+    msg_kind(&mut m, e);
+    if off_canvas {
+        util::push(&mut m, b" extends outside the canvas");
+    } else {
+        util::push(&mut m, b" crosses the page margin");
+    }
+    util::push(&mut m, b" (x=");
+    util::push_cp(&mut m, e.x as i64);
+    util::push(&mut m, b" y=");
+    util::push_cp(&mut m, e.y as i64);
+    util::push(&mut m, b" w=");
+    util::push_cp(&mut m, e.w as i64);
+    util::push(&mut m, b" h=");
+    util::push_cp(&mut m, e.h as i64);
+    util::push(&mut m, b")");
+    out.push(model::issue(off_canvas, model::I_MARGIN, e.page + 1, e.line, 0, m.as_slice()));
+}
+
+fn overlap_pair(a: &Elem, b: &Elem, out: &mut Vec<Issue>) {
+    if a.page != b.page || a.kind == model::K_DIVIDER || b.kind == model::K_DIVIDER {
+        return;
+    }
+    let ix = util::min_i(a.x + a.w, b.x + b.w) - util::max_i(a.x, b.x);
+    let iy = util::min_i(a.y + a.h, b.y + b.h) - util::max_i(a.y, b.y);
+    if ix <= 100 || iy <= 100 {
+        return;
+    }
+    let depth = util::min_i(ix, iy);
+    let mut m: Vec<u8> = Vec::new();
+    msg_kind(&mut m, b);
+    util::push(&mut m, b" overlaps ");
+    msg_kind(&mut m, a);
+    util::push(&mut m, b" by ");
+    util::push_cp(&mut m, depth as i64);
+    util::push(&mut m, b"pt; move or resize one of them");
+    let mut is = model::issue(true, model::I_OVERLAP, b.page + 1, b.line, depth as i64, m.as_slice());
+    is.other = a.line;
+    out.push(is);
+}
+
+fn contrast_one(e: &Elem, fg: u32, out: &mut Vec<Issue>) -> bool {
+    if fg == model::NONE {
+        return false;
+    }
+    let ratio = theme::ratio_x100(fg, e.bg);
+    let req: i64 = if e.size >= 1800 { 300 } else { 450 };
+    if ratio >= req {
+        return false;
+    }
+    let mut m: Vec<u8> = Vec::new();
+    msg_kind(&mut m, e);
+    util::push(&mut m, b" has contrast ");
+    util::push_dec(&mut m, ratio, 2);
+    util::push(&mut m, b":1, below WCAG ");
+    util::push_dec(&mut m, req, 2);
+    util::push(&mut m, b":1; darken/lighten fg or bg");
+    let mut is = model::issue(true, model::I_CONTRAST, e.page + 1, e.line, ratio, m.as_slice());
+    is.req = req;
+    out.push(is);
+    true
+}
+
+fn is_heading(k: u8) -> bool {
+    k == model::K_H1 || k == model::K_H2 || k == model::K_H3
+}
+
+fn orphan(l: &L, idx: usize, out: &mut Vec<Issue>) {
+    let e = &l.elems[idx];
+    let pg = &l.pages[e.page];
+    let bottom = e.y + e.h;
+    let zone = pg.top + (pg.h - pg.m - pg.top) * 60 / 100;
+    if !is_heading(e.kind) || bottom < zone {
+        return;
+    }
+    for o in l.elems.iter() {
+        if o.page == e.page && o.y >= bottom - 100 && o.line != e.line {
+            return;
+        }
+    }
+    let mut m: Vec<u8> = Vec::new();
+    msg_kind(&mut m, e);
+    util::push(&mut m, b" sits at the bottom of the page with no content below it");
+    out.push(model::issue(false, model::I_ORPHAN, e.page + 1, e.line, 0, m.as_slice()));
+}
+
+pub fn lint(l: &L, out: &mut Vec<Issue>) {
+    let n = l.elems.len();
+    let mut i: usize = 0;
+    while i < n {
+        let e = &l.elems[i];
+        overflow(l, e, out);
+        margin(l, e, out);
+        let mut j: usize = 0;
+        while j < i {
+            overlap_pair(&l.elems[j], e, out);
+            j += 1;
+        }
+        if !contrast_one(e, e.fg, out) && e.fg2 != e.fg {
+            contrast_one(e, e.fg2, out);
+        }
+        orphan(l, i, out);
+        i += 1;
+    }
+}

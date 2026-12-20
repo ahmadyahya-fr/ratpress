@@ -1,0 +1,218 @@
+#![dialect(Rust)]
+
+// folio v1 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
+
+use alloc::vec::Vec;
+use bump::PerThread;
+
+#[global_allocator]
+static HEAP: PerThread = PerThread;
+
+mod util;
+mod metrics;
+mod theme;
+mod model;
+mod parser;
+mod layout;
+mod blocks;
+mod table;
+mod lint;
+mod pdf;
+mod spec;
+mod clock;
+
+use crate::layout::L;
+use crate::model::Issue;
+use crate::util::push;
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    let mut p = util::to_vec(path);
+    p.push(0);
+    let fd = os::open_read_cstr(p.as_slice());
+    if fd < 0 {
+        return None;
+    }
+    let mut data: Vec<u8> = Vec::new();
+    let mut buf: [u8; 16384] = [0; 16384];
+    loop {
+        let n = os::read_chunk(fd as u32, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n as usize]);
+    }
+    os::close_fd(fd as u32);
+    Some(data)
+}
+
+fn write_file(path: &[u8], data: &[u8]) -> bool {
+    let mut p = util::to_vec(path);
+    p.push(0);
+    let fd = os::open_write_cstr(p.as_slice());
+    if fd < 0 {
+        return false;
+    }
+    let ok = os::write_all(fd as u32, data);
+    os::close_fd(fd as u32);
+    ok
+}
+
+fn json_issue(out: &mut Vec<u8>, is: &Issue) {
+    push(out, b"{\"type\":\"");
+    push(out, model::issue_name(is.kind));
+    push(out, b"\"");
+    if is.page > 0 {
+        push(out, b",\"page\":");
+        util::push_uint(out, is.page as u64);
+    }
+    push(out, b",\"line\":");
+    util::push_uint(out, is.line as u64);
+    if is.kind == model::I_OVERFLOW {
+        push(out, b",\"overflow_pt\":");
+        util::push_cp(out, is.val);
+    } else if is.kind == model::I_OVERLAP {
+        push(out, b",\"other_line\":");
+        util::push_uint(out, is.other as u64);
+        push(out, b",\"overlap_pt\":");
+        util::push_cp(out, is.val);
+    } else if is.kind == model::I_CONTRAST {
+        push(out, b",\"ratio_x100\":");
+        util::push_int(out, is.val);
+        push(out, b",\"required_x100\":");
+        util::push_int(out, is.req);
+    }
+    push(out, b",\"message\":");
+    util::push_json_str(out, is.msg.as_slice());
+    push(out, b"}");
+}
+
+fn json_list(out: &mut Vec<u8>, issues: &Vec<Issue>, errors: bool) {
+    out.push(b'[');
+    let mut first = true;
+    for is in issues.iter() {
+        if is.err == errors {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            json_issue(out, is);
+        }
+    }
+    out.push(b']');
+}
+
+fn count_errors(issues: &Vec<Issue>) -> usize {
+    let mut n: usize = 0;
+    for is in issues.iter() {
+        if is.err {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Shared report body: "ok":..,"mode":..,"pages":..,"elements":..
+fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
+    push(out, b"{\"ok\":");
+    if nerr == 0 { push(out, b"true"); } else { push(out, b"false"); }
+    push(out, b",\"mode\":");
+    if l.deck { push(out, b"\"deck\""); } else { push(out, b"\"doc\""); }
+    push(out, b",\"pages\":");
+    util::push_uint(out, l.pages.len() as u64);
+    push(out, b",\"elements\":");
+    util::push_uint(out, l.elems.len() as u64);
+}
+
+fn json_tail(out: &mut Vec<u8>, issues: &Vec<Issue>, t0: u64) {
+    push(out, b",\"errors\":");
+    json_list(out, issues, true);
+    push(out, b",\"warnings\":");
+    json_list(out, issues, false);
+    push(out, b",\"time_ms\":");
+    let us = (clock::now_ns() - t0) / 1000;
+    util::push_dec(out, us as i64, 3);
+    push(out, b"}\n");
+}
+
+fn fail(msg: &[u8]) -> u8 {
+    let mut out: Vec<u8> = Vec::new();
+    push(&mut out, b"{\"ok\":false,\"errors\":[{\"type\":\"io\",\"message\":");
+    util::push_json_str(&mut out, msg);
+    push(&mut out, b"}]}\n");
+    os::write_stdout(out.as_slice());
+    2
+}
+
+/// Parse, lay out and lint. Issues end up in l.issues.
+fn build(src: &[u8]) -> L {
+    let mut cmds: Vec<parser::Cmd> = Vec::new();
+    let mut errs: Vec<Issue> = Vec::new();
+    parser::parse(src, &mut cmds, &mut errs);
+    let mut l = layout::run(&cmds, errs);
+    let mut issues: Vec<Issue> = Vec::new();
+    core::mem::swap(&mut issues, &mut l.issues);
+    lint::lint(&l, &mut issues);
+    l.issues = issues;
+    l
+}
+
+fn cmd_check(path: &[u8], t0: u64) -> u8 {
+    let src = match read_file(path) {
+        Some(s) => s,
+        None => return fail(b"cannot read input file"),
+    };
+    let l = build(src.as_slice());
+    let nerr = count_errors(&l.issues);
+    let mut out: Vec<u8> = Vec::new();
+    json_head(&mut out, &l, nerr);
+    json_tail(&mut out, &l.issues, t0);
+    os::write_stdout(out.as_slice());
+    if nerr == 0 { 0 } else { 1 }
+}
+
+fn cmd_render(path: &[u8], dest: &[u8], t0: u64) -> u8 {
+    let src = match read_file(path) {
+        Some(s) => s,
+        None => return fail(b"cannot read input file"),
+    };
+    let l = build(src.as_slice());
+    let bytes = pdf::write(&l);
+    if !write_file(dest, bytes.as_slice()) {
+        return fail(b"cannot write output file");
+    }
+    let nerr = count_errors(&l.issues);
+    let mut out: Vec<u8> = Vec::new();
+    json_head(&mut out, &l, nerr);
+    push(&mut out, b",\"output\":");
+    util::push_json_str(&mut out, dest);
+    push(&mut out, b",\"bytes\":");
+    util::push_uint(&mut out, bytes.len() as u64);
+    json_tail(&mut out, &l.issues, t0);
+    os::write_stdout(out.as_slice());
+    if nerr == 0 { 0 } else { 1 }
+}
+
+fn usage() -> u8 {
+    os::write_stderr(b"usage:\n  folio spec\n  folio check <input.folio>\n  folio render <input.folio> <output.pdf>\n");
+    2
+}
+
+fn main() -> u8 {
+    let t0 = clock::now_ns();
+    let argc = os::argv_count();
+    if argc < 2 {
+        return usage();
+    }
+    let cmd = os::argv_get(1);
+    if cmd == b"spec" {
+        os::write_stdout(spec::spec_text().as_slice());
+        return 0;
+    }
+    if cmd == b"check" && argc >= 3 {
+        return cmd_check(os::argv_get(2), t0);
+    }
+    if cmd == b"render" && argc >= 4 {
+        return cmd_render(os::argv_get(2), os::argv_get(3), t0);
+    }
+    usage()
+}

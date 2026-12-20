@@ -1,0 +1,49 @@
+# Meridian Holdings — Q4 executive financial brief (2 pages, light A4)
+doc A4
+theme light
+header "Meridian Holdings  ·  Q4 2026 Financial Brief" "Board confidential"
+footer "Prepared by Group Finance" "Page {page} of {pages}"
+
+page
+kicker "QUARTERLY REPORT"
+h1 "Q4 2026 Executive Financial Brief"
+p "Meridian closed the year ahead of plan on revenue, margin and cash generation. Growth was led by the Services division, while disciplined procurement offset input-cost inflation in Manufacturing."
+kpi "Revenue" "€248.6M" "+14.2% vs Q4 2025"
+kpi "EBITDA" "€41.3M" "+3.1 pts margin"
+kpi "Free cash flow" "€27.9M" "+€8.4M YoY"
+kpi "Net debt / EBITDA" "1.2x" "-0.4x YoY"
+h2 "Divisional performance"
+table "Division|Revenue|Growth|EBITDA margin"
+row "Services|€112.4M|+21.8%|19.6%"
+row "Manufacturing|€86.1M|+6.4%|14.2%"
+row "Distribution|€38.7M|+9.9%|11.8%"
+row "Digital|€11.4M|+41.0%|8.9%"
+row "Group total|€248.6M|+14.2%|16.6%"
+callout "Highlight" "Services crossed €100M quarterly revenue for the first time, driven by multi-year maintenance contracts signed in H1 that now represent 38% of divisional backlog."
+h2 "Outlook"
+p "We enter 2027 with a record order book of €612M and expect mid-teens revenue growth with a stable to rising EBITDA margin. Capital expenditure will step up to fund the second automated plant in Lyon."
+
+page
+h2 "Revenue by region (€M)"
+bar "France" 104 "€104.2M"
+bar "Germany" 61 "€61.0M"
+bar "Benelux" 37 "€37.4M"
+bar "Iberia" 26 "€25.8M"
+bar "Rest of world" 20 "€20.2M"
+h2 "Cash flow bridge"
+table "Item|Q4 2026|Q4 2025|Change"
+row "Operating cash flow|€46.8M|€35.2M|+€11.6M"
+row "Capital expenditure|(€14.6M)|(€12.9M)|(€1.7M)"
+row "Working capital|(€4.3M)|(€2.8M)|(€1.5M)"
+row "Free cash flow|€27.9M|€19.5M|+€8.4M"
+h2 "Risks and mitigations"
+columns
+col
+h3 "Input costs"
+p "Steel and resin prices remain volatile. 70% of 2027 volumes are hedged and pass-through clauses cover a further 18%."
+col
+h3 "Labour market"
+p "Technician hiring is the main constraint on Services growth. The Meridian Academy will certify 140 technicians in 2027."
+endcolumns
+divider
+p "All figures unaudited. EBITDA is presented before IFRS 16 adjustments. Prior-year figures restated for the Digital carve-out."
