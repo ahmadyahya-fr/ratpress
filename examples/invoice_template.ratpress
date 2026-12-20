@@ -26,7 +26,6 @@ endcolumns
 kpi "Subtotal (HT)" "{{totals.ht}}" "Excl. VAT"
 kpi "VAT ({{totals.vat_rate}})" "{{totals.vat}}" "Standard FR rate"
 kpi "Total Due (TTC)" "{{totals.ttc}}" "Due {{invoice.due_date}}" highlight
-kpi "Status" "{{invoice.status}}" "{{invoice.terms}}" {{invoice.status_tone}}
 
 h3 "Itemized Services"
 table "Description|>Qty|>Unit Price|>Line Total"

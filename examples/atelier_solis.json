@@ -45,9 +45,9 @@
     }
   ],
   "payment": {
-    "bank": "Banque Populaire Rives de Paris",
-    "iban": "FR76 1020 7000 2404 0198 7654 321",
-    "bic": "CCBPFRPPMTG",
+    "bank": "Example Commercial Bank Paris",
+    "iban": "FR76 0000 0000 0000 0000 0000 000",
+    "bic": "EXAMPLEXXX",
     "reference": "AS-2026-0418",
     "note": "Payment due within 30 days by SEPA wire transfer quoting reference AS-2026-0418. Late payment interest applies at 3x legal rate plus €40 statutory recovery indemnity (Art. L441-10 C. com.)."
   }

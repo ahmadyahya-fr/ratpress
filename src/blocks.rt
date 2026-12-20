@@ -81,13 +81,16 @@ fn kpi_palette(l: &mut L, c: &Cmd) -> (u32, u32, u32, u32, i32) {
     let th = l.th;
     let tone = c.arg(3);
     if tone.len() == 0 || tone == b"neutral" {
-        return (th.card, th.border, th.accent, th.fg, 300);
+        return (th.card, th.border, th.accent, th.fg, 250);
     }
     match theme::tone_colors(th, tone) {
-        Some((bg, fg, border)) => (bg, border, border, fg, 400),
+        Some((bg, fg, border)) => {
+            let bar = if tone == b"accent" || tone == b"highlight" { th.accent } else { fg };
+            (bg, border, bar, fg, 300)
+        }
         None => {
             layout::syntax(l, c.line, b"kpi tone must be accent, highlight, danger, success, warn or neutral");
-            (th.card, th.border, th.accent, th.fg, 300)
+            (th.card, th.border, th.accent, th.fg, 250)
         }
     }
 }
@@ -96,8 +99,11 @@ fn kpi_card(l: &mut L, c: &Cmd, x: i32, y: i32, g: &Kpi) {
     let th = l.th;
     let inner = g.w - 2 * g.pad;
     let (card_bg, border, bar_c, val_c, bar_h) = kpi_palette(l, c);
-    layout::emit(l, model::rect(x, y, g.w, g.h, card_bg, border));
-    layout::emit(l, model::rect(x, y, g.w, bar_h, bar_c, model::NONE));
+    let r = sz(l, 400, 500);
+    layout::emit(l, model::rrect(x, y, g.w, g.h, r, card_bg, border));
+    if g.w > 2 * r {
+        layout::emit(l, model::rrect(x + r, y, g.w - 2 * r, bar_h, bar_h / 2, bar_c, model::NONE));
+    }
     let mut yy = y + 300 + g.pad;
     let llh = g.ls * 14 / 10;
     let mut op = model::text(x + g.pad, yy + layout::base_off(llh, g.ls), metrics::BOLD, g.ls, th.muted, c.arg(0));
@@ -161,8 +167,11 @@ fn bar_row(l: &mut L, c: &Cmd, y: i32, v: i64, max: i64) {
     let bl = if max > 0 { (v * tw as i64 / max) as i32 } else { 0 };
     let base = y + layout::base_off(rh, fs);
     layout::emit(l, model::text(l.x0, base, metrics::REG, fs, th.fg, c.arg(0)));
-    layout::emit(l, model::rect(tx, by, tw, bt, th.card, model::NONE));
-    layout::emit(l, model::rect(tx, by, bl, bt, th.accent, model::NONE));
+    let br = bt / 4;
+    layout::emit(l, model::rrect(tx, by, tw, bt, br, th.card, model::NONE));
+    if bl > 0 {
+        layout::emit(l, model::rrect(tx, by, bl, bt, br, th.accent, model::NONE));
+    }
     let shown = if c.args.len() > 2 { c.arg(2) } else { c.arg(1) };
     let mut op = model::text(l.x0 + l.cw, base, metrics::BOLD, fs, th.fg, shown);
     op.align = model::AL_RIGHT;
@@ -212,8 +221,12 @@ pub fn callout(l: &mut L, c: &Cmd) {
     layout::need(l, h);
     layout::mark_col(l);
     let (x, y) = (l.x0, l.y);
-    layout::emit(l, model::rect(x, y, l.cw, h, th.card, model::NONE));
-    layout::emit(l, model::rect(x, y, bar, h, th.accent, model::NONE));
+    let cr = sz(l, 400, 500);
+    layout::emit(l, model::rrect(x, y, l.cw, h, cr, th.card, th.border));
+    let bi = sz(l, 300, 400);
+    if h > 2 * bi {
+        layout::emit(l, model::rrect(x + bi, y + bi, bar, h - 2 * bi, bar / 2, th.accent, model::NONE));
+    }
     layout::draw_lines(l, c.arg(0), x + bar + pad, y + pad, inner, metrics::BOLD, ts, tl, th.fg);
     layout::draw_lines(l, c.arg(1), x + bar + pad, y + pad + title_h, inner, metrics::REG, bs, bl, th.fg);
     layout::add_elem(l, c.line, model::K_CALLOUT, x, y, l.cw, h, th.fg, th.card, bs);
@@ -244,7 +257,7 @@ pub fn boxed(l: &mut L, c: &Cmd) {
     let pad = sz(l, 800, 1200);
     let fs = sz(l, 1050, 1600);
     layout::ensure_page(l);
-    layout::emit(l, model::rect(x, y, w, h, th.card, th.border));
+    layout::emit(l, model::rrect(x, y, w, h, sz(l, 400, 500), th.card, th.border));
     let inner = util::max_i(w - 2 * pad, 100);
     let (tht, _) = layout::draw_lines(l, c.qstr(0), x + pad, y + pad, inner, metrics::REG, fs, fs * 14 / 10, th.fg);
     layout::add_elem(l, c.line, model::K_BOX, x, y, w, h, th.fg, th.card, fs);
@@ -312,7 +325,7 @@ pub fn badge_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
                 y = l.y;
             }
         }
-        layout::emit(l, model::rect(x, y, bw, bh, bg, border));
+        layout::emit(l, model::rrect(x, y, bw, bh, sz(l, 350, 450), bg, border));
         let mut op = model::text(x + px, y + layout::base_off(bh, fs), metrics::BOLD, fs, fg, label);
         op.tc = tc;
         layout::emit(l, op);

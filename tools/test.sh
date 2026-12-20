@@ -409,6 +409,66 @@ PY
 cb_ok=$(json_get "$TMP/cols_bottom.json" 'j["ok"] and not j["errors"] and j["pages"]==2')
 check "regression (columns near page bottom): relocates cleanly, exit 0" "[ $rc -eq 0 ] && [ \"$cb_ok\" = True ] && pdfinfo $TMP/cols_bottom.pdf >/dev/null 2>&1" "$(cat "$TMP/cols_bottom.json")"
 
+
+echo "== v1.2 upgrades (TTF subsetting, accent-aware highlights, --verify-totals)"
+
+# 5.1 Embedded TTF subsetting (Atelier Solis v1.2 < 65 KB, emb=yes sub=yes, pdftotext + pdftoppm clean)
+"$RATPRESS" render "$ROOT/examples/invoice_template.ratpress" --data "$ROOT/examples/atelier_solis.json" --embed-font sans --verify-totals "$TMP/solis_v12_ttf.pdf" > "$TMP/solis_v12_ttf.json"; rc=$?
+ttf_sz=$(stat -c %s "$TMP/solis_v12_ttf.pdf" 2>/dev/null || echo 999999)
+ttf_fonts=$(pdffonts "$TMP/solis_v12_ttf.pdf" 2>/dev/null || true)
+ttf_txt=$(pdftotext "$TMP/solis_v12_ttf.pdf" - 2>/dev/null || true)
+check "v1.2 subsetted TTF invoice: exit 0, size $ttf_sz B (< 65536 B)" "[ $rc -eq 0 ] && [ $ttf_sz -lt 65536 ]" "$(cat "$TMP/solis_v12_ttf.json")"
+check "v1.2 pdffonts confirms emb=yes & sub=yes" "echo "$ttf_fonts" | grep -qE '[A-Z]{6}\+RatpressSans.*yes\s+yes'" "$ttf_fonts"
+check "v1.2 pdftotext extracts Euro, UNPAID, Atelier Solis, €13,680.00" "echo "$ttf_txt" | grep -q 'Atelier Solis' && echo "$ttf_txt" | grep -q 'UNPAID' && echo "$ttf_txt" | grep -q '€13,680.00'" "$ttf_txt"
+pdftoppm -png -r 100 "$TMP/solis_v12_ttf.pdf" "$TMP/solis_v12_ppm" 2>/dev/null
+check "v1.2 pdftoppm rasterizes subsetted TTF cleanly" "[ -s $TMP/solis_v12_ppm-1.png ]"
+
+# 5.2 Large system font subsetting (DejaVuSans ~760 KB -> < 55 KB total PDF)
+if [ -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+  "$RATPRESS" render "$ROOT/examples/invoice_template.ratpress" --data "$ROOT/examples/atelier_solis.json" --embed-font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$TMP/solis_v12_dejavu.pdf" > "$TMP/solis_v12_dejavu.json"; rc=$?
+  djv_sz=$(stat -c %s "$TMP/solis_v12_dejavu.pdf" 2>/dev/null || echo 999999)
+  djv_txt=$(pdftotext "$TMP/solis_v12_dejavu.pdf" - 2>/dev/null || true)
+  check "v1.2 large font subset (760KB DejaVuSans -> $djv_sz B < 55 KB)" "[ $rc -eq 0 ] && [ $djv_sz -lt 56320 ] && echo "$djv_txt" | grep -q '€13,680.00'" "$(cat "$TMP/solis_v12_dejavu.json")"
+fi
+
+# 5.3 Accent-aware highlight KPI (no hardcoded blue 0xEFF6FF / 0x1E40AF on terracotta accent)
+cat > "$TMP/accent_kpi.ratpress" <<'EOF'
+doc A4
+theme light
+accent #B45309
+h1 "Terracotta Accent Test"
+kpi "Revenue" "€120,000" "+14% YoY" highlight
+kpi "Margin" "38.2%" "Target 35%"
+EOF
+"$RATPRESS" render "$TMP/accent_kpi.ratpress" "$TMP/accent_kpi.pdf" > "$TMP/accent_kpi.json"; rc=$?
+ak_ok=$(json_get "$TMP/accent_kpi.json" 'j["ok"] and not j["errors"]')
+# Old hardcoded blue #EFF6FF is 0.937 0.965 1.000 rg; verify it is absent and terracotta tint is present
+check "v1.2 accent-aware highlight KPI: exit 0, no hardcoded blue" "[ $rc -eq 0 ] && [ "$ak_ok" = True ] && ! grep -q '0.937 0.965 1.000 rg' $TMP/accent_kpi.pdf" "$(cat "$TMP/accent_kpi.json")"
+
+# 5.4 --verify-totals catches bogus €1 total, passes valid invoice, stays silent without flag
+sed 's/€13,680.00/€1.00/g' "$ROOT/examples/atelier_solis.json" > "$TMP/bogus_total.json"
+"$RATPRESS" check "$ROOT/examples/invoice_template.ratpress" --data "$TMP/bogus_total.json" --verify-totals > "$TMP/bogus_on.json"; rc_on=$?
+bogus_type=$(json_get "$TMP/bogus_on.json" 'any(e["type"]=="math_mismatch" for e in j["errors"])')
+check "v1.2 --verify-totals catches bogus €1 total (exit 1 + math_mismatch)" "[ $rc_on -eq 1 ] && [ "$bogus_type" = True ]" "$(cat "$TMP/bogus_on.json")"
+
+"$RATPRESS" check "$ROOT/examples/invoice_template.ratpress" --data "$TMP/bogus_total.json" > "$TMP/bogus_off.json"; rc_off=$?
+check "v1.2 without --verify-totals: bogus total stays silent (exit 0)" "[ $rc_off -eq 0 ]" "$(cat "$TMP/bogus_off.json")"
+
+# 5.5 --verify-totals preserves fractional cents & ignores non-adjustment words like "Private" / "Coffee"
+cat > "$TMP/frac_math.ratpress" <<'EOF'
+doc A4
+theme light
+table "Item|>Amount"
+row "Coffee beans|100"
+subtotal "Tax|0.50"
+total "Total|100.50"
+EOF
+"$RATPRESS" check "$TMP/frac_math.ratpress" --verify-totals > "$TMP/frac_ok.json"; rc_f=$?
+check "v1.2 --verify-totals fractional cents (100 + 0.50 = 100.50): exit 0" "[ $rc_f -eq 0 ]" "$(cat "$TMP/frac_ok.json")"
+
+# 5.6 Dummy IBAN hygiene check in examples/atelier_solis.json
+check "v1.2 atelier_solis.json uses obvious placeholder IBAN" "grep -q 'FR76 0000 0000 0000 0000 0000 000' $ROOT/examples/atelier_solis.json"
+
 echo "== binary"
 size=$(stat -c %s "$RATPRESS")
 check "bin/ratpress size $((size / 1024)) KiB (< 8 MiB)" "[ $size -lt 8388608 ]"

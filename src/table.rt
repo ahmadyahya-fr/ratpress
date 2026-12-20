@@ -164,7 +164,7 @@ fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, l
         x += t.widths[c];
         c += 1;
     }
-    layout::emit(l, model::line(x0, y + h, cw, 0, th.border, 75));
+    layout::emit(l, model::line(x0, y + h, cw, 0, th.border, 50));
     let kind = if header { model::K_TABLE } else { model::K_ROW };
     layout::add_elem(l, line, kind, x0, y, cw, h, color, fill, t.fs);
     l.y = y + h;
@@ -255,7 +255,55 @@ fn draw_summary_row(l: &mut L, t: &Tbl, label: &[u8], amt: &[u8], is_total: bool
     l.y = y + h;
 }
 
-fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur: u8, has_dec: bool) -> usize {
+fn is_alpha(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() { return false; }
+    let mut i: usize = 0;
+    while i + needle.len() <= hay.len() {
+        let before_ok = i == 0 || !is_alpha(hay[i - 1]);
+        let after_ok = i + needle.len() == hay.len() || !is_alpha(hay[i + needle.len()]);
+        if before_ok && after_ok {
+            let mut ok = true;
+            let mut j: usize = 0;
+            while j < needle.len() {
+                let mut a = hay[i + j];
+                if a >= b'A' && a <= b'Z' { a += 32; }
+                if a != needle[j] { ok = false; break; }
+                j += 1;
+            }
+            if ok { return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_adjustment_label(lab: &[u8]) -> bool {
+    contains_ci(lab, b"vat") || contains_ci(lab, b"tva") || contains_ci(lab, b"tax")
+        || contains_ci(lab, b"gst") || contains_ci(lab, b"hst")
+        || contains_ci(lab, b"discount") || contains_ci(lab, b"shipping")
+        || contains_ci(lab, b"freight") || contains_ci(lab, b"fee")
+        || contains_ci(lab, b"credit") || contains_ci(lab, b"deposit")
+        || contains_ci(lab, b"withholding")
+}
+
+fn math_err(l: &mut L, line: u32, kind: &[u8], expected: &[u8], actual: &[u8]) {
+    let mut m: Vec<u8> = Vec::new();
+    util::push(&mut m, kind);
+    util::push(&mut m, b" mismatch: expected ");
+    util::push(&mut m, expected);
+    util::push(&mut m, b", got ");
+    util::push(&mut m, actual);
+    let page = layout::cur_page(l) + 1;
+    l.issues.push(model::issue(true, model::I_MATH, page, line, 0, m.as_slice()));
+}
+
+fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur: u8, mut has_dec: bool, has_nums: bool) -> usize {
+    let mut running: i64 = sum;
+    let mut saw_subtotal = false;
     while k < cmds.len() {
         let kw = cmds[k].kw.as_slice();
         if kw != b"subtotal" && kw != b"total" { break; }
@@ -263,24 +311,55 @@ fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur
         let a0 = cmds[k].arg(0);
         if a0 == b"auto" {
             let lab: &[u8] = if cmds[k].arg(1).len() > 0 { cmds[k].arg(1) } else if is_total { &b"Total"[..] } else { &b"Subtotal"[..] };
-            let amt = format_money(sum, cur, has_dec);
+            let target = if is_total { running } else { sum };
+            let amt = format_money(target, cur, has_dec || (target % 100 != 0));
             draw_summary_row(l, t, lab, amt.as_slice(), is_total, cmds[k].line);
+            if !is_total { saw_subtotal = true; }
         } else {
             let parts = util::split_cells(a0);
             let lab = if parts.len() > 0 { parts[0].as_slice() } else { b"" };
             let amt = if parts.len() > 1 { parts[1].as_slice() } else { b"" };
             draw_summary_row(l, t, lab, amt, is_total, cmds[k].line);
+            match parse_money(amt) {
+                Some((v, c2, d2)) => {
+                    let eff_cur = if cur != 0 { cur } else { c2 };
+                    if d2 { has_dec = true; }
+                    if is_total {
+                        let eff_dec = has_dec || (running % 100 != 0);
+                        if l.verify_totals && has_nums && v != running {
+                            let exp = format_money(running, eff_cur, eff_dec);
+                            math_err(l, cmds[k].line, b"total", exp.as_slice(), amt);
+                        }
+                    } else if is_adjustment_label(lab) || saw_subtotal {
+                        running += v;
+                    } else {
+                        let eff_dec = has_dec || (sum % 100 != 0);
+                        if l.verify_totals && has_nums && v != sum {
+                            let exp = format_money(sum, eff_cur, eff_dec);
+                            math_err(l, cmds[k].line, b"subtotal", exp.as_slice(), amt);
+                        }
+                        saw_subtotal = true;
+                    }
+                }
+                None => {
+                    if is_total && l.verify_totals && has_nums {
+                        let exp = format_money(running, cur, has_dec || (running % 100 != 0));
+                        math_err(l, cmds[k].line, b"total", exp.as_slice(), amt);
+                    }
+                }
+            }
         }
         k += 1;
     }
     k
 }
 
-fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>) -> (i64, u8, bool) {
+fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>) -> (i64, u8, bool, bool) {
     let ncol = t.widths.len();
     let mut sum: i64 = 0;
     let mut cur: u8 = 0;
     let mut has_dec = false;
+    let mut has_nums = false;
     let mut k = i + 1;
     while k < j {
         let cells = cells_of(&cmds[k], ncol);
@@ -290,6 +369,7 @@ fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec
         if ncol > 0 {
             if let Some((v, c, d)) = parse_money(cells[ncol - 1].as_slice()) {
                 sum += v;
+                has_nums = true;
                 if c != 0 { cur = c; }
                 if d { has_dec = true; }
             }
@@ -302,7 +382,7 @@ fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec
         draw_row(l, t, &cells, false, (k - i) % 2 == 0, cmds[k].line);
         k += 1;
     }
-    (sum, cur, has_dec)
+    (sum, cur, has_dec, has_nums)
 }
 
 pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
@@ -323,8 +403,8 @@ pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     layout::need(l, first_h);
     layout::mark_col(l);
     draw_row(l, &t, &head_full, true, false, cmds[i].line);
-    let (sum, cur, has_dec) = body_rows(l, &t, cmds, i, j, &head_full);
-    let end = summary_rows(l, &t, cmds, j, sum, cur, has_dec);
+    let (sum, cur, has_dec, has_nums) = body_rows(l, &t, cmds, i, j, &head_full);
+    let end = summary_rows(l, &t, cmds, j, sum, cur, has_dec, has_nums);
     l.y += sz(l, 1400, 1600);
     end
 }

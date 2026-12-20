@@ -22,6 +22,7 @@ pub struct Op {
     pub fill: u32,
     pub stroke: u32,
     pub lw: i32,
+    pub r: i32,
     pub font: u8,
     pub size: i32,
     pub tc: i32,
@@ -32,7 +33,7 @@ pub struct Op {
 
 fn blank(kind: u8) -> Op {
     Op {
-        kind: kind, x: 0, y: 0, w: 0, h: 0, fill: NONE, stroke: NONE, lw: 0,
+        kind: kind, x: 0, y: 0, w: 0, h: 0, fill: NONE, stroke: NONE, lw: 0, r: 0,
         font: 1, size: 0, tc: 0, align: AL_LEFT, subst: false, text: Vec::new(),
     }
 }
@@ -45,7 +46,14 @@ pub fn rect(x: i32, y: i32, w: i32, h: i32, fill: u32, stroke: u32) -> Op {
     o.h = h;
     o.fill = fill;
     o.stroke = stroke;
-    o.lw = 75;
+    o.lw = 60;
+    o
+}
+
+pub fn rrect(x: i32, y: i32, w: i32, h: i32, r: i32, fill: u32, stroke: u32) -> Op {
+    let mut o = rect(x, y, w, h, fill, stroke);
+    o.r = r;
+    o.lw = 55;
     o
 }
 
@@ -148,6 +156,7 @@ pub const I_MARGIN: u8 = 3;
 pub const I_CONTRAST: u8 = 4;
 pub const I_ORPHAN: u8 = 5;
 pub const I_WRAP_TRUNCATED: u8 = 6;
+pub const I_MATH: u8 = 7;
 
 pub struct Issue {
     pub err: bool,
@@ -173,5 +182,6 @@ pub fn issue_name(k: u8) -> &'static [u8] {
     if k == I_MARGIN { return b"margin"; }
     if k == I_CONTRAST { return b"contrast"; }
     if k == I_WRAP_TRUNCATED { return b"wrap_truncated"; }
+    if k == I_MATH { return b"math_mismatch"; }
     b"orphan"
 }

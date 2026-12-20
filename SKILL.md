@@ -3,16 +3,16 @@ name: ratpress
 description: Create polished PDF documents (A4/letter reports, invoices, briefs, memos) and 16:9 slide decks (pitch decks, board updates) from a compact declarative `.ratpress` text file, with opt-in embedded TrueType fonts, JSON template compilation (`--data`), and a deterministic layout linter that reports overflow, overlap, margin, contrast, orphan and truncation defects as JSON. Use whenever the user wants a PDF report, invoice, executive brief, one-pager, slide deck or presentation rendered to PDF.
 ---
 
-# ratpress v1.1: agent-first PDF & slide deck engine
+# ratpress v1.2: agent-first PDF & slide deck engine
 
-`ratpress` turns a small line-based `.ratpress` file into a self-contained PDF 1.4. It is a single static binary (`bin/ratpress`, 100% pure Rattle, zero browser/runtime dependencies). Default Base-14 Helvetica PDFs are ~7 KB and render in 2–5 ms; opt-in TrueType font embedding (`font sans` / `--embed-font`) and JSON template compilation (`--data`) support client-facing documents and zero-AI-token recurring reports.
+`ratpress` turns a small line-based `.ratpress` file into a self-contained PDF 1.4. It is a standalone single binary (`bin/ratpress`, 100% pure Rattle, zero shared-library or browser/runtime dependencies). Default Base-14 Helvetica PDFs are ~8–10 KB and render in ~1.5–3 ms; opt-in TrueType font embedding (`font sans` / `--embed-font`) includes built-in pure-Rattle glyph subsetting + FlateDecode compression (~23–35 KB PDFs), and `--data` JSON templates + opt-in `--verify-totals` math checks support client-facing invoices and zero-AI-token recurring reports.
 
 ## Workflow
 
 1. Run `ratpress spec` once to get the full language reference (~950 tokens).
 2. Write `name.ratpress` (or a reusable template with `{{key}}` and `{{#each items}}...{{/each}}`).
-3. Run `ratpress check name.ratpress [--data data.json] [--embed-font sans]`. Fix every entry in `errors` at the `line` it names until `"ok":true`.
-4. Run `ratpress render name.ratpress [--data data.json] [--embed-font sans] name.pdf`.
+3. Run `ratpress check name.ratpress [--data data.json] [--embed-font sans] [--verify-totals]`. Fix every entry in `errors` at the `line` it names until `"ok":true`.
+4. Run `ratpress render name.ratpress [--data data.json] [--embed-font sans] [--verify-totals] name.pdf`.
 5. Optional: run `pdftoppm -png -r 150 name.pdf preview` and inspect the pages.
 
 Exit codes are `0` when there are no errors, `1` when there are lint or syntax errors, and `2` for usage or I/O failures.
@@ -60,4 +60,5 @@ ratpress render examples/invoice_template.ratpress --data examples/atelier_solis
 | `contrast` | WCAG 2.1 ratio < 4.5:1 (or < 3:1 for >=18pt). Darken/lighten fg or bg. |
 | `orphan` (warning) | Heading sits at page bottom with nothing below it. |
 | `wrap_truncated` (warning) | A single text block exceeded 2,001 wrapped lines. Split into paragraphs. |
+| `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. |
 | `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, or unterminated quote. |
