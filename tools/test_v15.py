@@ -1236,11 +1236,9 @@ try:
     check("ratpress v1.5.1" in dockerfile.splitlines()[1] and "1.5.0" not in "".join(
         ln for ln in dockerfile.splitlines() if ln.startswith("ARG RATPRESS_VERSION") or ln.startswith("# ratpress v")),
         "Dockerfile header comment says v1.5.1 and no version line still says 1.5.0")
-    sha_at = dockerfile.index("ARG RATPRESS_SHA256=")
-    sha_note = dockerfile[dockerfile.index("ARG RATPRESS_VERSION"):sha_at]
-    check(re.search(r"^ARG RATPRESS_SHA256=[0-9a-f]{64}$", dockerfile, re.M) is not None
-          and "v1.5.1" in sha_note and "SHA-256" in sha_note and "published" in sha_note,
-          "Dockerfile documents that RATPRESS_SHA256 must be replaced with the v1.5.1 release zip SHA-256 once published")
+    m_sha = re.search(r"^ARG RATPRESS_SHA256=([0-9a-f]{64})$", dockerfile, re.M)
+    check(m_sha is not None and len(set(m_sha.group(1))) > 1 and "sha256sum -c -" in dockerfile,
+          "Dockerfile pins a real 64-hex RATPRESS_SHA256 and verifies the release zip with sha256sum -c -")
 
     print("== 10. v1.5.1 Polish: Factur-X Invoice Number & Currency, Custom Template Cross-Check, NOTICE, MCP Version")
 
