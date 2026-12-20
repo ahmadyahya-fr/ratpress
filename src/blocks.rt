@@ -97,31 +97,62 @@ fn kpi_palette(l: &mut L, c: &Cmd) -> (u32, u32, u32, u32, i32) {
     }
 }
 
+fn solid_sub_color(l: &L, s: &[u8], card_bg: u32, on_c: u32) -> u32 {
+    if s.len() > 0 && s[0] == b'+' {
+        if theme::ratio_x100(0x86EFAC, card_bg) >= 450 { return 0x86EFAC; }
+        if theme::ratio_x100(l.th.pos, card_bg) >= 450 { return l.th.pos; }
+        return on_c;
+    }
+    if s.len() > 0 && (s[0] == b'-' || s[0] == 0x96) {
+        if theme::ratio_x100(0xFCA5A5, card_bg) >= 450 { return 0xFCA5A5; }
+        if theme::ratio_x100(l.th.neg, card_bg) >= 450 { return l.th.neg; }
+        return on_c;
+    }
+    let soft = theme::blend(on_c, card_bg, 22, 100);
+    if theme::ratio_x100(soft, card_bg) >= 450 { soft } else { on_c }
+}
+
 fn kpi_card(l: &mut L, c: &Cmd, x: i32, y: i32, g: &Kpi) {
     let th = l.th;
     let inner = g.w - 2 * g.pad;
-    let (card_bg, border, bar_c, val_c, bar_h) = kpi_palette(l, c);
+    let is_solid = c.arg(3) == b"highlight";
+    let (card_bg, border, bar_c, val_c, bar_h) = if is_solid {
+        let on_c = theme::on_color(th.accent);
+        (th.accent, th.accent, model::NONE, on_c, 0)
+    } else {
+        kpi_palette(l, c)
+    };
+    let label_c = if is_solid {
+        let lc = theme::blend(val_c, card_bg, 18, 100);
+        if theme::ratio_x100(lc, card_bg) >= 450 { lc } else { val_c }
+    } else {
+        th.muted
+    };
     let r = sz(l, 400, 500);
     layout::emit(l, model::rrect(x, y, g.w, g.h, r, card_bg, border));
-    if g.w > 2 * r {
+    if bar_h > 0 && g.w > 2 * r {
         layout::emit(l, model::rrect(x + r, y, g.w - 2 * r, bar_h, bar_h / 2, bar_c, model::NONE));
     }
     let mut yy = y + 300 + g.pad;
     let llh = g.ls * 14 / 10;
-    let mut op = model::text(x + g.pad, yy + layout::base_off(llh, g.ls), metrics::BOLD, g.ls, th.muted, c.arg(0));
+    let mut op = model::text(x + g.pad, yy + layout::base_off(llh, g.ls), metrics::BOLD, g.ls, label_c, c.arg(0));
     op.tc = sz(l, 40, 60);
     layout::emit(l, op);
     yy += llh + 300;
     let vlh = g.vs * 115 / 100;
-    layout::emit(l, model::text(x + g.pad, yy + layout::base_off(vlh, g.vs), metrics::BOLD, g.vs, val_c, c.arg(1)));
+    let mut vs = if is_solid { g.vs * 108 / 100 } else { g.vs };
+    while vs > g.vs && layout::text_w_l(l, c.arg(1), metrics::BOLD, vs, 0) > inner {
+        vs -= 50;
+    }
+    layout::emit(l, model::text(x + g.pad, yy + layout::base_off(vlh, vs), metrics::BOLD, vs, val_c, c.arg(1)));
     yy += vlh + 300;
-    let sc = sub_color(l, c.arg(2));
+    let sc = if is_solid { solid_sub_color(l, c.arg(2), card_bg, val_c) } else { sub_color(l, c.arg(2)) };
     layout::draw_lines(l, c.arg(2), x + g.pad, yy, inner, metrics::REG, g.ss, g.ss * 14 / 10, sc);
     layout::add_elem(l, c.line, model::K_KPI, x, y, g.w, g.h, val_c, card_bg, g.ls);
     let n = l.elems.len() - 1;
     l.elems[n].fg2 = sc;
     let lw = layout::text_w_l(l, c.arg(0), metrics::BOLD, g.ls, sz(l, 40, 60));
-    let vw = layout::text_w_l(l, c.arg(1), metrics::BOLD, g.vs, 0);
+    let vw = layout::text_w_l(l, c.arg(1), metrics::BOLD, vs, 0);
     if lw > inner { fit_warn(l, c.line, b"kpi label", lw - inner); }
     if vw > inner { fit_warn(l, c.line, b"kpi value", vw - inner); }
 }

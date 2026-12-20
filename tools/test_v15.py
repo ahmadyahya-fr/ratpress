@@ -396,10 +396,20 @@ try:
         f.write('p "Montant: 1 234,56 € — « Guillemets » ‘simples’ “doubles”"\n')
     with open(fr_xml, "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>'
-                '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">'
+                '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
+                ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">'
                 '<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
                 '<ram:ID>urn:cen.eu:en16931:2017</ram:ID>'
                 '</ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>'
+                '<rsm:ExchangedDocument><ram:ID>FR-2026-0001</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>'
+                '<rsm:SupplyChainTradeTransaction>'
+                '<ram:ApplicableHeaderTradeSettlement>'
+                '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+                '<ram:GrandTotalAmount>1234.56</ram:GrandTotalAmount>'
+                '<ram:DuePayableAmount>1234.56</ram:DuePayableAmount>'
+                '</ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+                '</ram:ApplicableHeaderTradeSettlement>'
+                '</rsm:SupplyChainTradeTransaction>'
                 '</rsm:CrossIndustryInvoice>')
     rf = run(["render", fr_src, "--embed-font", FONT_REG, "--attach-xml", fr_xml, "--facturx", fr_pdf])
     check(rf.returncode == 0, f"Factur-X French PDF render exited 0 (stderr={rf.stderr.decode()!r})")
@@ -593,6 +603,99 @@ try:
         s = os.path.join(tmp, "bad_png_check.ratpress")
         open(s, "w").write(f'image "{bpath}" 40 left\n')
         check(run(["check", s]).returncode != 0, f"Strict PNG rejected {bdesc}")
+
+    print("== 8. v1.5.1 Strict Factur-X CII Validation, Invoice Pagination & Polish")
+    # 8a. Reject dummy XML like <example>CrossIndustryInvoice</example>
+    fx_dummy = os.path.join(tmp, "fx_dummy.xml")
+    open(fx_dummy, "w", encoding="utf-8").write("<example>CrossIndustryInvoice</example>")
+    r_dummy = run(["render", fr_src, "--embed-font", "sans", "--attach-xml", fx_dummy, "--facturx", os.path.join(tmp, "fx_dummy.pdf")])
+    check(r_dummy.returncode != 0 and b"CrossIndustryInvoice" in r_dummy.stderr,
+          f"Strict --facturx rejected dummy <example>CrossIndustryInvoice</example> (stderr={r_dummy.stderr.decode()!r})")
+
+    # 8b. Reject missing UN/CEFACT CII namespace
+    fx_no_ns = os.path.join(tmp, "fx_no_ns.xml")
+    open(fx_no_ns, "w", encoding="utf-8").write(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<CrossIndustryInvoice>'
+        '<ExchangedDocumentContext></ExchangedDocumentContext>'
+        '<ExchangedDocument></ExchangedDocument>'
+        '<SupplyChainTradeTransaction><ApplicableHeaderTradeSettlement>'
+        '<GrandTotalAmount>100.00</GrandTotalAmount>'
+        '</ApplicableHeaderTradeSettlement></SupplyChainTradeTransaction>'
+        '</CrossIndustryInvoice>'
+    )
+    r_no_ns = run(["render", fr_src, "--embed-font", "sans", "--attach-xml", fx_no_ns, "--facturx", os.path.join(tmp, "fx_no_ns.pdf")])
+    check(r_no_ns.returncode != 0 and b"namespace" in r_no_ns.stderr,
+          f"Strict --facturx rejected missing UN/CEFACT CII namespace (stderr={r_no_ns.stderr.decode()!r})")
+
+    # 8c. Reject missing required CII sections (ExchangedDocument, SupplyChainTradeTransaction, monetary total)
+    fx_missing_cases = [
+        ("missing ExchangedDocument",
+         '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">'
+         '<rsm:ExchangedDocumentContext></rsm:ExchangedDocumentContext>'
+         '<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>'
+         '<ram:GrandTotalAmount>10.00</ram:GrandTotalAmount>'
+         '</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction>'
+         '</rsm:CrossIndustryInvoice>'),
+        ("missing SupplyChainTradeTransaction",
+         '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">'
+         '<rsm:ExchangedDocumentContext></rsm:ExchangedDocumentContext>'
+         '<rsm:ExchangedDocument></rsm:ExchangedDocument>'
+         '</rsm:CrossIndustryInvoice>'),
+        ("missing monetary total (GrandTotalAmount/DuePayableAmount)",
+         '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">'
+         '<rsm:ExchangedDocumentContext></rsm:ExchangedDocumentContext>'
+         '<rsm:ExchangedDocument></rsm:ExchangedDocument>'
+         '<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>'
+         '</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction>'
+         '</rsm:CrossIndustryInvoice>'),
+    ]
+    for desc, payload in fx_missing_cases:
+        p_xml = os.path.join(tmp, "fx_bad.xml")
+        open(p_xml, "w", encoding="utf-8").write('<?xml version="1.0" encoding="UTF-8"?>' + payload)
+        r_bad = run(["render", fr_src, "--embed-font", "sans", "--attach-xml", p_xml, "--facturx", os.path.join(tmp, "fx_bad.pdf")])
+        check(r_bad.returncode != 0, f"Strict --facturx rejected XML with {desc}")
+
+    # 8d. Valid Factur-X CII XML passes and embeds cleanly in PDF/A-3b
+    fx_ok_pdf = os.path.join(tmp, "fx_ok.pdf")
+    r_fx_ok = run(["render", fr_src, "--embed-font", "sans", "--attach-xml", fr_xml, "--facturx", fx_ok_pdf])
+    check(r_fx_ok.returncode == 0 and os.path.exists(fx_ok_pdf),
+          f"Strict --facturx accepted valid UN/CEFACT CII XML (stderr={r_fx_ok.stderr.decode()!r})")
+    if r_fx_ok.returncode == 0:
+        fx_out_dir = os.path.join(tmp, "fx_ext")
+        os.makedirs(fx_out_dir, exist_ok=True)
+        subprocess.run(["pdfdetach", "-saveall", "-o", fx_out_dir, fx_ok_pdf], check=True)
+        ext_xml = open(os.path.join(fx_out_dir, "factur-x.xml"), "rb").read()
+        check(ext_xml == open(fr_xml, "rb").read(), "Valid Factur-X CII XML embedded and extracted byte-for-byte")
+
+    # 8e. Orphan pagination regression: 3, 4, and 5 item invoices with structured bank details + payment notes fit cleanly on 1 page
+    with open(os.path.join(ROOT, "examples", "atelier_solis.json"), "r", encoding="utf-8") as f:
+        base_inv = json.load(f)
+    for n_items in (3, 4, 5):
+        inv_case = json.loads(json.dumps(base_inv))
+        inv_case.pop("totals", None)
+        while len(inv_case["items"]) < n_items:
+            idx = len(inv_case["items"]) + 1
+            inv_case["items"].append({
+                "description": f"Deliverable Package #{idx}",
+                "qty": "1",
+                "unit_price": "€1,000.00",
+                "total": "€1,000.00",
+            })
+        inv_jp = os.path.join(tmp, f"inv_{n_items}.json")
+        inv_pdf = os.path.join(tmp, f"inv_{n_items}.pdf")
+        with open(inv_jp, "w", encoding="utf-8") as f:
+            json.dump(inv_case, f)
+        ri = run(["render", "--preset", "invoice", "--data", inv_jp, "--embed-font", "sans", inv_pdf])
+        check(ri.returncode == 0, f"Preset invoice ({n_items} items + bank details + notes) rendered exit 0")
+        if ri.returncode == 0:
+            meta = json.loads(ri.stdout.decode("utf-8"))
+            check(meta.get("pages") == 1 and len(meta.get("errors", [])) == 0 and len(meta.get("warnings", [])) == 0,
+                  f"Preset invoice ({n_items} items + structured bank details + notes) fits cleanly on 1 page (pages={meta.get('pages')}, warnings={meta.get('warnings')})")
+            if n_items == 3:
+                inv_txt = subprocess.check_output(["pdftotext", inv_pdf, "-"]).decode("utf-8")
+                check("Computed VAT" not in inv_txt and "Excl. VAT" not in inv_txt,
+                      "Preset invoice drops redundant 'Computed VAT' and 'Excl. VAT' subtitles")
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

@@ -16,7 +16,7 @@
     "terms": "NET 30",
     "po_ref": "MV-PO-2026-119",
     "status": "UNPAID",
-    "status_tone": "danger"
+    "status_tone": "warn"
   },
   "totals": {
     "ht": "€11,400.00",

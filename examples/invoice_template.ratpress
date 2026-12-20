@@ -23,8 +23,8 @@ kv "Due Date" "{{invoice.due_date}}"
 kv "PO Reference" "{{invoice.po_ref}}"
 endcolumns
 
-kpi "Subtotal (HT)" "{{totals.ht}}" "Excl. VAT"
-kpi "VAT ({{totals.vat_rate}})" "{{totals.vat}}" "Standard FR rate"
+kpi "Subtotal (HT)" "{{totals.ht}}" ""
+kpi "VAT ({{totals.vat_rate}})" "{{totals.vat}}" ""
 kpi "Total Due (TTC)" "{{totals.ttc}}" "Due {{invoice.due_date}}" highlight
 
 h3 "Itemized Services"
@@ -36,10 +36,12 @@ subtotal auto "Subtotal (HT)"
 subtotal "VAT ({{totals.vat_rate}})|{{totals.vat}}"
 total "Total Due (TTC)|{{totals.ttc}}"
 
+columns 2
 h3 "Payment Instructions"
 kv "Bank" "{{payment.bank}}"
 kv "IBAN" "{{payment.iban}}"
 kv "BIC / SWIFT" "{{payment.bic}}"
 kv "Transfer Ref." "{{payment.reference}}"
-
+col
 callout "Payment Terms & Notes" "{{payment.note}}"
+endcolumns

@@ -225,7 +225,7 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     cmd1(&mut cmds, b"kicker", if is_credit { b"CREDIT NOTE" } else { b"COMMERCIAL INVOICE" });
     cmd1(&mut cmds, b"h1", issuer_name.as_slice());
     let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else { b"UNPAID" });
-    let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else { b"danger" });
+    let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else { b"warn" });
     cmd2_qb(&mut cmds, b"badge", status.as_slice(), status_tone.as_slice());
     let terms = str_or(root, b"invoice.terms", b"terms", b"NET 30");
     cmd2_qb(&mut cmds, b"badge", terms.as_slice(), b"neutral");
@@ -424,8 +424,8 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     }
     let mut due_sub = util::to_vec(b"Due ");
     util::push(&mut due_sub, due_date.as_slice());
-    cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"Excl. VAT", false);
-    cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"Computed VAT", false);
+    cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"", false);
+    cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"", false);
     cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true);
 
     // Itemized table
@@ -481,14 +481,25 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     let bic = str_at(root, b"payment.bic");
     let pref = str_at(root, b"payment.reference");
     let note = str_or(root, b"payment.note", b"notes", b"");
-    if bank.len() > 0 || iban.len() > 0 || bic.len() > 0 || pref.len() > 0 {
+    let has_bank = bank.len() > 0 || iban.len() > 0 || bic.len() > 0 || pref.len() > 0;
+    let has_note = note.len() > 0;
+    if has_bank && has_note {
+        cmd1_bare(&mut cmds, b"columns", b"2");
         cmd1(&mut cmds, b"h3", b"Payment Instructions");
         if bank.len() > 0 { cmd2(&mut cmds, b"kv", b"Bank", bank.as_slice()); }
         if iban.len() > 0 { cmd2(&mut cmds, b"kv", b"IBAN", iban.as_slice()); }
         if bic.len() > 0 { cmd2(&mut cmds, b"kv", b"BIC / SWIFT", bic.as_slice()); }
         if pref.len() > 0 { cmd2(&mut cmds, b"kv", b"Transfer Ref.", pref.as_slice()); }
-    }
-    if note.len() > 0 {
+        cmds.push(mk_cmd((cmds.len() + 1) as u32, b"col"));
+        cmd2(&mut cmds, b"callout", b"Payment Terms & Notes", note.as_slice());
+        cmds.push(mk_cmd((cmds.len() + 1) as u32, b"endcolumns"));
+    } else if has_bank {
+        cmd1(&mut cmds, b"h3", b"Payment Instructions");
+        if bank.len() > 0 { cmd2(&mut cmds, b"kv", b"Bank", bank.as_slice()); }
+        if iban.len() > 0 { cmd2(&mut cmds, b"kv", b"IBAN", iban.as_slice()); }
+        if bic.len() > 0 { cmd2(&mut cmds, b"kv", b"BIC / SWIFT", bic.as_slice()); }
+        if pref.len() > 0 { cmd2(&mut cmds, b"kv", b"Transfer Ref.", pref.as_slice()); }
+    } else if has_note {
         cmd2(&mut cmds, b"callout", b"Payment Terms & Notes", note.as_slice());
     }
     if let Some(qv) = json::lookup(root, b"qr") {

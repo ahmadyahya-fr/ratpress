@@ -358,20 +358,208 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn is_valid_facturx_xml(data: &[u8]) -> bool {
+fn is_xml_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+fn is_xml_name_char(b: u8) -> bool {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_'
+        || b == b'-'
+        || b == b'.'
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.len() == 0 || start + needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = start;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_xml_prolog(data: &[u8]) -> Option<usize> {
     let mut i: usize = 0;
     if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
         i = 3;
     }
-    while i < data.len() && (data[i] == b' ' || data[i] == b'	' || data[i] == b'
-' || data[i] == b'
-') {
+    loop {
+        while i < data.len() && is_xml_ws(data[i]) {
+            i += 1;
+        }
+        if i + 2 <= data.len() && data[i] == b'<' && data[i + 1] == b'?' {
+            match find_bytes(data, b"?>", i + 2) {
+                Some(end) => { i = end + 2; continue; }
+                None => return None,
+            }
+        }
+        if i + 4 <= data.len() && &data[i..i + 4] == b"<!--" {
+            match find_bytes(data, b"-->", i + 4) {
+                Some(end) => { i = end + 3; continue; }
+                None => return None,
+            }
+        }
+        break;
+    }
+    if i < data.len() && data[i] == b'<' { Some(i) } else { None }
+}
+
+fn trim_xml_trailing(data: &[u8]) -> usize {
+    let mut end = data.len();
+    loop {
+        while end > 0 && is_xml_ws(data[end - 1]) {
+            end -= 1;
+        }
+        if end >= 7 && &data[end - 3..end] == b"-->" {
+            let mut j = end - 3;
+            let mut found = false;
+            while j >= 4 {
+                if &data[j - 4..j] == b"<!--" {
+                    end = j - 4;
+                    found = true;
+                    break;
+                }
+                j -= 1;
+            }
+            if found { continue; }
+        }
+        break;
+    }
+    end
+}
+
+fn matches_local_name(tag: &[u8], local: &[u8]) -> bool {
+    if tag == local {
+        return true;
+    }
+    if tag.len() > local.len() + 1 {
+        let colon = tag.len() - local.len() - 1;
+        if tag[colon] == b':' && &tag[colon + 1..] == local {
+            let mut k: usize = 0;
+            while k < colon {
+                if !is_xml_name_char(tag[k]) {
+                    return false;
+                }
+                k += 1;
+            }
+            return colon > 0;
+        }
+    }
+    false
+}
+
+/// Check that `hay` contains both an opening tag `<[prefix:]local[ws|>]`
+/// and a closing tag `</[prefix:]local[ws]*>`.
+fn has_xml_element(hay: &[u8], local: &[u8]) -> bool {
+    let mut has_open = false;
+    let mut has_close = false;
+    let mut i: usize = 0;
+    while i < hay.len() {
+        if hay[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= hay.len() && &hay[i..i + 4] == b"<!--" {
+            match find_bytes(hay, b"-->", i + 4) {
+                Some(end) => { i = end + 3; continue; }
+                None => return false,
+            }
+        }
+        let closing = i + 1 < hay.len() && hay[i + 1] == b'/';
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let mut j = name_start;
+        while j < hay.len() && (is_xml_name_char(hay[j]) || hay[j] == b':') {
+            j += 1;
+        }
+        if j > name_start && j < hay.len() {
+            let tag = &hay[name_start..j];
+            if matches_local_name(tag, local) {
+                if closing {
+                    let mut k = j;
+                    while k < hay.len() && is_xml_ws(hay[k]) { k += 1; }
+                    if k < hay.len() && hay[k] == b'>' {
+                        has_close = true;
+                    }
+                } else if is_xml_ws(hay[j]) || hay[j] == b'>' {
+                    if let Some(gt) = find_bytes(hay, b">", j) {
+                        if gt > name_start && hay[gt - 1] != b'/' {
+                            has_open = true;
+                        }
+                    }
+                }
+            }
+        }
+        if has_open && has_close {
+            return true;
+        }
         i += 1;
     }
-    if i >= data.len() || data[i] != b'<' {
-        return false;
+    false
+}
+
+fn validate_facturx_xml(data: &[u8]) -> Result<(), &'static [u8]> {
+    let root_start = match skip_xml_prolog(data) {
+        Some(pos) => pos,
+        None => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
+    };
+    let end = trim_xml_trailing(data);
+    if end <= root_start + 2 {
+        return Err(b"attach_xml is not valid XML: truncated root element");
     }
-    contains_bytes(&data[i..], b"CrossIndustryInvoice")
+    let mut name_end = root_start + 1;
+    while name_end < end && (is_xml_name_char(data[name_end]) || data[name_end] == b':') {
+        name_end += 1;
+    }
+    let root_name = &data[root_start + 1..name_end];
+    if !matches_local_name(root_name, b"CrossIndustryInvoice") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: root element must be CrossIndustryInvoice");
+    }
+    if name_end >= end || (!is_xml_ws(data[name_end]) && data[name_end] != b'>') {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: malformed root start tag");
+    }
+    let open_gt = match find_bytes(&data[..end], b">", name_end) {
+        Some(p) => p,
+        None => return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: unclosed root start tag"),
+    };
+    if open_gt > root_start && data[open_gt - 1] == b'/' {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: empty self-closing root element");
+    }
+    let open_tag = &data[root_start..open_gt + 1];
+    if !contains_bytes(open_tag, b"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing UN/CEFACT CII namespace");
+    }
+    let mut close_tag: Vec<u8> = Vec::with_capacity(root_name.len() + 3);
+    close_tag.push(b'<');
+    close_tag.push(b'/');
+    util::push(&mut close_tag, root_name);
+    close_tag.push(b'>');
+    if end < open_gt + 1 + close_tag.len() || &data[end - close_tag.len()..end] != close_tag.as_slice() {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing matching closing CrossIndustryInvoice tag");
+    }
+    let body = &data[open_gt + 1..end - close_tag.len()];
+    if !has_xml_element(body, b"ExchangedDocumentContext") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocumentContext");
+    }
+    if !has_xml_element(body, b"ExchangedDocument") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocument");
+    }
+    if !has_xml_element(body, b"SupplyChainTradeTransaction") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SupplyChainTradeTransaction");
+    }
+    if !has_xml_element(body, b"ApplicableHeaderTradeSettlement") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ApplicableHeaderTradeSettlement");
+    }
+    if !has_xml_element(body, b"GrandTotalAmount") && !has_xml_element(body, b"DuePayableAmount") {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing GrandTotalAmount or DuePayableAmount");
+    }
+    Ok(())
 }
 
 pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result<(), &'static [u8]> {
@@ -388,8 +576,10 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
     if data.len() == 0 {
         return Err(b"attach_xml file is empty");
     }
-    if facturx && !is_valid_facturx_xml(data.as_slice()) {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML");
+    if facturx {
+        if let Err(msg) = validate_facturx_xml(data.as_slice()) {
+            return Err(msg);
+        }
     }
     l.attach_xml = data;
     l.attach_name = if facturx { util::to_vec(b"factur-x.xml") } else { util::to_vec(basename(path)) };
@@ -530,6 +720,9 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let mut l = build_from_cmds(&cmds, errs, effective_embed, verify, args.locale, args.compress_mode, None, None, &mut prof);
     if args.attach_xml.len() > 0 || args.facturx {
         if let Err(msg) = apply_attach_xml_checked(&mut l, args.attach_xml.as_slice(), args.facturx) {
+            os::write_stderr(b"error: ");
+            os::write_stderr(msg);
+            os::write_stderr(b"\n");
             return fail(msg);
         }
     }

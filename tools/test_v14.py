@@ -320,7 +320,17 @@ def main():
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
         ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">\n'
+        '  <rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
+        '<ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\n'
         '  <rsm:ExchangedDocument><ram:ID>INV-2026-0042</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>\n'
+        '  <rsm:SupplyChainTradeTransaction>'
+        '<ram:ApplicableHeaderTradeSettlement>'
+        '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+        '<ram:GrandTotalAmount>13680.00</ram:GrandTotalAmount>'
+        '<ram:DuePayableAmount>13680.00</ram:DuePayableAmount>'
+        '</ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+        '</ram:ApplicableHeaderTradeSettlement>'
+        '</rsm:SupplyChainTradeTransaction>\n'
         '</rsm:CrossIndustryInvoice>\n'
     )
     xml_path = tmp / "factur-x.xml"
@@ -674,7 +684,7 @@ def main():
     r_fx_badxml = run_bin(["render", str(simple_doc), "-o", str(tmp / "fx_badxml.pdf"), "--attach-xml", str(bad_xml), "--facturx"])
     check(r_fx_badxml.returncode != 0, "--facturx with non-CII garbage file rejected")
     min_xml = tmp / "fx_min.xml"
-    min_xml.write_text('<?xml version="1.0"?><rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"><rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter><ram:ID>urn:factur-x.eu:1p0:minimum</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext></rsm:CrossIndustryInvoice>')
+    min_xml.write_text('<?xml version="1.0"?><rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"><rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter><ram:ID>urn:factur-x.eu:1p0:minimum</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext><rsm:ExchangedDocument><ram:ID>MIN-1</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument><rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement><ram:SpecifiedTradeSettlementHeaderMonetarySummation><ram:GrandTotalAmount>10.00</ram:GrandTotalAmount></ram:SpecifiedTradeSettlementHeaderMonetarySummation></ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>')
     fx_min_pdf = tmp / "fx_min.pdf"
     r_fx_min = run_bin(["render", str(simple_doc), "-o", str(fx_min_pdf), "--attach-xml", str(min_xml), "--facturx"])
     fx_min_raw = fx_min_pdf.read_bytes() if fx_min_pdf.exists() else b""

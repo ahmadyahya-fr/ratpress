@@ -138,7 +138,7 @@ pub fn tone_colors(th: Theme, tone: &[u8]) -> Option<(u32, u32, u32)> {
         return Some(if light { (0xF0FDF4, 0x166534, 0x86EFAC) } else { (0x122D1E, 0x86EFAC, 0x16A34A) });
     }
     if tone == b"warn" {
-        return Some(if light { (0xFFFBEB, 0x92400E, 0xFCD34D) } else { (0x33240D, 0xFCD34D, 0xD97706) });
+        return Some(if light { (0xFAF8F5, 0x7C4D12, 0xDDD2C0) } else { (0x33240D, 0xFCD34D, 0xD97706) });
     }
     if tone == b"neutral" || tone.len() == 0 {
         return Some((th.card, th.fg, th.border));

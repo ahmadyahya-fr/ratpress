@@ -566,7 +566,7 @@ pub fn format_money_ex(cents: i64, cur: u8, has_dec: bool, fr_style: bool) -> Ve
 
 fn draw_summary_row(l: &mut L, t: &Tbl, label: &[u8], amt: &[u8], is_total: bool, line: u32) {
     let th = l.th;
-    let fs = if is_total { t.fs + 100 } else { t.fs };
+    let fs = if is_total { t.fs + 150 } else { t.fs };
     let lh = fs * 135 / 100;
     let h = lh + 2 * t.pad;
     layout::need(l, h);
@@ -660,7 +660,7 @@ fn summary_block_height(t: &Tbl, cmds: &Vec<Cmd>, mut k: usize) -> i32 {
     while k < cmds.len() {
         let kw = cmds[k].kw.as_slice();
         if kw != b"subtotal" && kw != b"total" { break; }
-        let fs = if kw == b"total" { t.fs + 100 } else { t.fs };
+        let fs = if kw == b"total" { t.fs + 150 } else { t.fs };
         let lh = fs * 135 / 100;
         total_h += lh + 2 * t.pad;
         k += 1;
