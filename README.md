@@ -1,4 +1,4 @@
-# ratpress v1.2
+# ratpress v1.5
 
 **PDF generation built for AI agents.**
 One standalone Linux x86_64 binary. No browser. No JavaScript runtime. Zero shared-library dependencies. Compact declarative templates, built-in layout validation, atomic PDF output, and embedded TrueType font compression — written in **100% pure Rattle** (`core` + `alloc`, zero `std`).
@@ -63,6 +63,11 @@ Reference measurements on Linux x86_64 (15 timed runs + 1 warmup, `examples/invo
 
 Performance and file-size ratios versus headless browser PDF engines depend on hardware, cold vs. warm startup, and document complexity; run `tools/bench.py --compare` on your target host to measure directly.
 
+## Release Notes
+
+- [v1.5 — `--root` sandbox, `/ToUnicode` CMap & Factur-X PDF/A-3b, Palette PNG, Vector QR V1–V40, wide `kv` polish](docs/v1.5.md)
+- [v1.4 — General-purpose presets (`invoice`, `report`, `resume`, `letter`, `proposal`), JPEG/PNG images, vector QR, Factur-X PDF/A-3b, stdio MCP server](docs/v1.4.md)
+
 ## Building & Testing
 
 ```bash
@@ -78,5 +83,5 @@ python3 tools/fuzz_ratpress.py
 
 ## License
 
-- `ratpress` engine and tools: **MIT License** (see [`LICENSE`](LICENSE)).
+- `ratpress` engine and tools: **Apache License 2.0** (`Apache-2.0`, see [`LICENSE`](LICENSE)).
 - Bundled `fonts/OpenSauceSans-Regular.ttf` and `fonts/OpenSauceSans-Bold.ttf`: **SIL Open Font License 1.1** (see [`fonts/OFL.txt`](fonts/OFL.txt)).
