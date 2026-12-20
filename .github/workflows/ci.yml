@@ -46,6 +46,8 @@ jobs:
           /antt/crates/
           /antt/kernels/
           /antt/tools/
+          /antt/third_party/
+          /antt/lib/
           EOF
           git fetch --depth 1 --filter=blob:none origin "$RATTLE_COMMIT"
           git checkout FETCH_HEAD
