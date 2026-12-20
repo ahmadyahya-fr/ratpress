@@ -230,3 +230,516 @@ pub fn text_w(f: &TtfFont, s: &[u8], size: i32, tc: i32) -> i32 {
     let w = sum * size as i64 / 1000 + tc as i64 * s.len() as i64;
     if w > 1_000_000_000 { 1_000_000_000 } else { w as i32 }
 }
+
+pub struct SubsetTtf {
+    pub tag: [u8; 6],
+    pub data: Vec<u8>,
+}
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    out.push((v >> 8) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn push_u32_be(out: &mut Vec<u8>, v: u32) {
+    out.push((v >> 24) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn write_u16_be(buf: &mut Vec<u8>, o: usize, v: u16) {
+    buf[o] = (v >> 8) as u8;
+    buf[o + 1] = (v & 0xFF) as u8;
+}
+
+fn write_u32_be(buf: &mut Vec<u8>, o: usize, v: u32) {
+    buf[o] = (v >> 24) as u8;
+    buf[o + 1] = ((v >> 16) & 0xFF) as u8;
+    buf[o + 2] = ((v >> 8) & 0xFF) as u8;
+    buf[o + 3] = (v & 0xFF) as u8;
+}
+
+fn make_tag(name: &[u8], used: &[u8]) -> [u8; 6] {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in name.iter() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for &b in used.iter() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let mut tag: [u8; 6] = [b'A'; 6];
+    let mut i: usize = 0;
+    while i < 6 {
+        tag[i] = b'A' + ((h % 26) as u8);
+        h /= 26;
+        i += 1;
+    }
+    tag
+}
+
+fn contains_u16(v: &Vec<u16>, x: u16) -> bool {
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] == x { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn sort_u16(v: &mut Vec<u16>) {
+    let mut i: usize = 1;
+    while i < v.len() {
+        let key = v[i];
+        let mut j = i;
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = key;
+        i += 1;
+    }
+}
+
+fn find_new_gid(sorted_gids: &Vec<u16>, old_gid: u16) -> u16 {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted_gids.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sorted_gids[mid] == old_gid {
+            return mid as u16;
+        }
+        if sorted_gids[mid] < old_gid {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    0
+}
+
+fn loca_range(data: &[u8], loca_off: usize, loca_len: usize, glyf_len: usize, short_loca: bool, gid: u16) -> Option<(usize, usize)> {
+    let g = gid as usize;
+    let (s, e) = if short_loca {
+        if (g + 2) * 2 > loca_len { return None; }
+        ((u16_be(data, loca_off + g * 2) as usize) * 2, (u16_be(data, loca_off + (g + 1) * 2) as usize) * 2)
+    } else {
+        if (g + 2) * 4 > loca_len { return None; }
+        (u32_be(data, loca_off + g * 4) as usize, u32_be(data, loca_off + (g + 1) * 4) as usize)
+    };
+    if s <= e && e <= glyf_len { Some((s, e)) } else { None }
+}
+
+fn collect_composite_gids(data: &[u8], g_start: usize, g_end: usize, num_orig_glyphs: u16, out: &mut Vec<u16>) {
+    if g_end < g_start + 10 { return; }
+    if i16_be(data, g_start) >= 0 { return; }
+    let mut pos = g_start + 10;
+    while pos + 4 <= g_end {
+        let flags = u16_be(data, pos);
+        let comp_gid = u16_be(data, pos + 2);
+        pos += 4;
+        if comp_gid < num_orig_glyphs && !contains_u16(out, comp_gid) {
+            out.push(comp_gid);
+        }
+        pos += if (flags & 0x0001) != 0 { 4 } else { 2 };
+        if (flags & 0x0008) != 0 {
+            pos += 2;
+        } else if (flags & 0x0040) != 0 {
+            pos += 4;
+        } else if (flags & 0x0080) != 0 {
+            pos += 8;
+        }
+        if (flags & 0x0020) == 0 { break; }
+    }
+}
+
+fn rewrite_composite_gids(glyph: &mut Vec<u8>, base: usize, len: usize, sorted_gids: &Vec<u16>) {
+    if len < 10 { return; }
+    if i16_be(glyph.as_slice(), base) >= 0 { return; }
+    let mut pos = base + 10;
+    let end = base + len;
+    while pos + 4 <= end {
+        let flags = u16_be(glyph.as_slice(), pos);
+        let old_gid = u16_be(glyph.as_slice(), pos + 2);
+        let new_gid = find_new_gid(sorted_gids, old_gid);
+        write_u16_be(glyph, pos + 2, new_gid);
+        pos += 4;
+        pos += if (flags & 0x0001) != 0 { 4 } else { 2 };
+        if (flags & 0x0008) != 0 {
+            pos += 2;
+        } else if (flags & 0x0040) != 0 {
+            pos += 4;
+        } else if (flags & 0x0080) != 0 {
+            pos += 8;
+        }
+        if (flags & 0x0020) == 0 { break; }
+    }
+}
+
+fn build_cmap(pairs: &Vec<(u16, u16)>) -> Vec<u8> {
+    // Group sorted (cp, new_gid) into contiguous segments
+    let mut starts: Vec<u16> = Vec::new();
+    let mut ends: Vec<u16> = Vec::new();
+    let mut deltas: Vec<u16> = Vec::new();
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let (cp, gid) = pairs[i];
+        if cp == 0xFFFF { i += 1; continue; }
+        let mut end_cp = cp;
+        let mut last_gid = gid;
+        let mut j = i + 1;
+        while j < pairs.len() {
+            let (ncp, ngid) = pairs[j];
+            if ncp == end_cp + 1 && ngid == last_gid + 1 && ncp != 0xFFFF {
+                end_cp = ncp;
+                last_gid = ngid;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        starts.push(cp);
+        ends.push(end_cp);
+        deltas.push(((gid as i32 - cp as i32) & 0xFFFF) as u16);
+        i = j;
+    }
+    // Mandatory 0xFFFF terminator segment
+    starts.push(0xFFFF);
+    ends.push(0xFFFF);
+    deltas.push(1);
+
+    let seg_count = starts.len();
+    let seg_x2 = (seg_count * 2) as u16;
+    let mut pow2: usize = 1;
+    let mut entry_sel: u16 = 0;
+    while pow2 * 2 <= seg_count {
+        pow2 *= 2;
+        entry_sel += 1;
+    }
+    let search_range = (pow2 * 2) as u16;
+    let range_shift = seg_x2 - search_range;
+    let sub_len = (16 + seg_count * 8) as u16;
+
+    let mut out: Vec<u8> = Vec::new();
+    // cmap header: version 0, 1 subtable (Platform 3, Encoding 1 -> offset 12)
+    push_u16_be(&mut out, 0);
+    push_u16_be(&mut out, 1);
+    push_u16_be(&mut out, 3);
+    push_u16_be(&mut out, 1);
+    push_u32_be(&mut out, 12);
+    // Format 4 subtable
+    push_u16_be(&mut out, 4);
+    push_u16_be(&mut out, sub_len);
+    push_u16_be(&mut out, 0);
+    push_u16_be(&mut out, seg_x2);
+    push_u16_be(&mut out, search_range);
+    push_u16_be(&mut out, entry_sel);
+    push_u16_be(&mut out, range_shift);
+    let mut k: usize = 0;
+    while k < seg_count { push_u16_be(&mut out, ends[k]); k += 1; }
+    push_u16_be(&mut out, 0); // reservedPad
+    k = 0;
+    while k < seg_count { push_u16_be(&mut out, starts[k]); k += 1; }
+    k = 0;
+    while k < seg_count { push_u16_be(&mut out, deltas[k]); k += 1; }
+    k = 0;
+    while k < seg_count { push_u16_be(&mut out, 0); k += 1; } // idRangeOffset = 0
+    out
+}
+
+fn build_min_name(name: &[u8]) -> Vec<u8> {
+    let str_len = (name.len() * 2) as u16;
+    let mut out: Vec<u8> = Vec::new();
+    // Format 0, 3 records (nameID 1, 4, 6), stringOffset = 6 + 3*12 = 42
+    push_u16_be(&mut out, 0);
+    push_u16_be(&mut out, 3);
+    push_u16_be(&mut out, 42);
+    let ids: [u16; 3] = [1, 4, 6];
+    let mut i: usize = 0;
+    while i < 3 {
+        push_u16_be(&mut out, 3);      // platformID: Windows
+        push_u16_be(&mut out, 1);      // encodingID: Unicode BMP
+        push_u16_be(&mut out, 0x0409); // languageID: en-US
+        push_u16_be(&mut out, ids[i]);
+        push_u16_be(&mut out, str_len);
+        push_u16_be(&mut out, 0);
+        i += 1;
+    }
+    for &c in name.iter() {
+        out.push(0);
+        out.push(c);
+    }
+    out
+}
+
+fn build_post_v3(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u32_be(&mut out, 0x0003_0000);
+    if let Some((poff, plen)) = find_table(data, b"post") {
+        if plen >= 32 {
+            out.extend_from_slice(&data[poff + 4..poff + 32]);
+            return out;
+        }
+    }
+    let mut i: usize = 0;
+    while i < 28 {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+fn checksum(b: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let b0 = b[i] as u32;
+        let b1 = if i + 1 < b.len() { b[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < b.len() { b[i + 2] as u32 } else { 0 };
+        let b3 = if i + 3 < b.len() { b[i + 3] as u32 } else { 0 };
+        sum = sum.wrapping_add((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+        i += 4;
+    }
+    sum
+}
+
+struct Tab {
+    tag: [u8; 4],
+    data: Vec<u8>,
+}
+
+fn tag_u32(t: &[u8; 4]) -> u32 {
+    ((t[0] as u32) << 24) | ((t[1] as u32) << 16) | ((t[2] as u32) << 8) | (t[3] as u32)
+}
+
+fn sort_tabs(tabs: &mut Vec<Tab>) {
+    let mut i: usize = 1;
+    while i < tabs.len() {
+        let mut j = i;
+        while j > 0 && tag_u32(&tabs[j - 1].tag) > tag_u32(&tabs[j].tag) {
+            tabs.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// Build a minimal, spec-valid TrueType subset containing only the glyphs used by `used_winansi`.
+pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
+    let data = f.data.as_slice();
+    let (head_off, head_len) = find_table(data, b"head")?;
+    let (hhea_off, hhea_len) = find_table(data, b"hhea")?;
+    let (maxp_off, maxp_len) = find_table(data, b"maxp")?;
+    let (cmap_off, cmap_len) = find_table(data, b"cmap")?;
+    let (hmtx_off, hmtx_len) = find_table(data, b"hmtx")?;
+    let (loca_off, loca_len) = find_table(data, b"loca")?;
+    let (glyf_off, glyf_len) = find_table(data, b"glyf")?;
+    if head_len < 54 || hhea_len < 36 || maxp_len < 6 { return None; }
+
+    let (fmt4, fmt4_end) = find_cmap_fmt4(data, cmap_off, cmap_len)?;
+    let num_orig_glyphs = u16_be(data, maxp_off + 4);
+    let orig_n_hm = u16_be(data, hhea_off + 34) as usize;
+    let short_loca = i16_be(data, head_off + 50) == 0;
+    if num_orig_glyphs == 0 || orig_n_hm == 0 || hmtx_len < orig_n_hm * 4 { return None; }
+
+    // 1. Collect used WinAnsi bytes (always ensure at least space 0x20)
+    let mut used_chars: Vec<u8> = Vec::new();
+    let mut seen: [bool; 256] = [false; 256];
+    for &c in used_winansi.iter() {
+        if c >= 32 && !seen[c as usize] {
+            seen[c as usize] = true;
+            used_chars.push(c);
+        }
+    }
+    if used_chars.len() == 0 {
+        used_chars.push(b' ');
+    }
+
+    // 2. Map used characters to original GIDs, always keeping GID 0 (.notdef)
+    let mut used_gids: Vec<u16> = Vec::new();
+    used_gids.push(0);
+    let mut cp_to_old: Vec<(u16, u16)> = Vec::new();
+    for &c in used_chars.iter() {
+        let cp = winansi_to_unicode(c);
+        let gid = cmap_lookup(data, fmt4, fmt4_end, cp);
+        if gid < num_orig_glyphs {
+            if !contains_u16(&used_gids, gid) {
+                used_gids.push(gid);
+            }
+            if gid != 0 {
+                cp_to_old.push((cp, gid));
+            }
+        }
+    }
+
+    // 3. Recursively close over composite glyph components
+    let mut wi: usize = 0;
+    while wi < used_gids.len() {
+        let gid = used_gids[wi];
+        if let Some((gs, ge)) = loca_range(data, loca_off, loca_len, glyf_len, short_loca, gid) {
+            if ge > gs {
+                collect_composite_gids(data, glyf_off + gs, glyf_off + ge, num_orig_glyphs, &mut used_gids);
+            }
+        }
+        wi += 1;
+    }
+    sort_u16(&mut used_gids);
+    let new_num_glyphs = used_gids.len();
+    if new_num_glyphs > 65535 { return None; }
+
+    // 4. Build new glyf & loca tables (rewriting composite component GIDs)
+    let mut new_glyf: Vec<u8> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut gi: usize = 0;
+    while gi < new_num_glyphs {
+        offsets.push(new_glyf.len());
+        let old_gid = used_gids[gi];
+        let (gs, ge) = loca_range(data, loca_off, loca_len, glyf_len, short_loca, old_gid)?;
+        if ge > gs {
+            let base = new_glyf.len();
+            let glen = ge - gs;
+            new_glyf.extend_from_slice(&data[glyf_off + gs..glyf_off + ge]);
+            rewrite_composite_gids(&mut new_glyf, base, glen, &used_gids);
+            while (new_glyf.len() & 3) != 0 {
+                new_glyf.push(0);
+            }
+        }
+        gi += 1;
+    }
+    offsets.push(new_glyf.len());
+    if new_glyf.len() == 0 {
+        new_glyf.push(0); new_glyf.push(0); new_glyf.push(0); new_glyf.push(0);
+    }
+
+    let use_short_loca = new_glyf.len() <= 0x1FFFE;
+    let mut new_loca: Vec<u8> = Vec::new();
+    for &off in offsets.iter() {
+        if use_short_loca {
+            push_u16_be(&mut new_loca, (off / 2) as u16);
+        } else {
+            push_u32_be(&mut new_loca, off as u32);
+        }
+    }
+
+    // 5. Build new hmtx, hhea, maxp, head
+    let mut new_hmtx: Vec<u8> = Vec::new();
+    gi = 0;
+    while gi < new_num_glyphs {
+        let old_gid = used_gids[gi] as usize;
+        let aw: u16;
+        let lsb: u16;
+        if old_gid < orig_n_hm {
+            aw = u16_be(data, hmtx_off + old_gid * 4);
+            lsb = u16_be(data, hmtx_off + old_gid * 4 + 2);
+        } else {
+            aw = u16_be(data, hmtx_off + (orig_n_hm - 1) * 4);
+            let lo = hmtx_off + orig_n_hm * 4 + (old_gid - orig_n_hm) * 2;
+            lsb = if lo + 2 <= hmtx_off + hmtx_len { u16_be(data, lo) } else { 0 };
+        }
+        push_u16_be(&mut new_hmtx, aw);
+        push_u16_be(&mut new_hmtx, lsb);
+        gi += 1;
+    }
+
+    let mut new_hhea: Vec<u8> = Vec::new();
+    new_hhea.extend_from_slice(&data[hhea_off..hhea_off + hhea_len]);
+    write_u16_be(&mut new_hhea, 34, new_num_glyphs as u16);
+
+    let mut new_maxp: Vec<u8> = Vec::new();
+    new_maxp.extend_from_slice(&data[maxp_off..maxp_off + maxp_len]);
+    write_u16_be(&mut new_maxp, 4, new_num_glyphs as u16);
+
+    let mut new_head: Vec<u8> = Vec::new();
+    new_head.extend_from_slice(&data[head_off..head_off + head_len]);
+    write_u32_be(&mut new_head, 8, 0); // checkSumAdjustment zeroed for now
+    write_u16_be(&mut new_head, 50, if use_short_loca { 0 } else { 1 });
+
+    // 6. Build sorted (cp, new_gid) pairs and Format 4 cmap
+    let mut cp_pairs: Vec<(u16, u16)> = Vec::new();
+    for &(cp, old_gid) in cp_to_old.iter() {
+        cp_pairs.push((cp, find_new_gid(&used_gids, old_gid)));
+    }
+    let mut ci: usize = 1;
+    while ci < cp_pairs.len() {
+        let key = cp_pairs[ci];
+        let mut cj = ci;
+        while cj > 0 && cp_pairs[cj - 1].0 > key.0 {
+            cp_pairs[cj] = cp_pairs[cj - 1];
+            cj -= 1;
+        }
+        cp_pairs[cj] = key;
+        ci += 1;
+    }
+    let new_cmap = build_cmap(&cp_pairs);
+
+    // 7. Collect tables
+    let mut tabs: Vec<Tab> = Vec::new();
+    tabs.push(Tab { tag: *b"cmap", data: new_cmap });
+    tabs.push(Tab { tag: *b"glyf", data: new_glyf });
+    tabs.push(Tab { tag: *b"head", data: new_head });
+    tabs.push(Tab { tag: *b"hhea", data: new_hhea });
+    tabs.push(Tab { tag: *b"hmtx", data: new_hmtx });
+    tabs.push(Tab { tag: *b"loca", data: new_loca });
+    tabs.push(Tab { tag: *b"maxp", data: new_maxp });
+    tabs.push(Tab { tag: *b"name", data: build_min_name(f.name.as_slice()) });
+    tabs.push(Tab { tag: *b"post", data: build_post_v3(data) });
+
+    let opt_tags: [&[u8; 4]; 4] = [b"OS/2", b"cvt ", b"fpgm", b"prep"];
+    let mut oi: usize = 0;
+    while oi < 4 {
+        if let Some((toff, tlen)) = find_table(data, opt_tags[oi]) {
+            if tlen > 0 {
+                let mut d: Vec<u8> = Vec::new();
+                d.extend_from_slice(&data[toff..toff + tlen]);
+                tabs.push(Tab { tag: *opt_tags[oi], data: d });
+            }
+        }
+        oi += 1;
+    }
+    sort_tabs(&mut tabs);
+
+    // 8. Assemble SFNT binary with directory, checksums, and head.checkSumAdjustment
+    let ntabs = tabs.len();
+    let mut pow2: usize = 1;
+    let mut entry_sel: u16 = 0;
+    while pow2 * 2 <= ntabs {
+        pow2 *= 2;
+        entry_sel += 1;
+    }
+    let search_range = (pow2 * 16) as u16;
+    let range_shift = (ntabs * 16) as u16 - search_range;
+
+    let mut out: Vec<u8> = Vec::new();
+    push_u32_be(&mut out, 0x0001_0000);
+    push_u16_be(&mut out, ntabs as u16);
+    push_u16_be(&mut out, search_range);
+    push_u16_be(&mut out, entry_sel);
+    push_u16_be(&mut out, range_shift);
+
+    let mut cur_off = 12 + ntabs * 16;
+    let mut head_file_off: usize = 0;
+    for t in tabs.iter() {
+        if &t.tag == b"head" {
+            head_file_off = cur_off;
+        }
+        out.extend_from_slice(&t.tag);
+        push_u32_be(&mut out, checksum(t.data.as_slice()));
+        push_u32_be(&mut out, cur_off as u32);
+        push_u32_be(&mut out, t.data.len() as u32);
+        cur_off += (t.data.len() + 3) & !3;
+    }
+    for t in tabs.iter() {
+        out.extend_from_slice(t.data.as_slice());
+        while (out.len() & 3) != 0 {
+            out.push(0);
+        }
+    }
+    if head_file_off > 0 && head_file_off + 12 <= out.len() {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(out.as_slice()));
+        write_u32_be(&mut out, head_file_off + 8, adj);
+    }
+
+    Some(SubsetTtf { tag: make_tag(f.name.as_slice(), used_chars.as_slice()), data: out })
+}

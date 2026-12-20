@@ -187,6 +187,12 @@ pub fn push_json_str(out: &mut Vec<u8>, s: &[u8]) {
         } else if c < 32 || c == 127 {
             push(out, b"\\u00");
             push_hex2(out, c);
+        } else if c == 0x80 {
+            push(out, b"\\u20ac");
+        } else if c == 0x96 {
+            push(out, b"\\u2013");
+        } else if c == 0x97 {
+            push(out, b"\\u2014");
         } else if c >= 128 && c < 160 {
             out.push(b'?');
         } else if c >= 160 {

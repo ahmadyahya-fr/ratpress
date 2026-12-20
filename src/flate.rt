@@ -1,0 +1,194 @@
+// Pure-Rattle zlib (RFC 1950) + fixed-Huffman LZ77 deflate (RFC 1951) compressor.
+use alloc::vec::Vec;
+
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u32,
+    nbits: u8,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        BitWriter { out: Vec::new(), buf: 0, nbits: 0 }
+    }
+
+    fn put_bits(&mut self, val: u32, n: u8) {
+        self.buf |= val << (self.nbits as u32);
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.nbits -= 8;
+        }
+    }
+
+    fn put_rev(&mut self, code: u32, n: u8) {
+        let mut r: u32 = 0;
+        let mut i: u8 = 0;
+        while i < n {
+            r = (r << 1) | ((code >> (i as u32)) & 1);
+            i += 1;
+        }
+        self.put_bits(r, n);
+    }
+
+    fn put_lit(&mut self, sym: u32) {
+        if sym <= 143 {
+            self.put_rev(48 + sym, 8);
+        } else if sym <= 255 {
+            self.put_rev(400 + (sym - 144), 9);
+        } else if sym <= 279 {
+            self.put_rev(sym - 256, 7);
+        } else {
+            self.put_rev(192 + (sym - 280), 8);
+        }
+    }
+
+    fn flush_byte(&mut self) {
+        if self.nbits > 0 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf = 0;
+            self.nbits = 0;
+        }
+    }
+}
+
+static LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+static LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+static DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+static DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+fn emit_match(bw: &mut BitWriter, len: usize, dist: usize) {
+    let mut li: usize = 28;
+    if len < 258 {
+        li = 0;
+        while li < 28 && (LEN_BASE[li + 1] as usize) <= len {
+            li += 1;
+        }
+    }
+    bw.put_lit(257 + li as u32);
+    let le = LEN_EXTRA[li];
+    if le > 0 {
+        bw.put_bits((len - LEN_BASE[li] as usize) as u32, le);
+    }
+    let mut di: usize = 0;
+    while di < 29 && (DIST_BASE[di + 1] as usize) <= dist {
+        di += 1;
+    }
+    bw.put_rev(di as u32, 5);
+    let de = DIST_EXTRA[di];
+    if de > 0 {
+        bw.put_bits((dist - DIST_BASE[di] as usize) as u32, de);
+    }
+}
+
+fn hash3(b: &[u8], i: usize) -> usize {
+    let v = ((b[i] as u32) << 16) | ((b[i + 1] as u32) << 8) | (b[i + 2] as u32);
+    ((v.wrapping_mul(2654435761)) >> 20) as usize
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    let mut i: usize = 0;
+    while i < data.len() {
+        s1 = (s1 + data[i] as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+        i += 1;
+    }
+    (s2 << 16) | s1
+}
+
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x9C (default, FCHECK valid)
+    bw.out.push(0x78);
+    bw.out.push(0x9C);
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    bw.put_bits(1, 1);
+    bw.put_bits(1, 2);
+
+    let n = data.len();
+    let mut head: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < 4096 {
+        head.push(0xFFFF_FFFF);
+        k += 1;
+    }
+    let mut prev: Vec<u32> = Vec::new();
+    k = 0;
+    while k < 32768 {
+        prev.push(0xFFFF_FFFF);
+        k += 1;
+    }
+
+    let mut i: usize = 0;
+    while i < n {
+        let mut best_len: usize = 0;
+        let mut best_dist: usize = 0;
+        if i + 3 <= n {
+            let h = hash3(data, i);
+            let mut cur = head[h];
+            prev[i & 32767] = cur;
+            head[h] = i as u32;
+            let mut steps: usize = 0;
+            while cur != 0xFFFF_FFFF && steps < 24 {
+                let p = cur as usize;
+                let dist = i - p;
+                if dist > 32768 { break; }
+                if data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
+                    let mut mlen: usize = 3;
+                    let max_l = if n - i < 258 { n - i } else { 258 };
+                    while mlen < max_l && data[p + mlen] == data[i + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if best_len >= 64 { break; }
+                    }
+                }
+                cur = prev[p & 32767];
+                steps += 1;
+            }
+        }
+        if best_len >= 3 {
+            emit_match(&mut bw, best_len, best_dist);
+            let mut adv: usize = 1;
+            while adv < best_len {
+                let pos = i + adv;
+                if pos + 3 <= n {
+                    let h = hash3(data, pos);
+                    prev[pos & 32767] = head[h];
+                    head[h] = pos as u32;
+                }
+                adv += 1;
+            }
+            i += best_len;
+        } else {
+            bw.put_lit(data[i] as u32);
+            i += 1;
+        }
+    }
+
+    bw.put_lit(256); // End of block
+    bw.flush_byte();
+    let ad = adler32(data);
+    bw.out.push((ad >> 24) as u8);
+    bw.out.push(((ad >> 16) & 0xFF) as u8);
+    bw.out.push(((ad >> 8) & 0xFF) as u8);
+    bw.out.push((ad & 0xFF) as u8);
+    bw.out
+}

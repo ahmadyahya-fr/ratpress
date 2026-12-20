@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-// ratpress v1.1 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
+// ratpress v1.2 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
 
 use alloc::vec::Vec;
 use bump::PerThread;
@@ -18,6 +18,7 @@ mod blocks;
 mod table;
 mod lint;
 mod json;
+mod flate;
 mod ttf;
 mod pdf;
 mod spec;
@@ -171,10 +172,10 @@ fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Ve
 }
 
 /// Parse, lay out and lint. Issues end up in l.issues.
-fn build(src: &[u8], embed_font: &[u8], mut errs: Vec<Issue>) -> L {
+fn build(src: &[u8], embed_font: &[u8], verify_totals: bool, mut errs: Vec<Issue>) -> L {
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     parser::parse(src, &mut cmds, &mut errs);
-    let mut l = layout::run(&cmds, errs, embed_font);
+    let mut l = layout::run(&cmds, errs, embed_font, verify_totals);
     let mut issues: Vec<Issue> = Vec::new();
     core::mem::swap(&mut issues, &mut l.issues);
     lint::lint(&l, &mut issues);
@@ -182,7 +183,7 @@ fn build(src: &[u8], embed_font: &[u8], mut errs: Vec<Issue>) -> L {
     l
 }
 
-fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
+fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], verify_totals: bool, t0: u64) -> u8 {
     let raw_src = match read_file(path) {
         Some(s) => s,
         None => return fail(b"cannot read input file"),
@@ -192,7 +193,7 @@ fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
         Ok(s) => s,
         Err(msg) => return fail(msg),
     };
-    let l = build(src.as_slice(), embed_font, tpl_errs);
+    let l = build(src.as_slice(), embed_font, verify_totals, tpl_errs);
     let nerr = count_errors(&l.issues);
     let mut out: Vec<u8> = Vec::new();
     json_head(&mut out, &l, nerr);
@@ -201,7 +202,7 @@ fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
     if nerr == 0 { 0 } else { 1 }
 }
 
-fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
+fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], verify_totals: bool, t0: u64) -> u8 {
     let raw_src = match read_file(path) {
         Some(s) => s,
         None => return fail(b"cannot read input file"),
@@ -211,7 +212,7 @@ fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], t0:
         Ok(s) => s,
         Err(msg) => return fail(msg),
     };
-    let l = build(src.as_slice(), embed_font, tpl_errs);
+    let l = build(src.as_slice(), embed_font, verify_totals, tpl_errs);
     let bytes = pdf::write(&l);
     if !write_file(dest, bytes.as_slice()) {
         return fail(b"cannot write output file");
@@ -229,7 +230,7 @@ fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], t0:
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] <out.pdf>\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals] <out.pdf>\n");
     2
 }
 
@@ -237,10 +238,11 @@ struct CliArgs {
     pos: Vec<Vec<u8>>,
     data_path: Vec<u8>,
     embed_font: Vec<u8>,
+    verify_totals: bool,
 }
 
 fn parse_cli(argc: usize) -> Option<CliArgs> {
-    let mut res = CliArgs { pos: Vec::new(), data_path: Vec::new(), embed_font: Vec::new() };
+    let mut res = CliArgs { pos: Vec::new(), data_path: Vec::new(), embed_font: Vec::new(), verify_totals: false };
     let mut i: usize = 2;
     while i < argc {
         let a = os::argv_get(i);
@@ -252,6 +254,9 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
             if i + 1 >= argc { return None; }
             res.data_path = util::to_vec(os::argv_get(i + 1));
             i += 2;
+        } else if a == b"--verify-totals" {
+            res.verify_totals = true;
+            i += 1;
         } else {
             res.pos.push(util::to_vec(a));
             i += 1;
@@ -276,10 +281,10 @@ fn main() -> u8 {
         None => return usage(),
     };
     if (cmd == b"check" || cmd == b"lint") && args.pos.len() >= 1 {
-        return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), t0);
+        return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
     }
     if cmd == b"render" && args.pos.len() >= 2 {
-        return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), t0);
+        return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
     }
     usage()
 }

@@ -416,6 +416,8 @@ def run_one_case(task):
             extra += ["--data", str(data_path)]
         if embed:
             extra += ["--embed-font", "sans"]
+        if cat == "C" and (idx % 3 == 0):
+            extra += ["--verify-totals"]
 
         # 1. ratpress lint
         rc_l, out_l, err_l, to_l = run_cmd([str(RATPRESS), "lint", str(in_path), *extra], timeout=5.0)

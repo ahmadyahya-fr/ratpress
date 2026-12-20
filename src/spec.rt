@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use crate::util::push;
 
 fn part1(out: &mut Vec<u8>) {
-    push(out, b"RATPRESS v1.1 - declarative PDF documents & 16:9 slide decks. One command per line.
+    push(out, b"RATPRESS v1.2 - declarative PDF documents & 16:9 slide decks. One command per line.
 Strings use \"double quotes\" (escapes: \\\" \\\\ \\n). Lines starting with # are comments.
 Units are points (1pt = 1/72in). UTF-8 Latin-1 text, dashes, quotes, bullet and euro are supported.
 
@@ -12,7 +12,7 @@ SETUP (put first)
   deck 16:9                 960x540pt slides; content never auto-breaks (overflow is an error)
   theme dark|light|slate    executive palettes (default light)
   bg|fg|accent|muted|card|border #RRGGBB   palette override, applies from that line on
-  font sans | font \"/path/reg.ttf\" [\"/path/bold.ttf\"]   opt-in embedded TrueType font
+  font sans | font \"/path/reg.ttf\" [\"/path/bold.ttf\"]   opt-in subsetted TrueType font
   margin 48                 page margin in pt (doc 54, deck 48)
   header \"Left\" \"Right\"     running header; {page} and {pages} are substituted
   footer \"Left\" \"Right\"     running footer (decks show \"{page} / {pages}\" by default)
@@ -60,7 +60,7 @@ TEMPLATES (--data data.json)
   {{#each items}}...{{/each}}  repeat block for each element in JSON array
 
 LINTER (ratpress check / ratpress render)
-  Errors (exit 1): overflow, overlap, margin (off-canvas), contrast (WCAG 4.5 / 3.0), syntax.
+  Errors (exit 1): overflow, overlap, margin (off-canvas), contrast (WCAG 4.5 / 3.0), syntax, math_mismatch (--verify-totals).
   Warnings: orphan heading, wrap_truncated (>2001 lines), text wider than kpi/bar slot.
 ");
 }
@@ -69,8 +69,8 @@ fn part4(out: &mut Vec<u8>) {
     push(out, b"
 CLI
   ratpress spec
-  ratpress check in.ratpress [--data data.json] [--embed-font path|sans]
-  ratpress render in.ratpress [--data data.json] [--embed-font path|sans] out.pdf
+  ratpress check in.ratpress [--data data.json] [--embed-font path|sans] [--verify-totals]
+  ratpress render in.ratpress [--data data.json] [--embed-font path|sans] [--verify-totals] out.pdf
 
 RULES FOR AGENTS
   Run `ratpress check` after every edit and fix each error at its line.

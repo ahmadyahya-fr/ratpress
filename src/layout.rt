@@ -38,6 +38,7 @@ pub struct L {
     pub cur_line: u32,
     pub font_reg: Option<TtfFont>,
     pub font_bold: Option<TtfFont>,
+    pub verify_totals: bool,
 }
 
 pub fn new_state() -> L {
@@ -46,7 +47,7 @@ pub fn new_state() -> L {
         pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
         col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
-        font_reg: None, font_bold: None,
+        font_reg: None, font_bold: None, verify_totals: false,
     }
 }
 
@@ -526,9 +527,10 @@ fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     i + 1
 }
 
-pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8]) -> L {
+pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_totals: bool) -> L {
     let mut l = new_state();
     l.issues = parse_errs;
+    l.verify_totals = verify_totals;
     if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
         syntax(&mut l, 0, b"cannot load --embed-font TrueType file");
     }

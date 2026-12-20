@@ -1,6 +1,7 @@
-// Direct PDF 1.4 writer: Type1 base fonts, uncompressed content streams,
-// byte-accurate xref table.
+// Direct PDF 1.4 writer: Type1 base fonts, subsetted & FlateDecode-compressed
+// TrueType fonts, cubic-Bezier rounded rectangles, byte-accurate xref table.
 use alloc::vec::Vec;
+use crate::flate;
 use crate::layout::{sz, L};
 use crate::metrics;
 use crate::model;
@@ -29,6 +30,11 @@ fn color(out: &mut Vec<u8>, c: u32, op: &[u8]) {
     out.push(b'\n');
 }
 
+fn pt(out: &mut Vec<u8>, x: i32, y: i32) {
+    num(out, x);
+    num(out, y);
+}
+
 fn rect_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
     if o.fill != model::NONE {
         color(out, o.fill, b"rg");
@@ -38,11 +44,27 @@ fn rect_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
         num(out, o.lw);
         push(out, b"w\n");
     }
-    num(out, o.x);
-    num(out, pg.h - o.y - o.h);
-    num(out, o.w);
-    num(out, o.h);
-    push(out, b"re ");
+    let y0 = pg.h - o.y - o.h;
+    let r = util::min_i(o.r, util::min_i(o.w / 2, o.h / 2));
+    if r > 0 && o.w > 0 && o.h > 0 {
+        let (x, y, w, h) = (o.x, y0, o.w, o.h);
+        let k = r * 5523 / 10000;
+        pt(out, x + r, y); push(out, b"m\n");
+        pt(out, x + w - r, y); push(out, b"l\n");
+        pt(out, x + w - r + k, y); pt(out, x + w, y + r - k); pt(out, x + w, y + r); push(out, b"c\n");
+        pt(out, x + w, y + h - r); push(out, b"l\n");
+        pt(out, x + w, y + h - r + k); pt(out, x + w - r + k, y + h); pt(out, x + w - r, y + h); push(out, b"c\n");
+        pt(out, x + r, y + h); push(out, b"l\n");
+        pt(out, x + r - k, y + h); pt(out, x, y + h - r + k); pt(out, x, y + h - r); push(out, b"c\n");
+        pt(out, x, y + r); push(out, b"l\n");
+        pt(out, x, y + r - k); pt(out, x + r - k, y); pt(out, x + r, y); push(out, b"c h ");
+    } else {
+        num(out, o.x);
+        num(out, y0);
+        num(out, o.w);
+        num(out, o.h);
+        push(out, b"re ");
+    }
     if o.fill != model::NONE && o.stroke != model::NONE {
         push(out, b"B\n");
     } else if o.fill != model::NONE {
@@ -62,11 +84,6 @@ fn line_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
     num(out, o.x + o.w);
     num(out, pg.h - o.y - o.h);
     push(out, b"l S\n");
-}
-
-fn pt(out: &mut Vec<u8>, x: i32, y: i32) {
-    num(out, x);
-    num(out, y);
 }
 
 fn dot_op(out: &mut Vec<u8>, pg: &Page, o: &Op) {
@@ -198,6 +215,65 @@ fn band_text(v: &mut Vec<Op>, parts: &Vec<Vec<u8>>, left: i32, right: i32, base:
     v.push(b);
 }
 
+fn collect_ops_chars(ops: &Vec<Op>, page: usize, pages: usize, has_bold: bool, reg: &mut Vec<u8>, bold: &mut Vec<u8>) {
+    for o in ops.iter() {
+        if o.kind != model::OP_TEXT { continue; }
+        let s = if o.subst { subst(o.text.as_slice(), page, pages) } else { util::to_vec(o.text.as_slice()) };
+        if o.font == metrics::BOLD && has_bold {
+            bold.extend_from_slice(s.as_slice());
+        } else if o.font == metrics::REG || (o.font == metrics::BOLD && !has_bold) {
+            reg.extend_from_slice(s.as_slice());
+        }
+    }
+}
+
+fn collect_used_chars(l: &L) -> (Vec<u8>, Vec<u8>) {
+    let mut reg: Vec<u8> = Vec::new();
+    let mut bold: Vec<u8> = Vec::new();
+    let has_bold = l.font_bold.is_some();
+    let npages = l.pages.len();
+    let mut i: usize = 0;
+    while i < npages {
+        let pg = &l.pages[i];
+        collect_ops_chars(&pg.ops, i + 1, npages, has_bold, &mut reg, &mut bold);
+        let bands = band_ops(l, pg);
+        collect_ops_chars(&bands, i + 1, npages, has_bold, &mut reg, &mut bold);
+        i += 1;
+    }
+    (reg, bold)
+}
+
+struct PreparedFont {
+    pdf_name: Vec<u8>,
+    raw_len: usize,
+    stream: Vec<u8>,
+    flated: bool,
+}
+
+fn prepare_ttf(f: &TtfFont, used: &[u8]) -> PreparedFont {
+    let mut pdf_name: Vec<u8> = Vec::new();
+    let raw_bytes: Vec<u8>;
+    match ttf::subset(f, used) {
+        Some(sub) => {
+            pdf_name.extend_from_slice(&sub.tag);
+            pdf_name.push(b'+');
+            pdf_name.extend_from_slice(f.name.as_slice());
+            raw_bytes = sub.data;
+        }
+        None => {
+            pdf_name.extend_from_slice(f.name.as_slice());
+            raw_bytes = util::to_vec(f.data.as_slice());
+        }
+    }
+    let raw_len = raw_bytes.len();
+    let comp = flate::compress(raw_bytes.as_slice());
+    if comp.len() < raw_len {
+        PreparedFont { pdf_name: pdf_name, raw_len: raw_len, stream: comp, flated: true }
+    } else {
+        PreparedFont { pdf_name: pdf_name, raw_len: raw_len, stream: raw_bytes, flated: false }
+    }
+}
+
 fn content(l: &L, idx: usize) -> Vec<u8> {
     let pg = &l.pages[idx];
     let mut out: Vec<u8> = Vec::new();
@@ -229,10 +305,10 @@ fn font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, name: &[u8]) {
     push(out, b" /Encoding /WinAnsiEncoding >>\nendobj\n");
 }
 
-fn ttf_font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, f: &TtfFont, desc_id: usize) {
+fn ttf_font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, f: &TtfFont, pf: &PreparedFont, desc_id: usize) {
     obj_start(out, offs, id);
     push(out, b"<< /Type /Font /Subtype /TrueType /BaseFont /");
-    push(out, f.name.as_slice());
+    push(out, pf.pdf_name.as_slice());
     push(out, b" /FirstChar 32 /LastChar 255 /Encoding /WinAnsiEncoding /FontDescriptor ");
     util::push_uint(out, desc_id as u64);
     push(out, b" 0 R /Widths [");
@@ -245,10 +321,10 @@ fn ttf_font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, f: &TtfFont
     push(out, b"] >>\nendobj\n");
 }
 
-fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &TtfFont) {
+fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &TtfFont, pf: &PreparedFont) {
     obj_start(out, offs, desc_id);
     push(out, b"<< /Type /FontDescriptor /FontName /");
-    push(out, f.name.as_slice());
+    push(out, pf.pdf_name.as_slice());
     push(out, b" /Flags 32 /FontBBox [");
     util::push_int(out, f.bbox[0] as i64); out.push(b' ');
     util::push_int(out, f.bbox[1] as i64); out.push(b' ');
@@ -264,12 +340,16 @@ fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &T
     util::push_uint(out, (desc_id + 1) as u64);
     push(out, b" 0 R >>\nendobj\n");
     obj_start(out, offs, desc_id + 1);
-    push(out, b"<< /Length ");
-    util::push_uint(out, f.data.len() as u64);
+    push(out, b"<< ");
+    if pf.flated {
+        push(out, b"/Filter /FlateDecode ");
+    }
+    push(out, b"/Length ");
+    util::push_uint(out, pf.stream.len() as u64);
     push(out, b" /Length1 ");
-    util::push_uint(out, f.data.len() as u64);
+    util::push_uint(out, pf.raw_len as u64);
     push(out, b" >>\nstream\n");
-    push(out, f.data.as_slice());
+    push(out, pf.stream.as_slice());
     push(out, b"\nendstream\nendobj\n");
 }
 
@@ -283,6 +363,20 @@ fn first_page_id(l: &L) -> usize {
 fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L) {
     let npages = l.pages.len();
     let fp = first_page_id(l);
+    let (used_reg, used_bold) = if l.font_reg.is_some() || l.font_bold.is_some() {
+        collect_used_chars(l)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let pref_reg = match l.font_reg {
+        Some(ref f) => Some(prepare_ttf(f, used_reg.as_slice())),
+        None => None,
+    };
+    let pref_bold = match l.font_bold {
+        Some(ref f) => Some(prepare_ttf(f, used_bold.as_slice())),
+        None => None,
+    };
+
     push(out, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
     obj_start(out, offs, 1);
     push(out, b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -298,25 +392,25 @@ fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L) {
     }
     push(out, b"] >>\nendobj\n");
     let bold_desc: usize = if l.font_reg.is_some() { 9 } else { 7 };
-    match l.font_reg {
-        Some(ref f) => ttf_font_obj(out, offs, 3, f, 7),
-        None => font_obj(out, offs, 3, b"Helvetica"),
+    match (&l.font_reg, &pref_reg) {
+        (Some(f), Some(pf)) => ttf_font_obj(out, offs, 3, f, pf, 7),
+        _ => font_obj(out, offs, 3, b"Helvetica"),
     }
-    match l.font_bold {
-        Some(ref f) => ttf_font_obj(out, offs, 4, f, bold_desc),
-        None => match l.font_reg {
-            Some(ref f) => ttf_font_obj(out, offs, 4, f, 7),
-            None => font_obj(out, offs, 4, b"Helvetica-Bold"),
+    match (&l.font_bold, &pref_bold) {
+        (Some(f), Some(pf)) => ttf_font_obj(out, offs, 4, f, pf, bold_desc),
+        _ => match (&l.font_reg, &pref_reg) {
+            (Some(f), Some(pf)) => ttf_font_obj(out, offs, 4, f, pf, 7),
+            _ => font_obj(out, offs, 4, b"Helvetica-Bold"),
         },
     }
     font_obj(out, offs, 5, b"Courier");
     obj_start(out, offs, 6);
-    push(out, b"<< /Producer (ratpress v1.1 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
-    if let Some(ref f) = l.font_reg {
-        ttf_desc_objs(out, offs, 7, f);
+    push(out, b"<< /Producer (ratpress v1.2 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
+    if let (Some(f), Some(pf)) = (&l.font_reg, &pref_reg) {
+        ttf_desc_objs(out, offs, 7, f, pf);
     }
-    if let Some(ref f) = l.font_bold {
-        ttf_desc_objs(out, offs, bold_desc, f);
+    if let (Some(f), Some(pf)) = (&l.font_bold, &pref_bold) {
+        ttf_desc_objs(out, offs, bold_desc, f, pf);
     }
 }
 
