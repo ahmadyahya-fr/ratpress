@@ -8,6 +8,8 @@ pub const OP_RECT: u8 = 1;
 pub const OP_LINE: u8 = 2;
 pub const OP_DOT: u8 = 3;
 pub const OP_TEXT: u8 = 4;
+pub const OP_IMAGE: u8 = 5;
+pub const OP_QR: u8 = 6;
 
 pub const AL_LEFT: u8 = 0;
 pub const AL_RIGHT: u8 = 1;
@@ -89,6 +91,28 @@ pub fn text(x: i32, baseline: i32, font: u8, size: i32, color: u32, s: &[u8]) ->
     o
 }
 
+pub fn image(x: i32, y: i32, w: i32, h: i32, img_idx: usize) -> Op {
+    let mut o = blank(OP_IMAGE);
+    o.x = x;
+    o.y = y;
+    o.w = w;
+    o.h = h;
+    o.r = img_idx as i32;
+    o
+}
+
+pub fn qr(x: i32, y: i32, size: i32, dim: usize, color: u32, modules: &[u8]) -> Op {
+    let mut o = blank(OP_QR);
+    o.x = x;
+    o.y = y;
+    o.w = size;
+    o.h = size;
+    o.r = dim as i32;
+    o.fill = color;
+    o.text.extend_from_slice(modules);
+    o
+}
+
 pub struct Page {
     pub theme: Theme,
     pub cover: bool,
@@ -114,6 +138,8 @@ pub const K_DIVIDER: u8 = 12;
 pub const K_BOX: u8 = 13;
 pub const K_BADGE: u8 = 14;
 pub const K_KV: u8 = 15;
+pub const K_IMAGE: u8 = 16;
+pub const K_QR: u8 = 17;
 
 pub fn kind_name(k: u8) -> &'static [u8] {
     if k == K_KICKER { return b"kicker"; }
@@ -130,6 +156,8 @@ pub fn kind_name(k: u8) -> &'static [u8] {
     if k == K_DIVIDER { return b"divider"; }
     if k == K_BADGE { return b"badge"; }
     if k == K_KV { return b"kv"; }
+    if k == K_IMAGE { return b"image"; }
+    if k == K_QR { return b"qr"; }
     b"box"
 }
 

@@ -274,11 +274,26 @@ fn find_close_each(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, out: &mut Vec<u8>, errs: &mut Vec<Issue>) {
+const MAX_EXPAND_DEPTH: usize = 8;
+const MAX_EXPAND_OUT: usize = 4 * 1024 * 1024;
+
+fn limit_err(errs: &mut Vec<Issue>, line: u32, msg: &[u8]) {
+    errs.push(model::issue(true, model::I_SYNTAX, 0, line, 0, msg));
+}
+
+fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, depth: usize, out: &mut Vec<u8>, errs: &mut Vec<Issue>) -> bool {
+    if depth > MAX_EXPAND_DEPTH {
+        limit_err(errs, line, b"template #each nesting exceeds maximum depth (8)");
+        return false;
+    }
     let mut i: usize = 0;
     let mut in_q = false;
     let mut esc_pipe = line_is_pipe_cmd(tpl, 0);
     while i < tpl.len() {
+        if out.len() > MAX_EXPAND_OUT {
+            limit_err(errs, line, b"template expansion exceeds 4 MiB output limit");
+            return false;
+        }
         if tpl[i] == b'\n' { line += 1; in_q = false; out.push(b'\n'); i += 1; esc_pipe = line_is_pipe_cmd(tpl, i); continue; }
         if tpl[i] == b'"' && (i == 0 || tpl[i - 1] != b'\\') { in_q = !in_q; }
         if i + 1 < tpl.len() && tpl[i] == b'{' && tpl[i + 1] == b'{' {
@@ -294,7 +309,9 @@ fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, out: &mut Vec
                         match arr_opt {
                             Some(av) if av.kind == J_ARR => {
                                 for item in av.arr.iter() {
-                                    expand_into(&tpl[body_start..body_end], root, item, line, out, errs);
+                                    if !expand_into(&tpl[body_start..body_end], root, item, line, depth + 1, out, errs) {
+                                        return false;
+                                    }
                                 }
                             }
                             _ => missing_err(errs, line, key),
@@ -315,10 +332,11 @@ fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, out: &mut Vec
         out.push(tpl[i]);
         i += 1;
     }
+    true
 }
 
 pub fn expand(tpl: &[u8], data: &JVal, errs: &mut Vec<Issue>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    expand_into(tpl, data, data, 1, &mut out, errs);
+    expand_into(tpl, data, data, 1, 0, &mut out, errs);
     out
 }

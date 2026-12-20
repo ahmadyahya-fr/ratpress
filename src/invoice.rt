@@ -213,6 +213,15 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     cmd2(&mut cmds, b"footer", fl.as_slice(), fr.as_slice());
 
     // Header
+    if let Some(lv) = json::lookup(root, b"logo") {
+        if lv.text.len() > 0 {
+            let mut lc = mk_cmd((cmds.len() + 1) as u32, b"image");
+            push_arg(&mut lc, lv.text.as_slice(), true);
+            push_arg(&mut lc, b"100", false);
+            push_arg(&mut lc, b"left", false);
+            cmds.push(lc);
+        }
+    }
     cmd1(&mut cmds, b"kicker", if is_credit { b"CREDIT NOTE" } else { b"COMMERCIAL INVOICE" });
     cmd1(&mut cmds, b"h1", issuer_name.as_slice());
     let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else { b"UNPAID" });
@@ -481,6 +490,15 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     }
     if note.len() > 0 {
         cmd2(&mut cmds, b"callout", b"Payment Terms & Notes", note.as_slice());
+    }
+    if let Some(qv) = json::lookup(root, b"qr") {
+        if qv.text.len() > 0 {
+            let mut qc = mk_cmd((cmds.len() + 1) as u32, b"qr");
+            push_arg(&mut qc, qv.text.as_slice(), true);
+            push_arg(&mut qc, b"76", false);
+            push_arg(&mut qc, b"left", false);
+            cmds.push(qc);
+        }
     }
 
     cmds

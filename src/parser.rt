@@ -48,12 +48,12 @@ impl Cmd {
 }
 
 fn known(kw: &[u8]) -> bool {
-    let words: [&[u8]; 39] = [
+    let words: [&[u8]; 41] = [
         b"doc", b"deck", b"theme", b"bg", b"fg", b"accent", b"muted", b"card", b"border",
         b"margin", b"header", b"footer", b"page", b"slide", b"kicker", b"h1", b"h2", b"h3",
         b"p", b"bullet", b"kpi", b"bar", b"table", b"row", b"callout", b"columns", b"col",
         b"endcolumns", b"divider", b"spacer", b"box", b"text", b"title", b"subtitle",
-        b"badge", b"kv", b"subtotal", b"total", b"font",
+        b"badge", b"kv", b"subtotal", b"total", b"font", b"image", b"qr",
     ];
     for w in words.iter() {
         if *w == kw {
@@ -132,7 +132,11 @@ fn is_pipe_cmd(kw: &[u8]) -> bool {
 
 /// Reads a quoted string starting after the opening quote.
 /// When preserve_pipe_esc is true, keeps \\ and \| intact for util::split_cells.
-fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool) -> Option<(Vec<u8>, usize)> {
+fn is_raw_utf8_cmd(kw: &[u8]) -> bool {
+    kw == b"image" || kw == b"qr"
+}
+
+fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool, raw_utf8: bool) -> Option<(Vec<u8>, usize)> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = start;
     while i < s.len() {
@@ -149,7 +153,7 @@ fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool) -> Option<(Vec<u
                 out.push(escape_byte(nx));
             }
             i += 2;
-        } else if c >= 0x80 {
+        } else if c >= 0x80 && !raw_utf8 {
             i += transcode(s, i, &mut out);
         } else {
             out.push(c);
@@ -178,7 +182,8 @@ fn tokenize(s: &[u8], line: u32) -> Result<Cmd, &'static [u8]> {
             i += 1;
         } else if c == b'"' {
             let keep_pipe = is_pipe_cmd(cmd.kw.as_slice());
-            match read_quoted(s, i + 1, keep_pipe) {
+            let raw_utf8 = is_raw_utf8_cmd(cmd.kw.as_slice());
+            match read_quoted(s, i + 1, keep_pipe, raw_utf8) {
                 Some((v, next)) => {
                     cmd.args.push(v);
                     cmd.quoted.push(true);

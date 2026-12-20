@@ -1,0 +1,654 @@
+// General-purpose document presets for ratpress v1.4:
+//   --preset report   : executive / technical report (cover/header, KPIs, sections, tables, callouts)
+//   --preset resume   : clean modern CV / resume (contact bar, experience, education, skills, projects)
+//   --preset letter   : formal business or personal letter (sender, recipient, subject, body, signature)
+//   --preset proposal : client proposal / SOW (summary, objectives, deliverables, timeline, investment)
+// Plus dispatch to src/invoice.rt for --preset invoice.
+
+use alloc::vec::Vec;
+use crate::invoice;
+use crate::json;
+use crate::json::JVal;
+use crate::model;
+use crate::model::Issue;
+use crate::parser;
+use crate::parser::Cmd;
+use crate::util;
+
+fn mk_cmd(line: u32, kw: &[u8]) -> Cmd {
+    Cmd { line: line, kw: util::to_vec(kw), args: Vec::new(), quoted: Vec::new() }
+}
+
+fn push_arg(c: &mut Cmd, val: &[u8], q: bool) {
+    c.args.push(util::to_vec(val));
+    c.quoted.push(q);
+}
+
+fn cmd0(cmds: &mut Vec<Cmd>, kw: &[u8]) {
+    cmds.push(mk_cmd((cmds.len() + 1) as u32, kw));
+}
+
+fn cmd1(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, true);
+    cmds.push(c);
+}
+
+fn cmd1_bare(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, false);
+    cmds.push(c);
+}
+
+fn cmd2(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8], a1: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, true);
+    push_arg(&mut c, a1, true);
+    cmds.push(c);
+}
+
+fn cmd3_img_or_qr(cmds: &mut Vec<Cmd>, kw: &[u8], val: &[u8], size: &[u8], align: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, val, true);
+    push_arg(&mut c, size, false);
+    push_arg(&mut c, align, false);
+    cmds.push(c);
+}
+
+fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, b"kpi");
+    push_arg(&mut c, label, true);
+    push_arg(&mut c, val, true);
+    push_arg(&mut c, sub, true);
+    if hi { push_arg(&mut c, b"highlight", false); }
+    cmds.push(c);
+}
+
+fn str_at(root: &JVal, path: &[u8]) -> Vec<u8> {
+    match json::lookup(root, path) {
+        Some(v) => parser::utf8_to_winansi(v.text.as_slice()),
+        None => Vec::new(),
+    }
+}
+
+fn raw_str_at(root: &JVal, path: &[u8]) -> Vec<u8> {
+    match json::lookup(root, path) {
+        Some(v) => util::to_vec(v.text.as_slice()),
+        None => Vec::new(),
+    }
+}
+
+fn str_or(root: &JVal, p1: &[u8], def: &[u8]) -> Vec<u8> {
+    let a = str_at(root, p1);
+    if a.len() > 0 { a } else { util::to_vec(def) }
+}
+
+fn push_pipe_escaped(out: &mut Vec<u8>, s: &[u8]) {
+    for &c in s.iter() {
+        if c == b'|' || c == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+}
+
+fn apply_common_style(cmds: &mut Vec<Cmd>, root: &JVal, def_accent: &[u8]) {
+    cmd0(cmds, b"doc");
+    let theme = str_at(root, b"theme");
+    if theme.len() > 0 {
+        cmd1_bare(cmds, b"theme", theme.as_slice());
+    } else {
+        cmd1_bare(cmds, b"theme", b"light");
+    }
+    let accent = str_at(root, b"accent");
+    if accent.len() > 0 {
+        cmd1_bare(cmds, b"accent", accent.as_slice());
+    } else {
+        cmd1_bare(cmds, b"accent", def_accent);
+    }
+    cmd1_bare(cmds, b"margin", b"48");
+}
+
+fn emit_table_val(cmds: &mut Vec<Cmd>, tbl: &JVal) {
+    if let Some(hdrs) = json::lookup(tbl, b"headers") {
+        if hdrs.kind == json::J_ARR && hdrs.arr.len() > 0 {
+            let mut hline: Vec<u8> = Vec::new();
+            let mut i: usize = 0;
+            while i < hdrs.arr.len() {
+                if i > 0 { hline.push(b'|'); }
+                let cell = parser::utf8_to_winansi(hdrs.arr[i].text.as_slice());
+                push_pipe_escaped(&mut hline, cell.as_slice());
+                i += 1;
+            }
+            cmd1(cmds, b"table", hline.as_slice());
+            if let Some(rows) = json::lookup(tbl, b"rows") {
+                if rows.kind == json::J_ARR {
+                    for row in rows.arr.iter() {
+                        if row.kind == json::J_ARR && row.arr.len() > 0 {
+                            let mut rline: Vec<u8> = Vec::new();
+                            let mut j: usize = 0;
+                            while j < row.arr.len() {
+                                if j > 0 { rline.push(b'|'); }
+                                let cell = parser::utf8_to_winansi(row.arr[j].text.as_slice());
+                                push_pipe_escaped(&mut rline, cell.as_slice());
+                                j += 1;
+                            }
+                            cmd1(cmds, b"row", rline.as_slice());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn is_valid_preset(name: &[u8]) -> bool {
+    name == b"invoice" || name == b"report" || name == b"resume"
+        || name == b"letter" || name == b"proposal"
+}
+
+pub fn build(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd> {
+    if preset == b"invoice" {
+        return invoice::build_cmds(root, locale, errs);
+    }
+    if preset == b"report" {
+        return build_report(root);
+    }
+    if preset == b"resume" {
+        return build_resume(root);
+    }
+    if preset == b"letter" {
+        return build_letter(root);
+    }
+    if preset == b"proposal" {
+        return build_proposal(root);
+    }
+    errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"unknown --preset (expected invoice, report, resume, letter, or proposal)"));
+    Vec::new()
+}
+
+// ==================== 1. REPORT ====================
+fn build_report(root: &JVal) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(96);
+    apply_common_style(&mut cmds, root, b"#1E40AF");
+
+    let title = str_or(root, b"title", b"Report");
+    let subtitle = str_at(root, b"subtitle");
+    let kicker = str_or(root, b"kicker", b"EXECUTIVE REPORT");
+    let author = str_at(root, b"author");
+    let date = str_at(root, b"date");
+    let footer_l = str_or(root, b"footer", title.as_slice());
+
+    let mut hdr_r: Vec<u8> = Vec::new();
+    if author.len() > 0 { util::push(&mut hdr_r, author.as_slice()); }
+    if author.len() > 0 && date.len() > 0 { util::push(&mut hdr_r, b" | "); }
+    if date.len() > 0 { util::push(&mut hdr_r, date.as_slice()); }
+    cmd2(&mut cmds, b"header", title.as_slice(), hdr_r.as_slice());
+    cmd2(&mut cmds, b"footer", footer_l.as_slice(), b"Page {page} of {pages}");
+
+    let logo = raw_str_at(root, b"logo");
+    if logo.len() > 0 {
+        cmd3_img_or_qr(&mut cmds, b"image", logo.as_slice(), b"110", b"left");
+    }
+
+    cmd1(&mut cmds, b"kicker", kicker.as_slice());
+    cmd1(&mut cmds, b"h1", title.as_slice());
+    if subtitle.len() > 0 {
+        cmd1(&mut cmds, b"h2", subtitle.as_slice());
+    }
+    if author.len() > 0 || date.len() > 0 {
+        let mut meta: Vec<u8> = Vec::new();
+        if author.len() > 0 {
+            util::push(&mut meta, b"Prepared by ");
+            util::push(&mut meta, author.as_slice());
+        }
+        if author.len() > 0 && date.len() > 0 {
+            util::push(&mut meta, b"  -  ");
+        }
+        if date.len() > 0 {
+            util::push(&mut meta, date.as_slice());
+        }
+        cmd1(&mut cmds, b"p", meta.as_slice());
+    }
+    cmd0(&mut cmds, b"divider");
+
+    let summary = str_at(root, b"summary");
+    if summary.len() > 0 {
+        cmd2(&mut cmds, b"callout", b"Executive Summary", summary.as_slice());
+    }
+
+    if let Some(kpis) = json::lookup(root, b"kpis") {
+        if kpis.kind == json::J_ARR {
+            for k in kpis.arr.iter() {
+                let lab = str_at(k, b"label");
+                let val = str_at(k, b"value");
+                let sub = str_at(k, b"sub");
+                let hi = match json::lookup(k, b"highlight") {
+                    Some(hv) => hv.text.as_slice() == b"true" || hv.text.as_slice() == b"1",
+                    None => false,
+                };
+                if lab.len() > 0 || val.len() > 0 {
+                    cmd_kpi(&mut cmds, lab.as_slice(), val.as_slice(), sub.as_slice(), hi);
+                }
+            }
+        }
+    }
+
+    if let Some(secs) = json::lookup(root, b"sections") {
+        if secs.kind == json::J_ARR {
+            for sec in secs.arr.iter() {
+                let h = str_at(sec, b"heading");
+                if h.len() > 0 {
+                    cmd1(&mut cmds, b"h2", h.as_slice());
+                }
+                let body = str_at(sec, b"body");
+                if body.len() > 0 {
+                    cmd1(&mut cmds, b"p", body.as_slice());
+                }
+                if let Some(buls) = json::lookup(sec, b"bullets") {
+                    if buls.kind == json::J_ARR {
+                        for b in buls.arr.iter() {
+                            let bt = parser::utf8_to_winansi(b.text.as_slice());
+                            if bt.len() > 0 {
+                                cmd1(&mut cmds, b"bullet", bt.as_slice());
+                            }
+                        }
+                    }
+                }
+                if let Some(tbl) = json::lookup(sec, b"table") {
+                    emit_table_val(&mut cmds, tbl);
+                }
+                let co = str_at(sec, b"callout");
+                if co.len() > 0 {
+                    cmd2(&mut cmds, b"callout", b"Key Takeaway", co.as_slice());
+                }
+            }
+        }
+    }
+
+    let qr = raw_str_at(root, b"qr");
+    if qr.len() > 0 {
+        cmd0(&mut cmds, b"divider");
+        cmd3_img_or_qr(&mut cmds, b"qr", qr.as_slice(), b"76", b"left");
+    }
+
+    cmds
+}
+
+// ==================== 2. RESUME ====================
+fn build_resume(root: &JVal) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(96);
+    apply_common_style(&mut cmds, root, b"#0F766E");
+
+    let name = str_or(root, b"name", b"Curriculum Vitae");
+    let role = str_at(root, b"role");
+    cmd2(&mut cmds, b"footer", name.as_slice(), b"Page {page} of {pages}");
+
+    let photo = raw_str_at(root, b"photo");
+    if photo.len() > 0 {
+        cmd3_img_or_qr(&mut cmds, b"image", photo.as_slice(), b"72", b"right");
+    }
+
+    cmd1(&mut cmds, b"h1", name.as_slice());
+    if role.len() > 0 {
+        cmd1(&mut cmds, b"h2", role.as_slice());
+    }
+
+    // Contact bar
+    let mut contact_parts: Vec<Vec<u8>> = Vec::new();
+    let email = str_at(root, b"contact.email");
+    let phone = str_at(root, b"contact.phone");
+    let loc = str_at(root, b"contact.location");
+    let web = str_at(root, b"contact.website");
+    let gh = str_at(root, b"contact.github");
+    let li = str_at(root, b"contact.linkedin");
+    if email.len() > 0 { contact_parts.push(email); }
+    if phone.len() > 0 { contact_parts.push(phone); }
+    if loc.len() > 0 { contact_parts.push(loc); }
+    if web.len() > 0 { contact_parts.push(web); }
+    if gh.len() > 0 { contact_parts.push(gh); }
+    if li.len() > 0 { contact_parts.push(li); }
+    if contact_parts.len() > 0 {
+        let mut line: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < contact_parts.len() {
+            if i > 0 { util::push(&mut line, b"  |  "); }
+            util::push(&mut line, contact_parts[i].as_slice());
+            i += 1;
+        }
+        cmd1(&mut cmds, b"p", line.as_slice());
+    }
+    cmd0(&mut cmds, b"divider");
+
+    let summary = str_at(root, b"summary");
+    if summary.len() > 0 {
+        cmd1(&mut cmds, b"h3", b"Profile");
+        cmd1(&mut cmds, b"p", summary.as_slice());
+    }
+
+    if let Some(exp) = json::lookup(root, b"experience") {
+        if exp.kind == json::J_ARR && exp.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Experience");
+            for item in exp.arr.iter() {
+                let erole = str_at(item, b"role");
+                let comp = str_at(item, b"company");
+                let period = str_at(item, b"period");
+                let eloc = str_at(item, b"location");
+                let mut hdr: Vec<u8> = Vec::new();
+                util::push(&mut hdr, erole.as_slice());
+                if comp.len() > 0 {
+                    if hdr.len() > 0 { util::push(&mut hdr, b" - "); }
+                    util::push(&mut hdr, comp.as_slice());
+                }
+                let mut meta: Vec<u8> = Vec::new();
+                util::push(&mut meta, period.as_slice());
+                if eloc.len() > 0 {
+                    if meta.len() > 0 { util::push(&mut meta, b" | "); }
+                    util::push(&mut meta, eloc.as_slice());
+                }
+                if hdr.len() > 0 {
+                    cmd2(&mut cmds, b"kv", hdr.as_slice(), meta.as_slice());
+                }
+                if let Some(buls) = json::lookup(item, b"bullets") {
+                    if buls.kind == json::J_ARR {
+                        for b in buls.arr.iter() {
+                            let bt = parser::utf8_to_winansi(b.text.as_slice());
+                            if bt.len() > 0 { cmd1(&mut cmds, b"bullet", bt.as_slice()); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(projs) = json::lookup(root, b"projects") {
+        if projs.kind == json::J_ARR && projs.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Selected Projects");
+            for pr in projs.arr.iter() {
+                let pname = str_at(pr, b"name");
+                let pper = str_at(pr, b"period");
+                let pdesc = str_at(pr, b"description");
+                let plink = str_at(pr, b"link");
+                let mut right = pper;
+                if plink.len() > 0 {
+                    if right.len() > 0 { util::push(&mut right, b" | "); }
+                    util::push(&mut right, plink.as_slice());
+                }
+                if pname.len() > 0 {
+                    cmd2(&mut cmds, b"kv", pname.as_slice(), right.as_slice());
+                }
+                if pdesc.len() > 0 {
+                    cmd1(&mut cmds, b"p", pdesc.as_slice());
+                }
+            }
+        }
+    }
+
+    if let Some(edu) = json::lookup(root, b"education") {
+        if edu.kind == json::J_ARR && edu.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Education");
+            for item in edu.arr.iter() {
+                let deg = str_at(item, b"degree");
+                let sch = str_at(item, b"school");
+                let per = str_at(item, b"period");
+                let det = str_at(item, b"details");
+                let mut left = deg;
+                if sch.len() > 0 {
+                    if left.len() > 0 { util::push(&mut left, b" - "); }
+                    util::push(&mut left, sch.as_slice());
+                }
+                if left.len() > 0 {
+                    cmd2(&mut cmds, b"kv", left.as_slice(), per.as_slice());
+                }
+                if det.len() > 0 {
+                    cmd1(&mut cmds, b"p", det.as_slice());
+                }
+            }
+        }
+    }
+
+    if let Some(skills) = json::lookup(root, b"skills") {
+        if skills.kind == json::J_ARR && skills.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Skills");
+            for sk in skills.arr.iter() {
+                let cat = str_at(sk, b"category");
+                let items = str_at(sk, b"items");
+                if cat.len() > 0 || items.len() > 0 {
+                    cmd2(&mut cmds, b"kv", cat.as_slice(), items.as_slice());
+                }
+            }
+        }
+    }
+
+    let qr = raw_str_at(root, b"qr");
+    if qr.len() > 0 {
+        cmd0(&mut cmds, b"divider");
+        cmd3_img_or_qr(&mut cmds, b"qr", qr.as_slice(), b"68", b"right");
+    }
+
+    cmds
+}
+
+// ==================== 3. LETTER ====================
+fn build_letter(root: &JVal) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(64);
+    apply_common_style(&mut cmds, root, b"#1F2937");
+
+    let sname = str_at(root, b"sender.name");
+    let rname = str_at(root, b"recipient.name");
+    let date = str_at(root, b"date");
+    let place = str_at(root, b"place");
+    let subject = str_at(root, b"subject");
+    let reference = str_at(root, b"reference");
+    let footer_l = str_or(root, b"footer", sname.as_slice());
+    if footer_l.len() > 0 {
+        cmd2(&mut cmds, b"footer", footer_l.as_slice(), b"Page {page} of {pages}");
+    }
+
+    let logo = raw_str_at(root, b"logo");
+    if logo.len() > 0 {
+        cmd3_img_or_qr(&mut cmds, b"image", logo.as_slice(), b"96", b"left");
+    }
+
+    // Two-column sender / recipient header
+    cmd1_bare(&mut cmds, b"columns", b"2");
+    if sname.len() > 0 {
+        cmd1(&mut cmds, b"h3", sname.as_slice());
+    }
+    if let Some(sl) = json::lookup(root, b"sender.lines") {
+        if sl.kind == json::J_ARR {
+            for ln in sl.arr.iter() {
+                let t = parser::utf8_to_winansi(ln.text.as_slice());
+                if t.len() > 0 { cmd1(&mut cmds, b"p", t.as_slice()); }
+            }
+        }
+    }
+    cmd0(&mut cmds, b"col");
+    if rname.len() > 0 {
+        cmd1(&mut cmds, b"h3", rname.as_slice());
+    }
+    if let Some(rl) = json::lookup(root, b"recipient.lines") {
+        if rl.kind == json::J_ARR {
+            for ln in rl.arr.iter() {
+                let t = parser::utf8_to_winansi(ln.text.as_slice());
+                if t.len() > 0 { cmd1(&mut cmds, b"p", t.as_slice()); }
+            }
+        }
+    }
+    cmd0(&mut cmds, b"endcolumns");
+
+    if place.len() > 0 || date.len() > 0 {
+        let mut dp: Vec<u8> = Vec::new();
+        util::push(&mut dp, place.as_slice());
+        if place.len() > 0 && date.len() > 0 { util::push(&mut dp, b", "); }
+        util::push(&mut dp, date.as_slice());
+        cmd1(&mut cmds, b"p", dp.as_slice());
+    }
+    cmd0(&mut cmds, b"divider");
+
+    if subject.len() > 0 {
+        cmd2(&mut cmds, b"kv", b"Subject", subject.as_slice());
+    }
+    if reference.len() > 0 {
+        cmd2(&mut cmds, b"kv", b"Reference", reference.as_slice());
+    }
+
+    let sal = str_at(root, b"salutation");
+    if sal.len() > 0 {
+        cmd1(&mut cmds, b"p", sal.as_slice());
+    }
+
+    if let Some(paras) = json::lookup(root, b"paragraphs") {
+        if paras.kind == json::J_ARR {
+            for p in paras.arr.iter() {
+                let t = parser::utf8_to_winansi(p.text.as_slice());
+                if t.len() > 0 { cmd1(&mut cmds, b"p", t.as_slice()); }
+            }
+        }
+    }
+
+    let closing = str_at(root, b"closing");
+    if closing.len() > 0 {
+        cmd1(&mut cmds, b"p", closing.as_slice());
+    }
+    let sig_name = str_or(root, b"signature_name", sname.as_slice());
+    let sig_title = str_at(root, b"signature_title");
+    if sig_name.len() > 0 {
+        cmd1(&mut cmds, b"h3", sig_name.as_slice());
+    }
+    if sig_title.len() > 0 {
+        cmd1(&mut cmds, b"p", sig_title.as_slice());
+    }
+
+    let qr = raw_str_at(root, b"qr");
+    if qr.len() > 0 {
+        cmd3_img_or_qr(&mut cmds, b"qr", qr.as_slice(), b"68", b"right");
+    }
+
+    cmds
+}
+
+// ==================== 4. PROPOSAL ====================
+fn build_proposal(root: &JVal) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(96);
+    apply_common_style(&mut cmds, root, b"#4F46E5");
+
+    let title = str_or(root, b"title", b"Project Proposal");
+    let client = str_at(root, b"client");
+    let prep = str_at(root, b"prepared_by");
+    let date = str_at(root, b"date");
+    let valid = str_at(root, b"valid_until");
+    let footer_l = str_or(root, b"footer", prep.as_slice());
+
+    cmd2(&mut cmds, b"header", title.as_slice(), client.as_slice());
+    cmd2(&mut cmds, b"footer", footer_l.as_slice(), b"Page {page} of {pages}");
+
+    let logo = raw_str_at(root, b"logo");
+    if logo.len() > 0 {
+        cmd3_img_or_qr(&mut cmds, b"image", logo.as_slice(), b"110", b"left");
+    }
+
+    cmd1(&mut cmds, b"kicker", b"CLIENT PROPOSAL");
+    cmd1(&mut cmds, b"h1", title.as_slice());
+    if client.len() > 0 {
+        let mut sub = util::to_vec(b"Prepared for ");
+        util::push(&mut sub, client.as_slice());
+        cmd1(&mut cmds, b"h2", sub.as_slice());
+    }
+    if prep.len() > 0 { cmd2(&mut cmds, b"kv", b"Prepared by", prep.as_slice()); }
+    if date.len() > 0 { cmd2(&mut cmds, b"kv", b"Date", date.as_slice()); }
+    if valid.len() > 0 { cmd2(&mut cmds, b"kv", b"Valid Until", valid.as_slice()); }
+    cmd0(&mut cmds, b"divider");
+
+    let exec = str_at(root, b"executive_summary");
+    if exec.len() > 0 {
+        cmd2(&mut cmds, b"callout", b"Executive Summary", exec.as_slice());
+    }
+
+    if let Some(objs) = json::lookup(root, b"objectives") {
+        if objs.kind == json::J_ARR && objs.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Objectives");
+            for o in objs.arr.iter() {
+                let t = parser::utf8_to_winansi(o.text.as_slice());
+                if t.len() > 0 { cmd1(&mut cmds, b"bullet", t.as_slice()); }
+            }
+        }
+    }
+
+    if let Some(dels) = json::lookup(root, b"deliverables") {
+        if dels.kind == json::J_ARR && dels.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Scope & Deliverables");
+            cmd1(&mut cmds, b"table", b"Deliverable|Description|Timeline|>Investment");
+            for d in dels.arr.iter() {
+                let dn = str_at(d, b"name");
+                let dd = str_at(d, b"description");
+                let dt = str_at(d, b"timeline");
+                let dp = str_at(d, b"price");
+                let mut row: Vec<u8> = Vec::new();
+                push_pipe_escaped(&mut row, dn.as_slice());
+                row.push(b'|');
+                push_pipe_escaped(&mut row, dd.as_slice());
+                row.push(b'|');
+                push_pipe_escaped(&mut row, dt.as_slice());
+                row.push(b'|');
+                push_pipe_escaped(&mut row, dp.as_slice());
+                cmd1(&mut cmds, b"row", row.as_slice());
+            }
+        }
+    }
+
+    if let Some(tl) = json::lookup(root, b"timeline") {
+        if tl.kind == json::J_ARR && tl.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Timeline & Milestones");
+            cmd1(&mut cmds, b"table", b"Phase|Duration|Key Milestone");
+            for p in tl.arr.iter() {
+                let pn = str_at(p, b"phase");
+                let pd = str_at(p, b"duration");
+                let pm = str_at(p, b"milestone");
+                let mut row: Vec<u8> = Vec::new();
+                push_pipe_escaped(&mut row, pn.as_slice());
+                row.push(b'|');
+                push_pipe_escaped(&mut row, pd.as_slice());
+                row.push(b'|');
+                push_pipe_escaped(&mut row, pm.as_slice());
+                cmd1(&mut cmds, b"row", row.as_slice());
+            }
+        }
+    }
+
+    let inv_sub = str_at(root, b"investment_summary.subtotal");
+    let inv_tax = str_at(root, b"investment_summary.tax");
+    let inv_tot = str_at(root, b"investment_summary.total");
+    let inv_terms = str_at(root, b"investment_summary.terms");
+    if inv_sub.len() > 0 || inv_tot.len() > 0 {
+        cmd1(&mut cmds, b"h3", b"Investment Summary");
+        if inv_sub.len() > 0 { cmd_kpi(&mut cmds, b"Subtotal", inv_sub.as_slice(), b"Excl. tax", false); }
+        if inv_tax.len() > 0 { cmd_kpi(&mut cmds, b"Tax", inv_tax.as_slice(), b"Applicable VAT", false); }
+        if inv_tot.len() > 0 { cmd_kpi(&mut cmds, b"Total Investment", inv_tot.as_slice(), valid.as_slice(), true); }
+    }
+    if inv_terms.len() > 0 {
+        cmd2(&mut cmds, b"callout", b"Commercial Terms", inv_terms.as_slice());
+    }
+
+    if let Some(steps) = json::lookup(root, b"next_steps") {
+        if steps.kind == json::J_ARR && steps.arr.len() > 0 {
+            cmd1(&mut cmds, b"h3", b"Next Steps");
+            for s in steps.arr.iter() {
+                let t = parser::utf8_to_winansi(s.text.as_slice());
+                if t.len() > 0 { cmd1(&mut cmds, b"bullet", t.as_slice()); }
+            }
+        }
+    }
+
+    let qr = raw_str_at(root, b"qr");
+    if qr.len() > 0 {
+        cmd0(&mut cmds, b"divider");
+        cmd3_img_or_qr(&mut cmds, b"qr", qr.as_slice(), b"76", b"left");
+    }
+
+    cmds
+}
+
+pub fn presets_catalog_json() -> &'static [u8] {
+    b"{\"presets\":[{\"name\":\"invoice\",\"description\":\"Commercial invoice or credit note with checked i64 integer-cent arithmetic, mixed VAT rates (2.1%, 5.5%, 10%, 20%), discounts, optional logo and payment QR.\",\"fields\":[\"number\",\"type\",\"issue_date\",\"due_date\",\"currency\",\"status\",\"accent\",\"logo\",\"qr\",\"seller.{name,address,vat,siret,email}\",\"client.{name,address,vat,contact}\",\"items[].{description,qty,unit_price,vat_rate,discount_pct}\",\"discount_pct\",\"payment.{bank,iban,bic,reference,note}\"]},{\"name\":\"report\",\"description\":\"Executive or technical report with header/footer, KPI strip, narrative sections, bullets, tables, callouts, optional logo and QR.\",\"fields\":[\"title\",\"subtitle\",\"kicker\",\"author\",\"date\",\"theme\",\"accent\",\"logo\",\"qr\",\"summary\",\"kpis[].{label,value,sub,highlight}\",\"sections[].{heading,body,bullets[],callout,table.{headers[],rows[][]}}\",\"footer\"]},{\"name\":\"resume\",\"description\":\"Modern CV / resume with contact bar, profile, experience, projects, education, skills, optional photo and portfolio QR.\",\"fields\":[\"name\",\"role\",\"accent\",\"photo\",\"qr\",\"contact.{email,phone,location,website,github,linkedin}\",\"summary\",\"experience[].{role,company,period,location,bullets[]}\",\"projects[].{name,period,description,link}\",\"education[].{degree,school,period,details}\",\"skills[].{category,items}\"]},{\"name\":\"letter\",\"description\":\"Formal business or personal letter with two-column sender/recipient blocks, date, subject, reference, paragraphs, signature, optional logo and QR.\",\"fields\":[\"sender.{name,lines[]}\",\"recipient.{name,lines[]}\",\"place\",\"date\",\"subject\",\"reference\",\"salutation\",\"paragraphs[]\",\"closing\",\"signature_name\",\"signature_title\",\"logo\",\"qr\",\"accent\",\"footer\"]},{\"name\":\"proposal\",\"description\":\"Client proposal / SOW with executive summary, objectives, deliverables table, milestone timeline, investment KPIs, commercial terms, and next steps.\",\"fields\":[\"title\",\"client\",\"prepared_by\",\"date\",\"valid_until\",\"accent\",\"logo\",\"qr\",\"executive_summary\",\"objectives[]\",\"deliverables[].{name,description,timeline,price}\",\"timeline[].{phase,duration,milestone}\",\"investment_summary.{subtotal,tax,total,terms}\",\"next_steps[]\",\"footer\"]}]}"
+}

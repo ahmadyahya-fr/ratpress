@@ -6,6 +6,8 @@ use crate::metrics;
 use crate::model;
 use crate::parser::Cmd;
 use crate::theme;
+use crate::img;
+use crate::qr;
 use crate::util;
 
 fn space_before(l: &mut L, v: i32) {
@@ -380,4 +382,133 @@ pub fn kv_block(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     }
     l.y += sz(l, 1000, 1200);
     j
+}
+
+fn parse_align(s: &[u8]) -> u8 {
+    if s == b"center" { return 1; }
+    if s == b"right" { return 2; }
+    0
+}
+
+/// Embedded JPEG or PNG image: image "path" [width_pt] [left|center|right]
+pub fn image(l: &mut L, c: &Cmd) {
+    let path = c.arg(0);
+    if path.len() == 0 {
+        layout::syntax(l, c.line, b"image requires a file path");
+        return;
+    }
+    let raw = match crate::read_file_path_only(path) {
+        Some(b) => b,
+        None => {
+            layout::syntax(l, c.line, b"cannot read image file");
+            return;
+        }
+    };
+    let decoded = match img::decode(raw.as_slice()) {
+        Ok(im) => im,
+        Err(msg) => {
+            layout::syntax(l, c.line, msg);
+            return;
+        }
+    };
+    let add_bytes = decoded.data.len() + decoded.smask.len();
+    if l.image_bytes + add_bytes > 8 * 1024 * 1024 {
+        layout::syntax(l, c.line, b"total embedded image bytes exceed 8 MiB per-document limit");
+        return;
+    }
+    let mut w_pt: i32 = 160;
+    let mut al: u8 = 0;
+    let mut ai: usize = 1;
+    while ai < c.args.len() {
+        let a = c.arg(ai);
+        if a == b"left" || a == b"center" || a == b"right" {
+            al = parse_align(a);
+        } else if let Some(v) = util::parse_dec(a, 0) {
+            if v > 0 && v <= 1000 {
+                w_pt = v as i32;
+            }
+        }
+        ai += 1;
+    }
+    layout::ensure_page(l);
+    let mut w_cp = w_pt * 100;
+    if w_cp > l.cw {
+        w_cp = l.cw;
+    }
+    let mut h_cp = (((w_cp as i64) * (decoded.h as i64)) / (decoded.w as i64)) as i32;
+    let max_h = layout::bottom(l) - layout::page_top(l) - 1200;
+    if max_h > 1000 && h_cp > max_h {
+        h_cp = max_h;
+        w_cp = (((h_cp as i64) * (decoded.w as i64)) / (decoded.h as i64)) as i32;
+    }
+    if h_cp < 100 { h_cp = 100; }
+    if w_cp < 100 { w_cp = 100; }
+
+    space_before(l, sz(l, 600, 800));
+    layout::need(l, h_cp);
+    layout::mark_col(l);
+    let x = if al == 1 {
+        l.x0 + (l.cw - w_cp) / 2
+    } else if al == 2 {
+        l.x0 + l.cw - w_cp
+    } else {
+        l.x0
+    };
+    let y = l.y;
+    l.image_bytes += add_bytes;
+    let idx = l.images.len();
+    l.images.push(decoded);
+    layout::emit(l, model::image(x, y, w_cp, h_cp, idx));
+    let bg = layout::cur_bg(l);
+    layout::add_elem(l, c.line, model::K_IMAGE, x, y, w_cp, h_cp, l.th.fg, bg, 1200);
+    l.y = y + h_cp + sz(l, 1000, 1200);
+}
+
+/// Pure-vector QR code: qr "payload" [size_pt] [left|center|right]
+pub fn qr_block(l: &mut L, c: &Cmd) {
+    let payload = c.arg(0);
+    if payload.len() == 0 {
+        layout::syntax(l, c.line, b"qr requires a non-empty payload string");
+        return;
+    }
+    let code = match qr::generate(payload) {
+        Ok(q) => q,
+        Err(msg) => {
+            layout::syntax(l, c.line, msg);
+            return;
+        }
+    };
+    let mut size_pt: i32 = 84;
+    let mut al: u8 = 0;
+    let mut ai: usize = 1;
+    while ai < c.args.len() {
+        let a = c.arg(ai);
+        if a == b"left" || a == b"center" || a == b"right" {
+            al = parse_align(a);
+        } else if let Some(v) = util::parse_dec(a, 0) {
+            if v >= 24 && v <= 400 {
+                size_pt = v as i32;
+            }
+        }
+        ai += 1;
+    }
+    layout::ensure_page(l);
+    let mut size_cp = size_pt * 100;
+    if size_cp > l.cw {
+        size_cp = l.cw;
+    }
+    space_before(l, sz(l, 600, 800));
+    layout::need(l, size_cp);
+    layout::mark_col(l);
+    let x = if al == 1 {
+        l.x0 + (l.cw - size_cp) / 2
+    } else if al == 2 {
+        l.x0 + l.cw - size_cp
+    } else {
+        l.x0
+    };
+    let y = l.y;
+    layout::emit(l, model::qr(x, y, size_cp, code.dim, 0x000000, code.modules.as_slice()));
+    layout::add_elem(l, c.line, model::K_QR, x, y, size_cp, size_cp, 0x000000, 0xFFFFFF, 1200);
+    l.y = y + size_cp + sz(l, 1000, 1200);
 }

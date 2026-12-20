@@ -3,6 +3,8 @@
 // conditional Courier (/F3), graphics-state dedup, zero-copy text ops, deterministic output.
 use alloc::vec::Vec;
 use crate::flate;
+use crate::img;
+use crate::img::PdfImage;
 use crate::flate::FlateCtx;
 use crate::layout::{sz, L};
 use crate::metrics;
@@ -231,6 +233,74 @@ fn text_op(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, o: &Op, page: u
     }
 }
 
+fn image_op(out: &mut Vec<u8>, gs: &mut GState, pg: &Page, o: &Op) {
+    gs.end_text(out);
+    push(out, b"q ");
+    num(out, o.w);
+    push(out, b"0 0 ");
+    num(out, o.h);
+    num(out, o.x);
+    num(out, pg.h - o.y - o.h);
+    push(out, b"cm /Im");
+    util::push_uint(out, o.r as u64);
+    push(out, b" Do Q\n");
+}
+
+fn qr_op(out: &mut Vec<u8>, gs: &mut GState, pg: &Page, o: &Op) {
+    gs.end_text(out);
+    let dim = o.r as usize;
+    if dim == 0 || o.text.len() < dim * dim {
+        return;
+    }
+    // White quiet zone (ISO/IEC 18004: 4 modules on each side inside o.w x o.h)
+    gs.set_fill(out, 0xFFFFFF);
+    num(out, o.x);
+    num(out, pg.h - o.y - o.h);
+    num(out, o.w);
+    num(out, o.h);
+    push(out, b"re f\n");
+
+    let qz: i32 = 4;
+    let total_mods = (dim as i32) + 2 * qz;
+    let mod_cp = o.w / total_mods;
+    if mod_cp <= 0 {
+        return;
+    }
+    let qr_span = mod_cp * total_mods;
+    let ox = o.x + (o.w - qr_span) / 2 + qz * mod_cp;
+    let oy = o.y + (o.h - qr_span) / 2 + qz * mod_cp;
+
+    gs.set_fill(out, o.fill);
+    let mut any = false;
+    let mut r: usize = 0;
+    while r < dim {
+        let mut c: usize = 0;
+        while c < dim {
+            if o.text[r * dim + c] != 0 {
+                let start = c;
+                while c < dim && o.text[r * dim + c] != 0 {
+                    c += 1;
+                }
+                let rx = ox + (start as i32) * mod_cp;
+                let ry_top = oy + (r as i32) * mod_cp;
+                let rw = ((c - start) as i32) * mod_cp;
+                num(out, rx);
+                num(out, pg.h - ry_top - mod_cp);
+                num(out, rw);
+                num(out, mod_cp);
+                push(out, b"re\n");
+                any = true;
+            } else {
+                c += 1;
+            }
+        }
+        r += 1;
+    }
+    if any {
+        push(out, b"f\n");
+    }
+}
+
 fn draw_op(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, o: &Op, page: usize, pages: usize) {
     if o.kind == model::OP_RECT {
         rect_op(out, gs, pg, o);
@@ -238,6 +308,10 @@ fn draw_op(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, o: &Op, page: u
         line_op(out, gs, pg, o);
     } else if o.kind == model::OP_DOT {
         dot_op(out, gs, pg, o);
+    } else if o.kind == model::OP_IMAGE {
+        image_op(out, gs, pg, o);
+    } else if o.kind == model::OP_QR {
+        qr_op(out, gs, pg, o);
     } else {
         text_op(out, gs, l, pg, o, page, pages);
     }
@@ -481,7 +555,283 @@ fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &T
     push(out, b"\nendstream\nendobj\n");
 }
 
-fn page_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, ctx: &mut FlateCtx, l: &L, i: usize, fp: usize, used_mono: bool) {
+fn cs_name(cs: u8) -> &'static [u8] {
+    if cs == img::CS_GRAY { return b"/DeviceGray"; }
+    if cs == img::CS_CMYK { return b"/DeviceCMYK"; }
+    b"/DeviceRGB"
+}
+
+fn image_objs(
+    out: &mut Vec<u8>,
+    offs: &mut Vec<usize>,
+    ctx: &mut FlateCtx,
+    im: &PdfImage,
+    img_id: usize,
+    smask_id: usize,
+    compress_mode: u8,
+) {
+    if smask_id != 0 && im.smask.len() > 0 {
+        let mut s_flate = false;
+        let s_stream: Vec<u8>;
+        if compress_mode != flate::MODE_FAST {
+            let comp = flate::compress_with(ctx, im.smask.as_slice(), compress_mode);
+            if comp.len() < im.smask.len() {
+                s_stream = comp;
+                s_flate = true;
+            } else {
+                s_stream = util::to_vec(im.smask.as_slice());
+            }
+        } else {
+            s_stream = util::to_vec(im.smask.as_slice());
+        }
+        obj_start(out, offs, smask_id);
+        push(out, b"<< /Type /XObject /Subtype /Image /Width ");
+        util::push_uint(out, im.w as u64);
+        push(out, b" /Height ");
+        util::push_uint(out, im.h as u64);
+        push(out, b" /ColorSpace /DeviceGray /BitsPerComponent 8 ");
+        if s_flate {
+            push(out, b"/Filter /FlateDecode ");
+        }
+        push(out, b"/Length ");
+        util::push_uint(out, s_stream.len() as u64);
+        push(out, b" >>\nstream\n");
+        push(out, s_stream.as_slice());
+        push(out, b"\nendstream\nendobj\n");
+    }
+
+    let mut use_flate = false;
+    let body: Vec<u8>;
+    if im.is_jpeg {
+        body = util::to_vec(im.data.as_slice());
+    } else if compress_mode != flate::MODE_FAST {
+        let comp = flate::compress_with(ctx, im.data.as_slice(), compress_mode);
+        if comp.len() < im.data.len() {
+            body = comp;
+            use_flate = true;
+        } else {
+            body = util::to_vec(im.data.as_slice());
+        }
+    } else {
+        body = util::to_vec(im.data.as_slice());
+    }
+
+    obj_start(out, offs, img_id);
+    push(out, b"<< /Type /XObject /Subtype /Image /Width ");
+    util::push_uint(out, im.w as u64);
+    push(out, b" /Height ");
+    util::push_uint(out, im.h as u64);
+    push(out, b" /ColorSpace ");
+    push(out, cs_name(im.color_space));
+    push(out, b" /BitsPerComponent ");
+    util::push_uint(out, im.bpc as u64);
+    if im.invert_cmyk {
+        push(out, b" /Decode [1 0 1 0 1 0 1 0]");
+    }
+    if smask_id != 0 {
+        push(out, b" /SMask ");
+        util::push_uint(out, smask_id as u64);
+        push(out, b" 0 R");
+    }
+    if im.is_jpeg {
+        push(out, b" /Filter /DCTDecode");
+    } else if use_flate {
+        push(out, b" /Filter /FlateDecode");
+    }
+    push(out, b" /Length ");
+    util::push_uint(out, body.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, body.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+}
+
+fn attach_objs(
+    out: &mut Vec<u8>,
+    offs: &mut Vec<usize>,
+    ctx: &mut FlateCtx,
+    xml: &[u8],
+    name: &[u8],
+    facturx: bool,
+    ef_id: usize,
+    fs_id: usize,
+    meta_id: usize,
+    compress_mode: u8,
+) {
+    let mut use_flate = false;
+    let body: Vec<u8>;
+    if compress_mode != flate::MODE_FAST && xml.len() > 64 {
+        let comp = flate::compress_with(ctx, xml, compress_mode);
+        if comp.len() < xml.len() {
+            body = comp;
+            use_flate = true;
+        } else {
+            body = util::to_vec(xml);
+        }
+    } else {
+        body = util::to_vec(xml);
+    }
+
+    obj_start(out, offs, ef_id);
+    push(out, b"<< /Type /EmbeddedFile /Subtype /text#2Fxml /Params << /Size ");
+    util::push_uint(out, xml.len() as u64);
+    push(out, b" /ModDate (D:20260101000000Z) >> ");
+    if use_flate {
+        push(out, b"/Filter /FlateDecode ");
+    }
+    push(out, b"/Length ");
+    util::push_uint(out, body.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, body.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+
+    obj_start(out, offs, fs_id);
+    push(out, b"<< /Type /Filespec /F ");
+    pdf_string(out, name);
+    push(out, b" /UF ");
+    pdf_string(out, name);
+    push(out, b" /Desc (");
+    if facturx {
+        push(out, b"Factur-X / EN 16931 XML Invoice");
+    } else {
+        push(out, b"Attached XML Document");
+    }
+    let (fx_level, af_rel): (&[u8], &[u8]) = if facturx {
+        sniff_facturx_profile(xml)
+    } else {
+        (b"EN 16931", b"/Alternative")
+    };
+    push(out, b") /AFRelationship ");
+    push(out, af_rel);
+    push(out, b" /EF << /F ");
+    util::push_uint(out, ef_id as u64);
+    push(out, b" 0 R /UF ");
+    util::push_uint(out, ef_id as u64);
+    push(out, b" 0 R >> >>\nendobj\n");
+
+    if meta_id != 0 {
+        let mut xmp: Vec<u8> = Vec::with_capacity(2048);
+        push(&mut xmp, b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n<pdfaid:part>3</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n<pdf:Producer>ratpress v1.4 - pure Rattle</pdf:Producer>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:fx=\"urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#\">\n<fx:DocumentType>INVOICE</fx:DocumentType>\n<fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>\n<fx:Version>1.0</fx:Version>\n<fx:ConformanceLevel>");
+        push(&mut xmp, fx_level);
+        push(&mut xmp, b"</fx:ConformanceLevel>\n</rdf:Description>\n<rdf:Description rdf:about=\"\" xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\" xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\" xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">\n<pdfaSchema:schema>Factur-X PDFA Extension Schema</pdfaSchema:schema>\n<pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>\n<pdfaSchema:prefix>fx</pdfaSchema:prefix>\n<pdfaSchema:property><rdf:Seq>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>DocumentFileName</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Name of the embedded XML invoice file</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>DocumentType</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>INVOICE</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>Version</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Factur-X version</pdfaProperty:description></rdf:li>\n<rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>ConformanceLevel</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>Factur-X conformance level</pdfaProperty:description></rdf:li>\n</rdf:Seq></pdfaSchema:property>\n</rdf:li></rdf:Bag></pdfaExtension:schemas>\n</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"r\"?>");
+        obj_start(out, offs, meta_id);
+        push(out, b"<< /Type /Metadata /Subtype /XML /Length ");
+        util::push_uint(out, xmp.len() as u64);
+        push(out, b" >>\nstream\n");
+        push(out, xmp.as_slice());
+        push(out, b"\nendstream\nendobj\n");
+    }
+}
+
+const SRGB_ICC: [u8; 456] = [
+    0x00, 0x00, 0x01, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x6D, 0x6E, 0x74, 0x72,
+    0x52, 0x47, 0x42, 0x20, 0x58, 0x59, 0x5A, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x61, 0x63, 0x73, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF6, 0xD6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xD3, 0x2D,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x09, 0x64, 0x65, 0x73, 0x63, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0x60,
+    0x63, 0x70, 0x72, 0x74, 0x00, 0x00, 0x01, 0x50, 0x00, 0x00, 0x00, 0x18, 0x77, 0x74, 0x70, 0x74,
+    0x00, 0x00, 0x01, 0x68, 0x00, 0x00, 0x00, 0x14, 0x72, 0x58, 0x59, 0x5A, 0x00, 0x00, 0x01, 0x7C,
+    0x00, 0x00, 0x00, 0x14, 0x67, 0x58, 0x59, 0x5A, 0x00, 0x00, 0x01, 0x90, 0x00, 0x00, 0x00, 0x14,
+    0x62, 0x58, 0x59, 0x5A, 0x00, 0x00, 0x01, 0xA4, 0x00, 0x00, 0x00, 0x14, 0x72, 0x54, 0x52, 0x43,
+    0x00, 0x00, 0x01, 0xB8, 0x00, 0x00, 0x00, 0x10, 0x67, 0x54, 0x52, 0x43, 0x00, 0x00, 0x01, 0xB8,
+    0x00, 0x00, 0x00, 0x10, 0x62, 0x54, 0x52, 0x43, 0x00, 0x00, 0x01, 0xB8, 0x00, 0x00, 0x00, 0x10,
+    0x64, 0x65, 0x73, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x73, 0x52, 0x47, 0x42,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00, 0x00, 0x50, 0x75, 0x62, 0x6C, 0x69, 0x63, 0x20, 0x44,
+    0x6F, 0x6D, 0x61, 0x69, 0x6E, 0x00, 0x00, 0x00, 0x58, 0x59, 0x5A, 0x20, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xF3, 0x51, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x16, 0xCC, 0x58, 0x59, 0x5A, 0x20,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6F, 0xA2, 0x00, 0x00, 0x38, 0xF5, 0x00, 0x00, 0x03, 0x90,
+    0x58, 0x59, 0x5A, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x99, 0x00, 0x00, 0xB7, 0x85,
+    0x00, 0x00, 0x18, 0xDA, 0x58, 0x59, 0x5A, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0xA0,
+    0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0xB6, 0xCF, 0x63, 0x75, 0x72, 0x76, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x02, 0x33, 0x00, 0x00,
+];
+
+fn contains_ci(hay: &[u8], needle_lc: &[u8]) -> bool {
+    if needle_lc.len() == 0 || hay.len() < needle_lc.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + needle_lc.len() <= hay.len() {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < needle_lc.len() {
+            let mut b = hay[i + j];
+            if b >= b'A' && b <= b'Z' { b += 32; }
+            if b != needle_lc[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn sniff_facturx_profile(xml: &[u8]) -> (&'static [u8], &'static [u8]) {
+    if contains_ci(xml, b":minimum") {
+        (b"MINIMUM", b"/Data")
+    } else if contains_ci(xml, b":basicwl") {
+        (b"BASIC WL", b"/Data")
+    } else if contains_ci(xml, b":basic") {
+        (b"BASIC", b"/Alternative")
+    } else if contains_ci(xml, b":extended") {
+        (b"EXTENDED", b"/Alternative")
+    } else {
+        (b"EN 16931", b"/Alternative")
+    }
+}
+
+fn icc_profile_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, ctx: &mut FlateCtx, icc_id: usize, compress_mode: u8) {
+    let comp = flate::compress_with(ctx, &SRGB_ICC, compress_mode);
+    obj_start(out, offs, icc_id);
+    push(out, b"<< /N 3 /Filter /FlateDecode /Length ");
+    util::push_uint(out, comp.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, comp.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+}
+
+fn push_hex_u64(out: &mut Vec<u8>, v: u64) {
+    let hex = b"0123456789ABCDEF";
+    let mut sh: i32 = 60;
+    while sh >= 0 {
+        out.push(hex[((v >> (sh as u32)) & 0xF) as usize]);
+        sh -= 4;
+    }
+}
+
+fn deterministic_id(data: &[u8]) -> Vec<u8> {
+    let mut h1: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_CBF2_9CE4;
+    for &b in data.iter() {
+        h1 = h1 ^ (b as u64);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
+        h2 = h2.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        h2 = h2 ^ (h2 >> 29);
+    }
+    let mut hex: Vec<u8> = Vec::with_capacity(32);
+    push_hex_u64(&mut hex, h1);
+    push_hex_u64(&mut hex, h2);
+    hex
+}
+
+fn page_objs(
+    out: &mut Vec<u8>,
+    offs: &mut Vec<usize>,
+    ctx: &mut FlateCtx,
+    l: &L,
+    i: usize,
+    fp: usize,
+    used_mono: bool,
+    img_ids: &Vec<usize>,
+) {
     let pg = &l.pages[i];
     let raw_body = content(l, i);
     let mut use_flate = false;
@@ -503,10 +853,24 @@ fn page_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, ctx: &mut FlateCtx, l: &L
     num(out, pg.w);
     num(out, pg.h);
     if used_mono {
-        push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents ");
+        push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >>");
     } else {
-        push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ");
+        push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>");
     }
+    if img_ids.len() > 0 {
+        push(out, b" /XObject <<");
+        let mut im_i: usize = 0;
+        while im_i < img_ids.len() {
+            push(out, b" /Im");
+            util::push_uint(out, im_i as u64);
+            out.push(b' ');
+            util::push_uint(out, img_ids[im_i] as u64);
+            push(out, b" 0 R");
+            im_i += 1;
+        }
+        push(out, b" >>");
+    }
+    push(out, b" >> /Contents ");
     util::push_uint(out, (fp + 2 * i + 1) as u64);
     push(out, b" 0 R >>\nendobj\n");
     obj_start(out, offs, fp + 2 * i + 1);
@@ -532,7 +896,8 @@ fn pad10(out: &mut Vec<u8>, v: usize) {
     push(out, d.as_slice());
 }
 
-fn xref(out: &mut Vec<u8>, offs: &Vec<usize>, info_id: usize) {
+fn xref(out: &mut Vec<u8>, offs: &Vec<usize>, info_id: usize, emit_id: bool) {
+    let id_hex = if emit_id { deterministic_id(out.as_slice()) } else { Vec::new() };
     let start = out.len();
     push(out, b"xref\n0 ");
     util::push_uint(out, (offs.len() + 1) as u64);
@@ -545,7 +910,15 @@ fn xref(out: &mut Vec<u8>, offs: &Vec<usize>, info_id: usize) {
     util::push_uint(out, (offs.len() + 1) as u64);
     push(out, b" /Root 1 0 R /Info ");
     util::push_uint(out, info_id as u64);
-    push(out, b" 0 R >>\nstartxref\n");
+    push(out, b" 0 R");
+    if emit_id {
+        push(out, b" /ID [<");
+        push(out, id_hex.as_slice());
+        push(out, b"> <");
+        push(out, id_hex.as_slice());
+        push(out, b">]");
+    }
+    push(out, b" >>\nstartxref\n");
     util::push_uint(out, start as u64);
     push(out, b"\n%%EOF\n");
 }
@@ -559,7 +932,37 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
     let has_reg = l.font_reg.is_some();
     let has_bold = l.font_bold.is_some();
     let bold_desc: usize = reg_desc + if has_reg { 2 } else { 0 };
-    let fp: usize = bold_desc + if has_bold { 2 } else { 0 };
+    let mut next_id: usize = bold_desc + if has_bold { 2 } else { 0 };
+
+    let mut img_ids: Vec<usize> = Vec::with_capacity(l.images.len());
+    let mut smask_ids: Vec<usize> = Vec::with_capacity(l.images.len());
+    let mut im_i: usize = 0;
+    while im_i < l.images.len() {
+        if l.images[im_i].smask.len() > 0 {
+            smask_ids.push(next_id);
+            next_id += 1;
+        } else {
+            smask_ids.push(0);
+        }
+        img_ids.push(next_id);
+        next_id += 1;
+        im_i += 1;
+    }
+
+    let has_attach = l.attach_xml.len() > 0;
+    let ef_id: usize = if has_attach { let v = next_id; next_id += 1; v } else { 0 };
+    let fs_id: usize = if has_attach { let v = next_id; next_id += 1; v } else { 0 };
+    let meta_id: usize = if has_attach && l.facturx { let v = next_id; next_id += 1; v } else { 0 };
+    let icc_id: usize = if has_attach && l.facturx { let v = next_id; next_id += 1; v } else { 0 };
+    let fp: usize = next_id;
+
+    let attach_name: &[u8] = if l.facturx {
+        b"factur-x.xml"
+    } else if l.attach_name.len() > 0 {
+        l.attach_name.as_slice()
+    } else {
+        b"attachment.xml"
+    };
 
     let pref_reg = match l.font_reg {
         Some(ref f) => Some(prepare_ttf(ctx, f, &usage.reg_seen, l.compress_mode)),
@@ -573,9 +976,33 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(24576);
     let mut offs: Vec<usize> = Vec::with_capacity(fp + npages * 2 + 2);
 
-    push(&mut out, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    if has_attach && l.facturx {
+        push(&mut out, b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    } else {
+        push(&mut out, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    }
     obj_start(&mut out, &mut offs, 1);
-    push(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    push(&mut out, b"<< /Type /Catalog /Pages 2 0 R");
+    if has_attach {
+        push(&mut out, b" /Names << /EmbeddedFiles << /Names [");
+        pdf_string(&mut out, attach_name);
+        out.push(b' ');
+        util::push_uint(&mut out, fs_id as u64);
+        push(&mut out, b" 0 R] >> >> /AF [");
+        util::push_uint(&mut out, fs_id as u64);
+        push(&mut out, b" 0 R]");
+        if meta_id != 0 {
+            push(&mut out, b" /Metadata ");
+            util::push_uint(&mut out, meta_id as u64);
+            push(&mut out, b" 0 R");
+        }
+        if icc_id != 0 {
+            push(&mut out, b" /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile ");
+            util::push_uint(&mut out, icc_id as u64);
+            push(&mut out, b" 0 R >>]");
+        }
+    }
+    push(&mut out, b" >>\nendobj\n");
     obj_start(&mut out, &mut offs, 2);
     push(&mut out, b"<< /Type /Pages /Count ");
     util::push_uint(&mut out, npages as u64);
@@ -600,10 +1027,17 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
         },
     }
     if used_mono {
-        font_obj(&mut out, &mut offs, 5, b"Courier");
+        if l.facturx {
+            match (&l.font_reg, &pref_reg) {
+                (Some(f), Some(pf)) => ttf_font_obj(&mut out, &mut offs, 5, f, pf, reg_desc),
+                _ => font_obj(&mut out, &mut offs, 5, b"Courier"),
+            }
+        } else {
+            font_obj(&mut out, &mut offs, 5, b"Courier");
+        }
     }
     obj_start(&mut out, &mut offs, info_id);
-    push(&mut out, b"<< /Producer (ratpress v1.3 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
+    push(&mut out, b"<< /Producer (ratpress v1.4 - pure Rattle) /Creator (ratpress) >>\nendobj\n");
 
     if let (Some(f), Some(pf)) = (&l.font_reg, &pref_reg) {
         ttf_desc_objs(&mut out, &mut offs, reg_desc, f, pf);
@@ -612,12 +1046,25 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
         ttf_desc_objs(&mut out, &mut offs, bold_desc, f, pf);
     }
 
+    im_i = 0;
+    while im_i < l.images.len() {
+        image_objs(&mut out, &mut offs, ctx, &l.images[im_i], img_ids[im_i], smask_ids[im_i], l.compress_mode);
+        im_i += 1;
+    }
+
+    if has_attach {
+        attach_objs(&mut out, &mut offs, ctx, l.attach_xml.as_slice(), attach_name, l.facturx, ef_id, fs_id, meta_id, l.compress_mode);
+        if icc_id != 0 {
+            icc_profile_obj(&mut out, &mut offs, ctx, icc_id, l.compress_mode);
+        }
+    }
+
     i = 0;
     while i < npages {
-        page_objs(&mut out, &mut offs, ctx, l, i, fp, used_mono);
+        page_objs(&mut out, &mut offs, ctx, l, i, fp, used_mono, &img_ids);
         i += 1;
     }
-    xref(&mut out, &offs, info_id);
+    xref(&mut out, &offs, info_id, has_attach);
     out
 }
 

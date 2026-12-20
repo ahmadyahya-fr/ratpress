@@ -1,0 +1,485 @@
+// Pure-Rattle stdio MCP server (JSON-RPC 2.0 over newline-delimited stdin/stdout) for ratpress v1.4.
+// Reuses HybridAlloc 16 MiB per-request arena reset (arena_enter / arena_exit) + retained bundled fonts
+// for zero-leak, strictly failure-isolated agentic PDF rendering.
+
+use alloc::vec::Vec;
+use crate::flate::FlateCtx;
+use crate::json;
+use crate::json::JVal;
+use crate::layout;
+use crate::model::Issue;
+use crate::parser;
+use crate::pdf;
+use crate::presets;
+use crate::table;
+use crate::ttf::TtfFont;
+use crate::util;
+use crate::util::push;
+
+const EINTR: isize = -4;
+const MAX_MCP_LINE: usize = 2 * 1024 * 1024;
+
+fn push_json_utf8(out: &mut Vec<u8>, s: &[u8]) {
+    let hex = b"0123456789abcdef";
+    out.push(b'"');
+    for &c in s.iter() {
+        if c == b'"' {
+            push(out, b"\\\"");
+        } else if c == b'\\' {
+            push(out, b"\\\\");
+        } else if c == b'\n' {
+            push(out, b"\\n");
+        } else if c == b'\r' {
+            push(out, b"\\r");
+        } else if c == b'\t' {
+            push(out, b"\\t");
+        } else if c < 0x20 {
+            push(out, b"\\u00");
+            out.push(hex[(c >> 4) as usize]);
+            out.push(hex[(c & 0xF) as usize]);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(b'"');
+}
+
+fn is_valid_rpc_id(v: &JVal) -> bool {
+    v.kind == json::J_STR || (v.kind == json::J_NUM && v.text.len() > 0) || v.kind == json::J_NULL
+}
+
+fn push_id(out: &mut Vec<u8>, id_opt: Option<&JVal>) {
+    match id_opt {
+        Some(v) => {
+            if v.kind == json::J_STR {
+                push_json_utf8(out, v.text.as_slice());
+            } else if v.kind == json::J_NUM && v.text.len() > 0 {
+                push(out, v.text.as_slice());
+            } else {
+                push(out, b"null");
+            }
+        }
+        None => push(out, b"null"),
+    }
+}
+
+fn emit_rpc_error(id_opt: Option<&JVal>, code: i64, msg: &[u8]) {
+    let mut out: Vec<u8> = Vec::with_capacity(192);
+    push(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    push_id(&mut out, id_opt);
+    push(&mut out, b",\"error\":{\"code\":");
+    util::push_int(&mut out, code);
+    push(&mut out, b",\"message\":");
+    util::push_json_str(&mut out, msg);
+    push(&mut out, b"}}\n");
+    os::write_stdout(out.as_slice());
+}
+
+fn emit_rpc_result_raw(id_opt: Option<&JVal>, raw_result_json: &[u8]) {
+    let mut out: Vec<u8> = Vec::with_capacity(raw_result_json.len() + 64);
+    push(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    push_id(&mut out, id_opt);
+    push(&mut out, b",\"result\":");
+    push(&mut out, raw_result_json);
+    push(&mut out, b"}\n");
+    os::write_stdout(out.as_slice());
+}
+
+fn emit_tool_result(id_opt: Option<&JVal>, text_payload: &[u8], is_error: bool) {
+    let mut out: Vec<u8> = Vec::with_capacity(text_payload.len() + 128);
+    push(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    push_id(&mut out, id_opt);
+    push(&mut out, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    util::push_json_str(&mut out, text_payload);
+    push(&mut out, b"}],\"isError\":");
+    if is_error { push(&mut out, b"true"); } else { push(&mut out, b"false"); }
+    push(&mut out, b"}}\n");
+    os::write_stdout(out.as_slice());
+}
+
+fn tools_list_json() -> &'static [u8] {
+    b"{\"tools\":[{\"name\":\"render_document\",\"description\":\"Render .ratpress markup (with optional JSON template data, images, QR codes, and Factur-X XML attachment) to a PDF file atomically.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"description\":\"The .ratpress document source text.\"},\"data\":{\"type\":\"object\",\"description\":\"Optional JSON object for {{key}} and {{#each}} template expansion.\"},\"output_path\":{\"type\":\"string\",\"description\":\"Destination PDF file path.\"},\"embed_font\":{\"type\":\"string\",\"description\":\"Font path or 'sans' for bundled Open Sauce Sans.\"},\"locale\":{\"type\":\"string\",\"enum\":[\"auto\",\"en\",\"fr\"]},\"verify_totals\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"compact\",\"fast\"]},\"attach_xml\":{\"type\":\"string\",\"description\":\"Optional path to an XML file to attach.\"},\"facturx\":{\"type\":\"boolean\",\"description\":\"Enable Factur-X / PDF/A-3b metadata for attached XML.\"}},\"required\":[\"source\",\"output_path\"]}},{\"name\":\"render_preset\",\"description\":\"Render structured JSON directly into a polished PDF using a built-in preset (invoice, report, resume, letter, proposal).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"invoice\",\"report\",\"resume\",\"letter\",\"proposal\"]},\"data\":{\"type\":\"object\",\"description\":\"Structured JSON payload for the chosen preset.\"},\"output_path\":{\"type\":\"string\",\"description\":\"Destination PDF file path.\"},\"embed_font\":{\"type\":\"string\"},\"locale\":{\"type\":\"string\",\"enum\":[\"auto\",\"en\",\"fr\"]},\"verify_totals\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"compact\",\"fast\"]},\"attach_xml\":{\"type\":\"string\"},\"facturx\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"data\",\"output_path\"]}},{\"name\":\"validate_document\",\"description\":\"Dry-run parse, layout, lint, and financial verification without writing a PDF. Provide either source or preset+data.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\",\"enum\":[\"invoice\",\"report\",\"resume\",\"letter\",\"proposal\"]},\"data\":{\"type\":\"object\"},\"embed_font\":{\"type\":\"string\"},\"locale\":{\"type\":\"string\",\"enum\":[\"auto\",\"en\",\"fr\"]},\"verify_totals\":{\"type\":\"boolean\"}}}},{\"name\":\"list_presets\",\"description\":\"Return all built-in ratpress document presets, descriptions, and supported JSON fields.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+}
+
+fn opt_str<'a>(obj: &'a JVal, key: &[u8]) -> Option<&'a [u8]> {
+    match json::obj_get(obj, key) {
+        Some(v) if v.kind == json::J_STR && v.text.len() > 0 => Some(v.text.as_slice()),
+        _ => None,
+    }
+}
+
+fn opt_bool(obj: &JVal, key: &[u8], def: bool) -> bool {
+    match json::obj_get(obj, key) {
+        Some(v) if v.kind == json::J_BOOL => v.text.as_slice() == b"true",
+        _ => def,
+    }
+}
+
+fn resolve_locale(args_obj: &JVal, def_locale: u8) -> Result<u8, &'static [u8]> {
+    match opt_str(args_obj, b"locale") {
+        Some(ls) => match crate::parse_locale_arg(ls) {
+            Some(l) => Ok(l),
+            None => Err(b"{\"ok\":false,\"error\":\"invalid locale (expected auto, en, or fr)\"}"),
+        },
+        None => Ok(def_locale),
+    }
+}
+
+fn handle_tool_call(
+    id_opt: Option<&JVal>,
+    params: &JVal,
+    default_embed: &[u8],
+    default_mode: u8,
+    flate_ctx: &mut FlateCtx,
+    ret_reg: &mut Option<TtfFont>,
+    ret_bold: &mut Option<TtfFont>,
+) {
+    let name = match opt_str(params, b"name") {
+        Some(n) => n,
+        None => {
+            emit_rpc_error(id_opt, -32602, b"missing tool name in params");
+            return;
+        }
+    };
+    let empty_obj = JVal {
+        kind: json::J_OBJ,
+        text: Vec::new(),
+        arr: Vec::new(),
+        keys: Vec::new(),
+        vals: Vec::new(),
+    };
+    let tool_args = match json::obj_get(params, b"arguments") {
+        Some(v) if v.kind == json::J_OBJ => v,
+        Some(_) => {
+            emit_rpc_error(id_opt, -32602, b"params.arguments must be a JSON object");
+            return;
+        }
+        None => &empty_obj,
+    };
+
+    if name == b"list_presets" {
+        emit_tool_result(id_opt, presets::presets_catalog_json(), false);
+        return;
+    }
+
+    let is_render_doc = name == b"render_document";
+    let is_render_preset = name == b"render_preset";
+    let is_validate = name == b"validate_document";
+    if !is_render_doc && !is_render_preset && !is_validate {
+        emit_rpc_error(id_opt, -32602, b"unknown tool name");
+        return;
+    }
+
+    let locale = match resolve_locale(tool_args, table::LOCALE_AUTO) {
+        Ok(l) => l,
+        Err(msg) => {
+            emit_tool_result(id_opt, msg, true);
+            return;
+        }
+    };
+    let mode = match opt_str(tool_args, b"mode") {
+        Some(ms) => crate::parse_compress_arg(ms),
+        None => default_mode,
+    };
+    let verify_totals = opt_bool(tool_args, b"verify_totals", false);
+    let embed_req = opt_str(tool_args, b"embed_font");
+    let use_retained = match embed_req {
+        Some(ef) => ef == default_embed && ret_reg.is_some(),
+        None => ret_reg.is_some(),
+    };
+    let embed_slice = match embed_req {
+        Some(ef) => ef,
+        None => default_embed,
+    };
+
+    let out_path = if is_render_doc || is_render_preset {
+        match opt_str(tool_args, b"output_path") {
+            Some(p) => {
+                if p.len() == 0 || p == b"-" || crate::path_has_nul(p) || crate::path_has_dotdot(p) {
+                    emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"invalid output_path (disallowed '-', NUL, or '..')\"}", true);
+                    return;
+                }
+                p
+            }
+            None => {
+                emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"missing required output_path\"}", true);
+                return;
+            }
+        }
+    } else {
+        b""
+    };
+
+    let mut errs: Vec<Issue> = Vec::new();
+    let mut cmds: Vec<parser::Cmd> = Vec::new();
+    let mut effective_verify = verify_totals;
+
+    if is_render_preset || (is_validate && opt_str(tool_args, b"preset").is_some()) {
+        let preset_name = match opt_str(tool_args, b"preset") {
+            Some(p) => p,
+            None => {
+                emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"missing required preset\"}", true);
+                return;
+            }
+        };
+        if !presets::is_valid_preset(preset_name) {
+            emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"unknown preset (expected invoice, report, resume, letter, or proposal)\"}", true);
+            return;
+        }
+        let data_val = match json::obj_get(tool_args, b"data") {
+            Some(v) if v.kind == json::J_OBJ => v,
+            _ => {
+                emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"missing required data object for preset\"}", true);
+                return;
+            }
+        };
+        if preset_name == b"invoice" {
+            effective_verify = false;
+        }
+        cmds = presets::build(preset_name, data_val, locale, &mut errs);
+    } else {
+        let src_raw = match opt_str(tool_args, b"source") {
+            Some(s) => s,
+            None => {
+                emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"missing required source (or preset+data)\"}", true);
+                return;
+            }
+        };
+        let expanded = match json::obj_get(tool_args, b"data") {
+            Some(dv) if dv.kind == json::J_OBJ => json::expand(src_raw, dv, &mut errs),
+            _ => util::to_vec(src_raw),
+        };
+        parser::parse(expanded.as_slice(), &mut cmds, &mut errs);
+    }
+
+    let mut has_doc_font = false;
+    for c in cmds.iter() {
+        if c.kw.as_slice() == b"font" {
+            has_doc_font = true;
+            break;
+        }
+    }
+    let use_retained = use_retained && !has_doc_font;
+    let pre_reg = if use_retained { ret_reg.take() } else { None };
+    let pre_bold = if use_retained { ret_bold.take() } else { None };
+    let mut prof = crate::prof_new(false);
+    let mut l = crate::build_from_cmds(
+        &cmds, errs, embed_slice, effective_verify, locale, mode, pre_reg, pre_bold, &mut prof,
+    );
+
+    if !is_validate {
+        let attach_path = match opt_str(tool_args, b"attach_xml") {
+            Some(p) => p,
+            None => b"",
+        };
+        let facturx = opt_bool(tool_args, b"facturx", false);
+        if attach_path.len() > 0 && (attach_path == b"-" || crate::path_has_nul(attach_path) || crate::path_has_dotdot(attach_path)) {
+            if use_retained {
+                *ret_reg = l.font_reg.take();
+                *ret_bold = l.font_bold.take();
+            }
+            emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"invalid attach_xml path\"}", true);
+            return;
+        }
+        if attach_path.len() > 0 || facturx {
+            if let Err(msg) = crate::apply_attach_xml_checked(&mut l, attach_path, facturx) {
+                if use_retained {
+                    *ret_reg = l.font_reg.take();
+                    *ret_bold = l.font_bold.take();
+                }
+                let mut err_buf: Vec<u8> = Vec::with_capacity(96);
+                push(&mut err_buf, b"{\"ok\":false,\"error\":");
+                push_json_utf8(&mut err_buf, msg);
+                push(&mut err_buf, b"}");
+                emit_tool_result(id_opt, err_buf.as_slice(), true);
+                return;
+            }
+        }
+    }
+
+    let nerr = crate::count_errors(&l.issues);
+    if is_validate || nerr > 0 {
+        let mut payload: Vec<u8> = Vec::with_capacity(256);
+        push(&mut payload, b"{\"ok\":");
+        if nerr == 0 { push(&mut payload, b"true"); } else { push(&mut payload, b"false"); }
+        push(&mut payload, b",\"pages\":");
+        util::push_uint(&mut payload, l.pages.len() as u64);
+        push(&mut payload, b",\"elements\":");
+        util::push_uint(&mut payload, l.elems.len() as u64);
+        push(&mut payload, b",\"errors\":");
+        crate::json_list(&mut payload, &l.issues, true);
+        push(&mut payload, b",\"warnings\":");
+        crate::json_list(&mut payload, &l.issues, false);
+        push(&mut payload, b"}");
+        if use_retained {
+            *ret_reg = l.font_reg.take();
+            *ret_bold = l.font_bold.take();
+        }
+        emit_tool_result(id_opt, payload.as_slice(), nerr > 0);
+        return;
+    }
+
+    let bytes = pdf::write_with_ctx(&l, flate_ctx);
+    if use_retained {
+        *ret_reg = l.font_reg.take();
+        *ret_bold = l.font_bold.take();
+    }
+    if !crate::write_file_atomic(out_path, bytes.as_slice()) {
+        emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"cannot write output PDF atomically\"}", true);
+        return;
+    }
+    let mut payload: Vec<u8> = Vec::with_capacity(256);
+    push(&mut payload, b"{\"ok\":true,\"output\":");
+    util::push_json_str(&mut payload, out_path);
+    push(&mut payload, b",\"pages\":");
+    util::push_uint(&mut payload, l.pages.len() as u64);
+    push(&mut payload, b",\"bytes\":");
+    util::push_uint(&mut payload, bytes.len() as u64);
+    push(&mut payload, b",\"warnings\":");
+    crate::json_list(&mut payload, &l.issues, false);
+    push(&mut payload, b"}");
+    emit_tool_result(id_opt, payload.as_slice(), false);
+}
+
+fn process_mcp_line(
+    line: &[u8],
+    default_embed: &[u8],
+    default_mode: u8,
+    flate_ctx: &mut FlateCtx,
+    ret_reg: &mut Option<TtfFont>,
+    ret_bold: &mut Option<TtfFont>,
+) {
+    let req = match json::parse(line) {
+        Some(v) => {
+            if v.kind != json::J_OBJ {
+                emit_rpc_error(None, -32600, b"Invalid Request: expected JSON object");
+                return;
+            }
+            v
+        }
+        None => {
+            emit_rpc_error(None, -32700, b"Parse error: invalid JSON");
+            return;
+        }
+    };
+    let id_opt = json::obj_get(&req, b"id");
+    if let Some(idv) = id_opt {
+        if !is_valid_rpc_id(idv) {
+            emit_rpc_error(None, -32600, b"Invalid Request: id must be string, number, or null");
+            return;
+        }
+    }
+    if id_opt.is_none() {
+        // JSON-RPC 2.0 notifications MUST NOT receive a response
+        return;
+    }
+    if opt_str(&req, b"jsonrpc") != Some(b"2.0".as_slice()) {
+        emit_rpc_error(id_opt, -32600, b"Invalid Request: jsonrpc must be '2.0'");
+        return;
+    }
+    let method = match opt_str(&req, b"method") {
+        Some(m) => m,
+        None => {
+            emit_rpc_error(id_opt, -32600, b"Invalid Request: missing method");
+            return;
+        }
+    };
+
+    if method == b"initialize" {
+        emit_rpc_result_raw(
+            id_opt,
+            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.4.0\"}}",
+        );
+        return;
+    }
+    if method == b"ping" {
+        emit_rpc_result_raw(id_opt, b"{}");
+        return;
+    }
+    if method == b"tools/list" {
+        emit_rpc_result_raw(id_opt, tools_list_json());
+        return;
+    }
+    if method == b"tools/call" {
+        match json::obj_get(&req, b"params") {
+            Some(p) if p.kind == json::J_OBJ => {
+                handle_tool_call(id_opt, p, default_embed, default_mode, flate_ctx, ret_reg, ret_bold);
+            }
+            _ => emit_rpc_error(id_opt, -32602, b"Invalid params: expected object"),
+        }
+        return;
+    }
+
+    emit_rpc_error(id_opt, -32601, b"Method not found");
+}
+
+pub fn run_mcp(default_embed: &[u8], default_mode: u8) -> u8 {
+    if !hybrid::arena_init(16 * 1024 * 1024) {
+        emit_rpc_error(None, -32000, b"cannot allocate MCP request arena");
+        return 2;
+    }
+    let mut flate_ctx = FlateCtx::new();
+    flate_ctx.preallocate_all();
+
+    let mut ret_reg: Option<TtfFont> = None;
+    let mut ret_bold: Option<TtfFont> = None;
+    let embed_init: &[u8] = if default_embed.len() > 0 { default_embed } else { b"sans" };
+    let mut tmp_l = layout::new_state();
+    if layout::apply_embed_font(&mut tmp_l, embed_init, b"") {
+        ret_reg = tmp_l.font_reg.take();
+        ret_bold = tmp_l.font_bold.take();
+    }
+
+    let mut line_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut rbuf: [u8; 16384] = [0; 16384];
+    let mut line_overflow = false;
+
+    loop {
+        let n = os::read_chunk(0, &mut rbuf);
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            if n == EINTR { continue; }
+            break;
+        }
+        let mut i: usize = 0;
+        while i < n as usize {
+            let c = rbuf[i];
+            if c == b'\n' {
+                if line_overflow {
+                    emit_rpc_error(None, -32600, b"MCP request exceeds 2 MiB limit");
+                    line_overflow = false;
+                } else {
+                    let trimmed = util::trim(line_buf.as_slice());
+                    if trimmed.len() > 0 {
+                        hybrid::arena_enter();
+                        process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+                        hybrid::arena_exit();
+                    }
+                }
+                line_buf.clear();
+            } else if c != b'\r' {
+                if !line_overflow {
+                    if line_buf.len() < MAX_MCP_LINE {
+                        line_buf.push(c);
+                    } else {
+                        line_overflow = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    if line_overflow {
+        emit_rpc_error(None, -32600, b"MCP request exceeds 2 MiB limit");
+    } else {
+        let trimmed = util::trim(line_buf.as_slice());
+        if trimmed.len() > 0 {
+            hybrid::arena_enter();
+            process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+            hybrid::arena_exit();
+        }
+    }
+    0
+}

@@ -24,6 +24,10 @@ mod pdf;
 mod spec;
 mod clock;
 mod invoice;
+mod img;
+mod qr;
+mod presets;
+mod mcp;
 
 use crate::flate::FlateCtx;
 use crate::layout::L;
@@ -59,9 +63,31 @@ fn read_fd_all(fd: u32, max_bytes: usize) -> Option<Vec<u8>> {
     if ok { Some(data) } else { None }
 }
 
-fn read_file(path: &[u8]) -> Option<Vec<u8>> {
-    if path == b"-" {
-        return read_fd_all(0, 16 * 1024 * 1024);
+pub fn path_has_nul(path: &[u8]) -> bool {
+    for &b in path.iter() {
+        if b == 0 { return true; }
+    }
+    false
+}
+
+pub fn path_has_dotdot(path: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < path.len() {
+        let start = i;
+        while i < path.len() && path[i] != b'/' && path[i] != b'\\' {
+            i += 1;
+        }
+        if i - start == 2 && path[start] == b'.' && path[start + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn read_file_path_only(path: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 || path == b"-" || path_has_nul(path) {
+        return None;
     }
     let mut p = util::to_vec(path);
     p.push(0);
@@ -72,6 +98,13 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     let res = read_fd_all(fd as u32, 16 * 1024 * 1024);
     os::close_fd(fd as u32);
     res
+}
+
+pub fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    if path == b"-" {
+        return read_fd_all(0, 16 * 1024 * 1024);
+    }
+    read_file_path_only(path)
 }
 
 fn build_tmp_path(path: &[u8], pid: u64, seq: u64) -> Vec<u8> {
@@ -85,7 +118,7 @@ fn build_tmp_path(path: &[u8], pid: u64, seq: u64) -> Vec<u8> {
     tmp
 }
 
-fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+pub fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
     let pid = clock::now_ns();
     let mut attempt: u64 = 0;
     let mut fd: isize = -1;
@@ -145,7 +178,7 @@ fn json_issue(out: &mut Vec<u8>, is: &Issue) {
     push(out, b"}");
 }
 
-fn json_list(out: &mut Vec<u8>, issues: &Vec<Issue>, errors: bool) {
+pub fn json_list(out: &mut Vec<u8>, issues: &Vec<Issue>, errors: bool) {
     out.push(b'[');
     let mut first = true;
     for is in issues.iter() {
@@ -160,7 +193,7 @@ fn json_list(out: &mut Vec<u8>, issues: &Vec<Issue>, errors: bool) {
     out.push(b']');
 }
 
-fn count_errors(issues: &Vec<Issue>) -> usize {
+pub fn count_errors(issues: &Vec<Issue>) -> usize {
     let mut n: usize = 0;
     for is in issues.iter() {
         if is.err {
@@ -181,7 +214,7 @@ fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
     util::push_uint(out, l.elems.len() as u64);
 }
 
-struct Prof {
+pub struct Prof {
     enabled: bool,
     read_us: u64,
     parse_us: u64,
@@ -191,7 +224,7 @@ struct Prof {
     write_us: u64,
 }
 
-fn prof_new(enabled: bool) -> Prof {
+pub fn prof_new(enabled: bool) -> Prof {
     Prof { enabled: enabled, read_us: 0, parse_us: 0, layout_us: 0, lint_us: 0, pdf_us: 0, write_us: 0 }
 }
 
@@ -245,7 +278,7 @@ fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Ve
     Ok(json::expand(src, &val, errs))
 }
 
-fn build_from_cmds(
+pub fn build_from_cmds(
     cmds: &Vec<parser::Cmd>,
     errs: Vec<Issue>,
     embed_font: &[u8],
@@ -271,17 +304,85 @@ fn build_from_cmds(
     l
 }
 
-fn parse_locale_arg(s: &[u8]) -> Option<u8> {
+pub fn parse_locale_arg(s: &[u8]) -> Option<u8> {
     if s == b"en" || s == b"EN" { return Some(table::LOCALE_EN); }
     if s == b"fr" || s == b"FR" { return Some(table::LOCALE_FR); }
     if s == b"auto" { return Some(table::LOCALE_AUTO); }
     None
 }
 
-fn parse_compress_arg(s: &[u8]) -> u8 {
+pub fn parse_compress_arg(s: &[u8]) -> u8 {
     if s == b"compact" { return flate::MODE_COMPACT; }
     if s == b"fast" { return flate::MODE_FAST; }
     flate::MODE_AUTO
+}
+
+fn basename(p: &[u8]) -> &[u8] {
+    let mut i = p.len();
+    while i > 0 {
+        i -= 1;
+        if p[i] == b'/' || p[i] == b'\\' {
+            return &p[i + 1..];
+        }
+    }
+    p
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_valid_facturx_xml(data: &[u8]) -> bool {
+    let mut i: usize = 0;
+    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        i = 3;
+    }
+    while i < data.len() && (data[i] == b' ' || data[i] == b'	' || data[i] == b'
+' || data[i] == b'
+') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'<' {
+        return false;
+    }
+    contains_bytes(&data[i..], b"CrossIndustryInvoice")
+}
+
+pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result<(), &'static [u8]> {
+    if path.len() == 0 {
+        if facturx {
+            return Err(b"--facturx requires --attach-xml <file>");
+        }
+        return Ok(());
+    }
+    let data = match read_file_path_only(path) {
+        Some(b) => b,
+        None => return Err(b"cannot read attach_xml file"),
+    };
+    if data.len() == 0 {
+        return Err(b"attach_xml file is empty");
+    }
+    if facturx && !is_valid_facturx_xml(data.as_slice()) {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML");
+    }
+    l.attach_xml = data;
+    l.attach_name = if facturx { util::to_vec(b"factur-x.xml") } else { util::to_vec(basename(path)) };
+    l.facturx = facturx;
+    Ok(())
+}
+
+pub fn apply_attach_xml(l: &mut L, path: &[u8], facturx: bool) -> bool {
+    apply_attach_xml_checked(l, path, facturx).is_ok()
 }
 
 struct CliArgs {
@@ -294,6 +395,8 @@ struct CliArgs {
     locale: u8,
     compress_mode: u8,
     profile: bool,
+    attach_xml: Vec<u8>,
+    facturx: bool,
 }
 
 fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
@@ -303,9 +406,12 @@ fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
 
-    if args.preset == b"invoice" {
+    if args.preset.len() > 0 {
+        if !presets::is_valid_preset(args.preset.as_slice()) {
+            return fail(b"unknown --preset (expected invoice, report, resume, letter, or proposal)");
+        }
         if args.data_path.len() == 0 {
-            return fail(b"--preset invoice requires --data <file|->");
+            return fail(b"--preset requires --data <file|->");
         }
         let raw = match read_file(args.data_path.as_slice()) {
             Some(b) => b,
@@ -316,7 +422,7 @@ fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
             Some(v) => v,
             None => return fail(b"invalid JSON in --data file"),
         };
-        cmds = invoice::build_cmds(&val, args.locale, &mut errs);
+        cmds = presets::build(args.preset.as_slice(), &val, args.locale, &mut errs);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {
             prof.read_us = (tr1 - tr0) / 1000;
@@ -356,9 +462,12 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
 
-    if args.preset == b"invoice" {
+    if args.preset.len() > 0 {
+        if !presets::is_valid_preset(args.preset.as_slice()) {
+            return fail(b"unknown --preset (expected invoice, report, resume, letter, or proposal)");
+        }
         if args.data_path.len() == 0 {
-            return fail(b"--preset invoice requires --data <file|->");
+            return fail(b"--preset requires --data <file|->");
         }
         let raw = match read_file(args.data_path.as_slice()) {
             Some(b) => b,
@@ -369,7 +478,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             Some(v) => v,
             None => return fail(b"invalid JSON in --data file"),
         };
-        cmds = invoice::build_cmds(&val, args.locale, &mut errs);
+        cmds = presets::build(args.preset.as_slice(), &val, args.locale, &mut errs);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {
             prof.read_us = (tr1 - tr0) / 1000;
@@ -393,7 +502,20 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
         }
     }
 
-    let l = build_from_cmds(&cmds, errs, args.embed_font.as_slice(), verify, args.locale, args.compress_mode, None, None, &mut prof);
+    if args.facturx && args.attach_xml.len() == 0 {
+        return fail(b"--facturx requires --attach-xml <file>");
+    }
+    let effective_embed: &[u8] = if args.facturx && args.embed_font.len() == 0 {
+        b"sans"
+    } else {
+        args.embed_font.as_slice()
+    };
+    let mut l = build_from_cmds(&cmds, errs, effective_embed, verify, args.locale, args.compress_mode, None, None, &mut prof);
+    if args.attach_xml.len() > 0 || args.facturx {
+        if let Err(msg) = apply_attach_xml_checked(&mut l, args.attach_xml.as_slice(), args.facturx) {
+            return fail(msg);
+        }
+    }
     let nerr = count_errors(&l.issues);
     if nerr > 0 {
         let mut out: Vec<u8> = Vec::new();
@@ -488,26 +610,30 @@ fn process_batch_line(
 
     let mut errs: Vec<Issue> = Vec::new();
     let mut cmds: Vec<parser::Cmd> = Vec::new();
-    let is_invoice_preset = match json::obj_get(&req, b"preset") {
-        Some(v) => v.text.as_slice() == b"invoice",
-        None => false,
+    let preset_name: &[u8] = match json::obj_get(&req, b"preset") {
+        Some(v) if v.text.len() > 0 => v.text.as_slice(),
+        _ => b"",
     };
-    let verify = if is_invoice_preset { false } else { req_verify };
+    let verify = if preset_name == b"invoice" { false } else { req_verify };
 
-    if is_invoice_preset {
+    if preset_name.len() > 0 {
+        if !presets::is_valid_preset(preset_name) {
+            emit_batch_err(id_val, b"unknown preset in batch request");
+            return;
+        }
         match json::obj_get(&req, b"data") {
             Some(dv) if dv.kind == json::J_OBJ => {
-                cmds = invoice::build_cmds(dv, req_locale, &mut errs);
+                cmds = presets::build(preset_name, dv, req_locale, &mut errs);
             }
             _ => match json::obj_get(&req, b"data_path") {
                 Some(dp) => match read_file(dp.text.as_slice()) {
                     Some(raw) => match json::parse(raw.as_slice()) {
-                        Some(dv) => cmds = invoice::build_cmds(&dv, req_locale, &mut errs),
+                        Some(dv) => cmds = presets::build(preset_name, &dv, req_locale, &mut errs),
                         None => { emit_batch_err(id_val, b"invalid JSON in data_path"); return; }
                     },
                     None => { emit_batch_err(id_val, b"cannot read data_path"); return; }
                 },
-                None => { emit_batch_err(id_val, b"preset 'invoice' requires 'data' object or 'data_path'"); return; }
+                None => { emit_batch_err(id_val, b"preset requires 'data' object or 'data_path'"); return; }
             },
         }
     } else {
@@ -535,7 +661,14 @@ fn process_batch_line(
     }
 
     // Reuse retained fonts if request uses same embed_font as CLI default (zero copy!)
-    let use_retained = req_embed == args.embed_font.as_slice() && ret_reg.is_some();
+    let mut has_doc_font = false;
+    for c in cmds.iter() {
+        if c.kw.as_slice() == b"font" {
+            has_doc_font = true;
+            break;
+        }
+    }
+    let use_retained = !has_doc_font && req_embed == args.embed_font.as_slice() && ret_reg.is_some();
     let pre_reg = if use_retained { ret_reg.take() } else { None };
     let pre_bold = if use_retained { ret_bold.take() } else { None };
 
@@ -665,7 +798,7 @@ fn cmd_batch(args: &CliArgs) -> u8 {
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast]\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice|report|resume|letter|proposal) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--attach-xml <file>] [--facturx] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast]\n  ratpress mcp [--embed-font <path|sans>] [--auto|--compact|--fast]\n");
     2
 }
 
@@ -680,6 +813,8 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         locale: table::LOCALE_AUTO,
         compress_mode: flate::MODE_AUTO,
         profile: false,
+        attach_xml: Vec::new(),
+        facturx: false,
     };
     let mut i: usize = 2;
     while i < argc {
@@ -719,6 +854,13 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         } else if a == b"--profile" {
             res.profile = true;
             i += 1;
+        } else if a == b"--attach-xml" {
+            if i + 1 >= argc { return None; }
+            res.attach_xml = util::to_vec(os::argv_get(i + 1));
+            i += 2;
+        } else if a == b"--facturx" {
+            res.facturx = true;
+            i += 1;
         } else if a == b"--deterministic" {
             // Deterministic mode is always on by default in v1.3
             i += 1;
@@ -748,8 +890,11 @@ fn main() -> u8 {
     if cmd == b"batch" {
         return cmd_batch(&args);
     }
+    if cmd == b"mcp" {
+        return mcp::run_mcp(args.embed_font.as_slice(), args.compress_mode);
+    }
     if cmd == b"check" || cmd == b"lint" {
-        if args.preset == b"invoice" {
+        if args.preset.len() > 0 {
             return cmd_check(&args, b"", t0);
         }
         if args.pos.len() >= 1 {
@@ -757,7 +902,7 @@ fn main() -> u8 {
         }
     }
     if cmd == b"render" {
-        if args.preset == b"invoice" {
+        if args.preset.len() > 0 {
             if args.out_path.len() > 0 && args.pos.len() == 0 {
                 return cmd_render(&args, b"", args.out_path.as_slice(), t0);
             }

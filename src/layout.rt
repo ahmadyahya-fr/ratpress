@@ -1,6 +1,7 @@
 // Flow layout: page state, settings, text blocks and columns.
 use alloc::vec::Vec;
 use crate::blocks;
+use crate::img::PdfImage;
 use crate::metrics;
 use crate::model;
 use crate::model::{Elem, Issue, Op, Page};
@@ -41,6 +42,11 @@ pub struct L {
     pub verify_totals: bool,
     pub locale: u8,
     pub compress_mode: u8,
+    pub images: Vec<PdfImage>,
+    pub image_bytes: usize,
+    pub attach_xml: Vec<u8>,
+    pub attach_name: Vec<u8>,
+    pub facturx: bool,
 }
 
 pub fn new_state() -> L {
@@ -50,6 +56,7 @@ pub fn new_state() -> L {
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
         col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
         font_reg: None, font_bold: None, verify_totals: false, locale: 0, compress_mode: 0,
+        images: Vec::new(), image_bytes: 0, attach_xml: Vec::new(), attach_name: Vec::new(), facturx: false,
     }
 }
 
@@ -503,6 +510,8 @@ fn element(l: &mut L, c: &Cmd) {
     else if k == b"box" { blocks::boxed(l, c); }
     else if k == b"divider" { blocks::divider(l, c); }
     else if k == b"spacer" { blocks::spacer(l, c); }
+    else if k == b"image" { blocks::image(l, c); }
+    else if k == b"qr" { blocks::qr_block(l, c); }
     else if k == b"row" { syntax(l, c.line, b"`row` must follow a `table` line"); }
     else if k == b"subtotal" || k == b"total" { syntax(l, c.line, b"`subtotal`/`total` must follow a `table`"); }
 }
