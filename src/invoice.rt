@@ -140,7 +140,10 @@ fn sort_buckets(buckets: &mut Vec<(i64, i64)>) {
 }
 
 /// Build layout Cmds directly from a parsed invoice JSON object.
-pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd> {
+///
+/// `total_out` receives the authoritative Total (TTC) in cents once the arithmetic has been
+/// computed, so callers can cross-check it against an attached Factur-X XML.
+pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
     let mut cmds: Vec<Cmd> = Vec::with_capacity(64);
     if root.kind != json::J_OBJ {
         errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"invoice JSON root must be an object"));
@@ -188,6 +191,13 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
         }
     };
     let n_items = items_arr.len();
+    if n_items == 0 {
+        err_math(errs, b"invoice has no line items ('items' array is empty)");
+    }
+    // 'discount' is ambiguous (percentage or amount?) and used to be silently ignored.
+    if json::lookup(root, b"discount").is_some() {
+        err_math(errs, b"unsupported 'discount' field: use discount_pct (a percentage from 0 to 100)");
+    }
 
     // Document settings (tighter margin for large multi-page invoices so 100 items fit in <= 4 pages)
     cmd1_bare(&mut cmds, b"doc", b"A4");
@@ -259,7 +269,12 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
 
     for item in items_arr.iter() {
         let desc = str_at(item, b"description");
-        let qty_s = str_or(item, b"qty", b"quantity", b"1");
+        // Quantity is mandatory: a missing, null or empty qty is never defaulted to 1.
+        let qty_s = str_or(item, b"qty", b"quantity", b"");
+        if qty_s.len() == 0 {
+            err_math(errs, b"missing item qty (quantity is required and must not be null)");
+            continue;
+        }
         let qm = match table::parse_qty_milli(qty_s.as_slice(), locale) {
             Some(q) => q,
             None => {
@@ -291,10 +306,15 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
         // Optional line discount_pct
         let mut line_net = gross;
         let ldisc_s = str_at(item, b"discount_pct");
+        if json::lookup(item, b"discount").is_some() {
+            err_math(errs, b"unsupported item 'discount' field: use discount_pct (a percentage from 0 to 100)");
+        }
         if ldisc_s.len() > 0 {
             match table::parse_pct_bps(ldisc_s.as_slice()) {
                 Some(dbps) => {
-                    if let Some(d_cents) = util::mul_div_round_half_away(gross, dbps, 10000) {
+                    if dbps < 0 || dbps > 10000 {
+                        err_math(errs, b"item discount_pct out of range (must be between 0 and 100)");
+                    } else if let Some(d_cents) = util::mul_div_round_half_away(gross, dbps, 10000) {
                         line_net -= d_cents;
                     } else {
                         err_math(errs, b"monetary overflow in line discount");
@@ -349,8 +369,11 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
     if idisc_s.len() > 0 {
         match table::parse_pct_bps(idisc_s.as_slice()) {
             Some(dbps) => {
+                if dbps < 0 || dbps > 10000 {
+                    err_math(errs, b"invoice discount_pct out of range (must be between 0 and 100)");
+                }
                 let mut bi: usize = 0;
-                while bi < vat_buckets.len() {
+                while bi < vat_buckets.len() && dbps >= 0 && dbps <= 10000 {
                     if let Some(dc) = util::mul_div_round_half_away(vat_buckets[bi].1, dbps, 10000) {
                         vat_buckets[bi].1 -= dc;
                         inv_disc_cents += dc;
@@ -407,6 +430,8 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd
             err_math(errs, b"supplied totals.ttc does not match computed Total TTC (0-cent tolerance)");
         }
     }
+
+    *total_out = Some(total_ttc);
 
     let s_ht = table::format_money_ex(net_ht, cur, true, fr_style);
     let s_vat = table::format_money_ex(total_vat, cur, true, fr_style);

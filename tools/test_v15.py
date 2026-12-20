@@ -6,6 +6,9 @@
 4. QR Codes V11..V40 full vector ISO/IEC 18004 decode + RS ECC=0 verification
 5. Resume wide-kv spacing (0 overlap) & all-preset determinism
 6. 1,000-call --root MCP soak test (RSS drift <= 64 KiB)
+9. v1.5.1 audit fixes: 1-bit/sub-byte PNG, corrupt PNG/JPEG rejection + image fuzz (qpdf --check),
+   long seller name footer wrapping (pdftotext -bbox), strict invoice math, Factur-X total
+   cross-check, Dockerfile pin. Needs qpdf and Pillow. RATPRESS_IMGFUZZ_N sets the fuzz size (default 600).
 """
 import hashlib
 import json
@@ -696,6 +699,546 @@ try:
                 inv_txt = subprocess.check_output(["pdftotext", inv_pdf, "-"]).decode("utf-8")
                 check("Computed VAT" not in inv_txt and "Excl. VAT" not in inv_txt,
                       "Preset invoice drops redundant 'Computed VAT' and 'Excl. VAT' subtitles")
+
+    print("== 9. v1.5.1 Audit Fixes: Image Fuzz Hardening, Footer Wrapping, Strict Math, Factur-X Totals, Dockerfile")
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image, ImageDraw
+
+    QPDF = shutil.which("qpdf")
+    check(QPDF is not None, "qpdf is installed (required for the v1.5.1 qpdf --check regression tests)")
+
+    def qpdf_ok(path):
+        """qpdf --check with exit 0: no errors and no warnings (it decodes every stream, incl. DCT)."""
+        if QPDF is None or not os.path.exists(path) or os.path.getsize(path) == 0:
+            return False
+        return subprocess.run([QPDF, "--check", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+
+    def bbox_report(pdf):
+        """(pages, words, off-page words, overlapping word pairs, examples) from pdftotext -bbox."""
+        x = subprocess.run(["pdftotext", "-bbox", pdf, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+        off = overlap = words = pages = 0
+        examples = []
+        for pm in re.finditer(r'<page width="([\d.]+)" height="([\d.]+)">(.*?)</page>', x, re.S):
+            pages += 1
+            W, H = float(pm.group(1)), float(pm.group(2))
+            ws = []
+            for m in re.finditer(r'<word xMin="([\d.-]+)" yMin="([\d.-]+)" xMax="([\d.-]+)" yMax="([\d.-]+)">(.*?)</word>', pm.group(3)):
+                a, b, c, d = map(float, m.group(1, 2, 3, 4))
+                ws.append((a, b, c, d, m.group(5)))
+                words += 1
+                if a < -0.5 or b < -0.5 or c > W + 0.5 or d > H + 0.5:
+                    off += 1
+                    examples.append(f"off-page p{pages}: {m.group(5)[:30]}")
+            ws.sort(key=lambda w: w[1])
+            for i, p in enumerate(ws):
+                for q in ws[i + 1:]:
+                    if q[1] > p[3]:
+                        break
+                    ix = min(p[2], q[2]) - max(p[0], q[0])
+                    iy = min(p[3], q[3]) - max(p[1], q[1])
+                    if ix > 2.0 and iy > 0.5 * min(p[3] - p[1], q[3] - q[1]):
+                        overlap += 1
+                        examples.append(f"overlap p{pages}: '{p[4][:18]}' x '{q[4][:18]}'")
+        return pages, words, off, overlap, examples[:4]
+
+    def img_doc(img_path, name):
+        s = os.path.join(tmp, name + ".ratpress")
+        with open(s, "w") as f:
+            f.write(f'doc A4\nh1 "Image test"\nimage "{img_path}" 160\np "after"\n')
+        return s
+
+    def embedded_pixels(pdf, tag):
+        """Extract the first image XObject (and its soft mask, if any) as 8-bit gray pixel lists."""
+        pref = os.path.join(tmp, f"px_{tag}")
+        subprocess.run(["pdfimages", "-png", pdf, pref], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out = []
+        for k in (0, 1):
+            p = f"{pref}-{k:03d}.png"
+            out.append(list(Image.open(p).convert("L").tobytes()) if os.path.exists(p) else None)
+        return out
+
+    def raw_png(w, h, bit_depth, color_type, rows, extra=b""):
+        ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + extra
+                + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+    def gray_png(w, h, bd, vals, trns=None):
+        rows = bytearray()
+        for y in range(h):
+            bits = "".join(format(vals[y * w + x], f"0{bd}b") for x in range(w))
+            bits += "0" * (-len(bits) % 8)
+            rows.append(0)
+            rows.extend(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+        extra = png_chunk(b"tRNS", struct.pack(">H", trns)) if trns is not None else b""
+        return raw_png(w, h, bd, 0, bytes(rows), extra)
+
+    # ---- 9a. 1-bit monochrome bw.png (and 1/2/4-bit grayscale, 1-bit indexed) embed cleanly
+    seed_dir = os.path.join(tmp, "img_seeds")
+    os.makedirs(seed_dir, exist_ok=True)
+    base_im = Image.new("RGB", (64, 48), (240, 240, 240))
+    dr = ImageDraw.Draw(base_im)
+    dr.rectangle([8, 8, 40, 30], fill=(200, 30, 30))
+    dr.ellipse([30, 10, 60, 44], fill=(20, 60, 200))
+    bw_im = base_im.convert("1")
+    bw_png = os.path.join(seed_dir, "bw.png")
+    bw_im.save(bw_png)
+    with open(bw_png, "rb") as f:
+        bw_head = f.read(32)
+    check(bw_head[24] == 1 and bw_head[25] == 0, "bw.png fixture is a 1-bit grayscale PNG (bit depth 1, color type 0)")
+    bw_pdf = os.path.join(tmp, "bw.pdf")
+    r_bw = run(["render", img_doc(bw_png, "bw"), bw_pdf])
+    check(r_bw.returncode == 0 and os.path.exists(bw_pdf), f"1-bit monochrome bw.png renders exit 0 (out={r_bw.stdout.decode()[:160]!r})")
+    if r_bw.returncode == 0:
+        check(qpdf_ok(bw_pdf), "bw.png PDF passes qpdf --check")
+        li = subprocess.run(["pdfimages", "-list", bw_pdf], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().splitlines()
+        check(sum(1 for l in li[2:] if " image " in l) == 1, "bw.png PDF contains exactly 1 embedded image XObject")
+        check(embedded_pixels(bw_pdf, "bw")[0] == list(bw_im.convert("L").tobytes()), "bw.png embedded pixels match the source bit-for-bit (64x48)")
+
+    prng = random.Random(151)
+    for bd in (1, 2, 4):
+        gw, gh, mx = 13, 7, (1 << bd) - 1
+        vals = [prng.randrange(mx + 1) for _ in range(gw * gh)]
+        for trns in (None, vals[3]):
+            gp = os.path.join(tmp, f"gray{bd}.png")
+            with open(gp, "wb") as f:
+                f.write(gray_png(gw, gh, bd, vals, trns))
+            gpdf = os.path.join(tmp, f"gray{bd}.pdf")
+            rg = run(["render", img_doc(gp, f"gray{bd}"), gpdf])
+            good = rg.returncode == 0 and qpdf_ok(gpdf)
+            if good:
+                px, mask = embedded_pixels(gpdf, f"g{bd}{'t' if trns is not None else ''}")
+                good = px == [v * 255 // mx for v in vals]
+                if trns is not None:
+                    good = good and mask == [0 if v == trns else 255 for v in vals]
+            check(good, f"{bd}-bit grayscale PNG{' + tRNS colour key' if trns is not None else ''} embeds pixel-exact and passes qpdf --check")
+    pal1 = os.path.join(tmp, "pal1.png")
+    with open(pal1, "wb") as f:
+        f.write(make_palette_png(9, 3, 1, [10, 20, 30, 250, 240, 230], [[(x + y) & 1 for x in range(9)] for y in range(3)]))
+    pal1_pdf = os.path.join(tmp, "pal1.pdf")
+    rp1 = run(["render", img_doc(pal1, "pal1"), pal1_pdf])
+    check(rp1.returncode == 0 and qpdf_ok(pal1_pdf), "1-bit indexed (palette) PNG embeds and passes qpdf --check")
+
+    # ---- 9b. Corrupt / malformed PNG and JPEG are refused: non-zero exit, JSON error, target untouched
+    good_png = raw_png(4, 4, 8, 2, b"".join(b"\x00" + bytes(range(k, k + 12)) for k in range(4)))
+    idat_at = good_png.index(b"IDAT") - 4
+    iend_at = good_png.index(b"IEND") - 4
+
+    def png_with_rows(rows, w=4, h=4, bd=8, ct=2, extra=b""):
+        return raw_png(w, h, bd, ct, rows, extra)
+
+    bad_crc = bytearray(good_png)
+    bad_crc[idat_at + 10] ^= 0x01
+    z_garbage = b"\x78\x9c" + bytes([0xFF] * 24)
+    png_cases = [
+        ("PNG truncated mid-IDAT", good_png[:idat_at + 14]),
+        ("PNG with IDAT CRC mismatch", bytes(bad_crc)),
+        ("PNG with zero width in IHDR", png_with_rows(b"", w=0)),
+        ("PNG with invalid bit depth 3", png_with_rows(b"\x00" * 20, bd=3, ct=0)),
+        ("PNG without any IDAT chunk", good_png[:idat_at] + good_png[iend_at:]),
+        ("PNG without IEND chunk", good_png[:iend_at]),
+        ("PNG whose first chunk is not IHDR", good_png[:8] + png_chunk(b"tEXt", b"k\x00v") + good_png[8:]),
+        ("PNG with corrupt zlib stream (valid CRC)", good_png[:idat_at] + png_chunk(b"IDAT", z_garbage) + good_png[iend_at:]),
+        ("PNG with too little pixel data", png_with_rows(b"\x00" + bytes(12))),
+        ("PNG with too much pixel data", png_with_rows((b"\x00" + bytes(12)) * 5)),
+        ("PNG with invalid scanline filter type 5", png_with_rows((b"\x05" + bytes(12)) * 4)),
+        ("PNG with bad zlib Adler-32", good_png[:idat_at] + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes(12)) * 4)[:-1] + b"\x00") + good_png[iend_at:]),
+        ("PNG with palette index out of range", make_palette_png(2, 2, 8, [0, 0, 0, 255, 255, 255], [[0, 1], [7, 0]])),
+        ("PNG with chunk length past end of file", good_png[:idat_at] + struct.pack(">I", 0x7FFFFFF0) + good_png[idat_at + 4:]),
+        ("interlaced PNG (unsupported)", b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 1)) + good_png[idat_at:]),
+    ]
+
+    jpg_seed = os.path.join(seed_dir, "base.jpg")
+    base_im.save(jpg_seed, "JPEG")
+    with open(jpg_seed, "rb") as f:
+        good_jpg = f.read()
+    sof_at = good_jpg.index(b"\xFF\xC0")
+    sos_at = good_jpg.index(b"\xFF\xDA")
+    dht_at = good_jpg.index(b"\xFF\xC4")
+    scan_at = sos_at + 2 + struct.unpack(">H", good_jpg[sos_at + 2:sos_at + 4])[0]
+    mid = scan_at + (len(good_jpg) - 2 - scan_at) // 2
+
+    def patched(data, at, new):
+        return data[:at] + new + data[at + len(new):]
+
+    jpg_cases = [
+        ("JPEG truncated mid-scan", good_jpg[:mid]),
+        ("JPEG without EOI marker", good_jpg[:-2]),
+        ("JPEG with the last 20 bytes of scan data missing (EOI kept)", good_jpg[:-22] + b"\xFF\xD9"),
+        ("JPEG with extra bytes appended to the scan data", good_jpg[:-2] + bytes([0x12, 0x34, 0x56, 0x78] * 4) + b"\xFF\xD9"),
+        ("JPEG with a stray marker inside the scan data", good_jpg[:mid] + b"\xFF\xC4" + good_jpg[mid:]),
+        ("JPEG with zero height in SOF", patched(good_jpg, sof_at + 5, b"\x00\x00")),
+        ("JPEG with 2 components in SOF", patched(good_jpg, sof_at + 9, b"\x02")),
+        ("JPEG with 12-bit precision in SOF", patched(good_jpg, sof_at + 4, b"\x0C")),
+        ("JPEG with bogus sampling factors", patched(good_jpg, sof_at + 11, b"\x00")),
+        ("JPEG with oversubscribed Huffman table", patched(good_jpg, dht_at + 5, b"\x09")),
+        ("JPEG with bogus DHT table index", patched(good_jpg, dht_at + 4, b"\x47")),
+        ("JPEG whose SOS selects an undefined Huffman table", patched(good_jpg, sos_at + 6, b"\x33")),
+        ("JPEG whose SOS names an unknown component", patched(good_jpg, sos_at + 5, b"\x63")),
+        ("JPEG with garbage instead of a marker after SOI", good_jpg[:2] + b"\x00\x11\x22" + good_jpg[2:]),
+        ("JPEG with invalid segment length", patched(good_jpg, sof_at + 2, b"\xFF\xF0")),
+        ("JPEG without any DQT quantization table", good_jpg[:good_jpg.index(b"\xFF\xDB")] + good_jpg[sof_at:]),
+        ("header-only JPEG (SOI + SOF + EOI)", good_jpg[:2] + good_jpg[sof_at:sof_at + 19] + b"\xFF\xD9"),
+    ]
+    check(run(["render", img_doc(jpg_seed, "okjpg"), os.path.join(tmp, "okjpg.pdf")]).returncode == 0
+          and qpdf_ok(os.path.join(tmp, "okjpg.pdf")), "Control: the unmodified JPEG and PNG fixtures render and pass qpdf --check")
+    sentinel = b"%PDF-1.4 previous good output - must survive a failed render\n"
+    for desc, blob in png_cases + jpg_cases:
+        ext = ".png" if blob[:4] == b"\x89PNG" else ".jpg"
+        ip = os.path.join(tmp, "corrupt" + ext)
+        with open(ip, "wb") as f:
+            f.write(blob)
+        fresh = os.path.join(tmp, "corrupt_fresh.pdf")
+        kept = os.path.join(tmp, "corrupt_kept.pdf")
+        if os.path.exists(fresh):
+            os.remove(fresh)
+        with open(kept, "wb") as f:
+            f.write(sentinel)
+        src = img_doc(ip, "corrupt")
+        r1 = run(["render", src, fresh])
+        r2 = run(["render", src, kept])
+        try:
+            j1 = json.loads(r1.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            j1 = {}
+        with open(kept, "rb") as f:
+            kept_ok = f.read() == sentinel
+        leftovers = [n for n in os.listdir(tmp) if ".tmp" in n]
+        check(r1.returncode not in (0,) and 0 < r1.returncode < 128 and r2.returncode != 0
+              and j1.get("ok") is False and len(j1.get("errors", [])) > 0
+              and not os.path.exists(fresh) and kept_ok and not leftovers,
+              f"Rejected {desc}: non-zero exit, JSON error, no PDF written, existing target untouched")
+
+    # ---- 9c. Mini image fuzz: mutated PNG/JPEG inputs never yield a broken PDF
+    fuzz_seeds = []
+    variants = {
+        "rgb.png": base_im, "rgba.png": base_im.convert("RGBA"), "gray.png": base_im.convert("L"),
+        "pal.png": base_im.convert("P", palette=Image.ADAPTIVE, colors=16), "la.png": base_im.convert("LA"), "bw.png": bw_im,
+    }
+    for name, im in variants.items():
+        p = os.path.join(seed_dir, name)
+        im.save(p)
+        fuzz_seeds.append(p)
+    fuzz_seeds.append(jpg_seed)
+    for name, im, kw in (
+        ("prog.jpg", base_im, {"progressive": True}),
+        ("gray.jpg", base_im.convert("L"), {}),
+        ("cmyk.jpg", base_im.convert("CMYK"), {}),
+        ("s420.jpg", base_im, {"subsampling": 2, "optimize": True}),
+        ("prog444.jpg", base_im, {"progressive": True, "subsampling": 0, "quality": 95}),
+        ("rst.jpg", base_im, {"restart_marker_blocks": 2}),
+    ):
+        p = os.path.join(seed_dir, name)
+        im.save(p, "JPEG", **kw)
+        fuzz_seeds.append(p)
+    seeds_ok = 0
+    for p in fuzz_seeds:
+        sp = os.path.join(tmp, "seed_chk.pdf")
+        if run(["render", img_doc(p, "seed_chk"), sp]).returncode == 0 and qpdf_ok(sp):
+            seeds_ok += 1
+    check(seeds_ok == len(fuzz_seeds), f"All {len(fuzz_seeds)} valid fuzz seed images (6 PNG incl. 1-bit, 7 JPEG incl. progressive/CMYK/4:2:0/restart) embed and pass qpdf --check ({seeds_ok}/{len(fuzz_seeds)})")
+    seed_bytes = []
+    for p in fuzz_seeds:
+        with open(p, "rb") as f:
+            seed_bytes.append((os.path.splitext(p)[1], f.read()))
+
+    def mutate(rng, data):
+        b = bytearray(data)
+        for _ in range(rng.randint(1, 6)):
+            op = rng.randint(0, 6)
+            if not b:
+                b = bytearray(b"{}")
+            i = rng.randrange(len(b))
+            if op == 0:
+                b[i] = rng.randrange(256)
+            elif op == 1:
+                del b[i:i + rng.randint(1, 20)]
+            elif op == 2:
+                b[i:i] = bytes(rng.randrange(256) for _ in range(rng.randint(1, 12)))
+            elif op == 3:
+                b[i:i] = rng.choice([b'"', b"{", b"}", b"[", b"]", b",", b":", b"\\", b"null", b"-", b"1e999", b"\x00", b"\xff", b"99999999999999999999999"])
+            elif op == 4:
+                j = rng.randrange(len(b))
+                b[i:i] = b[j:j + rng.randint(1, 60)]
+            elif op == 5:
+                b = b[:i]
+            else:
+                m = re.search(rb"\d+", bytes(b[i:]))
+                if m:
+                    b[i + m.start():i + m.end()] = rng.choice([b"-1", b"0", b"1e30", b"0.0000001", b"18446744073709551616", b"9223372036854775807", b"-0", b"1.5e-9"])
+        return bytes(b)
+
+    fuzz_dir = os.path.join(tmp, "imgfuzz")
+    os.makedirs(fuzz_dir, exist_ok=True)
+    FUZZ_N = int(os.environ.get("RATPRESS_IMGFUZZ_N", "600"))
+
+    def fuzz_one(n):
+        rng = random.Random(5000 + n)
+        ext, data = rng.choice(seed_bytes)
+        img = os.path.join(fuzz_dir, f"{n}{ext}")
+        src = os.path.join(fuzz_dir, f"{n}.ratpress")
+        out = os.path.join(fuzz_dir, f"{n}.pdf")
+        with open(img, "wb") as f:
+            f.write(mutate(rng, data))
+        with open(src, "w") as f:
+            f.write(f'doc A4\nh1 "Image test"\nimage "{img}" 160\np "after"\n')
+        try:
+            rc = run(["render", src, out], timeout=20).returncode
+        except subprocess.TimeoutExpired:
+            return "HANG"
+        made = os.path.exists(out) and os.path.getsize(out) > 0
+        if rc < 0 or rc >= 128:
+            return "CRASH"
+        if rc == 0 and made:
+            return "rendered_valid" if qpdf_ok(out) else "BROKEN_PDF"
+        if rc == 0:
+            return "EXIT0_NO_FILE"
+        return "ERROR_BUT_FILE" if made else "refused"
+
+    tally = {"refused": 0, "rendered_valid": 0, "CRASH": 0, "HANG": 0, "BROKEN_PDF": 0, "ERROR_BUT_FILE": 0, "EXIT0_NO_FILE": 0}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for kind in ex.map(fuzz_one, range(FUZZ_N)):
+            tally[kind] += 1
+    check(tally["BROKEN_PDF"] == 0, f"Image fuzz ({FUZZ_N} mutated PNG/JPEG files): 0 BROKEN_PDF under qpdf --check (refused={tally['refused']}, rendered_valid={tally['rendered_valid']})")
+    check(tally["CRASH"] == 0 and tally["HANG"] == 0 and tally["ERROR_BUT_FILE"] == 0 and tally["EXIT0_NO_FILE"] == 0,
+          f"Image fuzz: 0 crashes, 0 hangs, 0 error-but-file, 0 exit0-no-file ({tally})")
+    check(FUZZ_N >= 200 and tally["refused"] > 0 and tally["rendered_valid"] > 0, "Image fuzz exercised both outcomes (clean refusals and still-valid renders)")
+
+    # ---- 9d. Very long seller name: wrapped footer, nothing off-page, nothing overlapping
+    study_inv = {
+        "invoice_number": "AS-2026-0418", "currency": "EUR", "issued": "2026-12-20", "due": "2027-01-19",
+        "terms": "Net 30", "from": "Atelier Solis SAS; Lyon, France",
+        "to": "Maison Verveine SAS; 14 Rue des Archives; 75004 Paris; VAT FR48 812 349 011", "tax_pct": 20,
+        "items": [
+            {"description": "Brand Audit & Visual Direction", "qty": 1, "unit_price": 2400},
+            {"description": "Packaging System (6 SKUs)", "qty": 6, "unit_price": 750},
+            {"description": "Print-Ready Dielines & Color Proofs", "qty": 1, "unit_price": 1800},
+            {"description": "Studio Product Photography (Half-Day)", "qty": 1, "unit_price": 1500},
+            {"description": "Brand Guidelines Handbook (Digital)", "qty": 1, "unit_price": 1200},
+        ],
+    }
+
+    def inv_variant(**changes):
+        inv = json.loads(json.dumps(study_inv))
+        inv.update(changes)
+        return inv
+
+    def render_invoice(inv, name, extra=()):
+        jp = os.path.join(tmp, name + ".json")
+        pp = os.path.join(tmp, name + ".pdf")
+        if os.path.exists(pp):
+            os.remove(pp)
+        with open(jp, "w", encoding="utf-8") as f:
+            json.dump(inv, f, ensure_ascii=False)
+        r = run(["render", "--preset", "invoice", "--data", jp, "--embed-font", "sans", "--locale", "en"] + list(extra) + [pp])
+        return r, pp
+
+    long_seller = "Atelier Solis " + "International Brand Identity and Packaging Design Studio " * 4 + "; Lyon"
+    r_ls, ls_pdf = render_invoice(inv_variant(**{"from": long_seller}), "long_seller")
+    check(r_ls.returncode == 0 and os.path.exists(ls_pdf), "Very long seller name invoice renders exit 0")
+    if r_ls.returncode == 0:
+        pages, words, off, ov, ex = bbox_report(ls_pdf)
+        check(pages == 1 and words > 100, f"Very long seller name invoice stays on 1 page ({words} words)")
+        check(off == 0, f"Very long seller name: 0 off-page words (pdftotext -bbox, got {off} {ex})")
+        check(ov == 0, f"Very long seller name: 0 overlapping words (pdftotext -bbox, got {ov} {ex})")
+        check(qpdf_ok(ls_pdf), "Very long seller name invoice passes qpdf --check")
+        ls_txt = re.sub(r"\s+", " ", subprocess.check_output(["pdftotext", ls_pdf, "-"]).decode("utf-8"))
+        check(re.sub(r"\s+", " ", long_seller).strip() in ls_txt, "Very long seller name is still printed in full in the invoice heading")
+        check("Invoice AS-2026-0418" in ls_txt and "Page 1/1" in ls_txt, "Right-hand 'Invoice <no> / Page' footer block is intact next to the wrapped seller name")
+    many = inv_variant(**{"from": long_seller})
+    many["items"] = [{"description": f"Service line {k}", "qty": 1 + k % 3, "unit_price": 100 + k} for k in range(60)]
+    r_lm, lm_pdf = render_invoice(many, "long_seller_60")
+    if r_lm.returncode == 0:
+        pages, words, off, ov, ex = bbox_report(lm_pdf)
+        check(pages >= 2 and off == 0 and ov == 0 and qpdf_ok(lm_pdf),
+              f"Very long seller name on a {pages}-page invoice: 0 off-page, 0 overlaps on every page, qpdf --check clean (off={off}, overlaps={ov} {ex})")
+    else:
+        check(False, "Very long seller name 60-item invoice renders exit 0")
+    r_base, base_pdf = render_invoice(study_inv, "baseline_inv")
+    bp = bbox_report(base_pdf) if r_base.returncode == 0 else (0, 0, 1, 1, [])
+    check(r_base.returncode == 0 and bp[0] == 1 and bp[2] == 0 and bp[3] == 0, "Baseline invoice (short seller name) still renders on 1 page with 0 off-page / 0 overlaps")
+    band_src = os.path.join(tmp, "bands.ratpress")
+    long_band = "Quarterly Operations Review for the Board of Directors and the Extended Leadership Team " * 3
+    with open(band_src, "w") as f:
+        f.write(f'doc A4\nheader "{long_band.strip()}" "Confidential draft {{page}}/{{pages}}"\n'
+                f'footer "{long_band.strip()}" "Page {{page}} of {{pages}}"\nh1 "Bands"\np "Body text."\n')
+    band_pdf = os.path.join(tmp, "bands.pdf")
+    r_band = run(["render", band_src, "--embed-font", "sans", band_pdf])
+    bb = bbox_report(band_pdf) if r_band.returncode == 0 else (0, 0, 1, 1, [])
+    check(r_band.returncode == 0 and bb[2] == 0 and bb[3] == 0 and qpdf_ok(band_pdf),
+          f"Over-long running header and footer text never overlaps the right-hand part or leaves the page (off={bb[2]}, overlaps={bb[3]} {bb[4]})")
+
+    # ---- 9e. Strict invoice math validation
+    def item_variant(idx, drop=None, **kw):
+        inv = json.loads(json.dumps(study_inv))
+        if drop:
+            inv["items"][idx].pop(drop, None)
+        inv["items"][idx].update(kw)
+        return inv
+
+    math_rejects = [
+        ("missing item quantity", item_variant(1, drop="qty")),
+        ("null item quantity", item_variant(1, qty=None)),
+        ("empty-string item quantity", item_variant(1, qty="")),
+        ("missing 'quantity' alias too (only description + unit_price)", inv_variant(items=[{"description": "a", "unit_price": 5}])),
+        ("empty items array []", inv_variant(items=[])),
+        ("invoice discount_pct 150", inv_variant(discount_pct=150)),
+        ("invoice discount_pct -5", inv_variant(discount_pct=-5)),
+        ("invoice discount_pct \"100.01%\"", inv_variant(discount_pct="100.01%")),
+        ("invoice 'discount': 150", inv_variant(discount=150)),
+        ("invoice 'discount': -5", inv_variant(discount=-5)),
+        ("line item discount_pct 150", item_variant(1, discount_pct=150)),
+        ("line item discount_pct -5", item_variant(1, discount_pct=-5)),
+    ]
+    for desc, inv in math_rejects:
+        r_m, m_pdf = render_invoice(inv, "math_reject")
+        try:
+            jm = json.loads(r_m.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            jm = {}
+        types = {e.get("type") for e in jm.get("errors", [])}
+        check(r_m.returncode != 0 and jm.get("ok") is False and "math_mismatch" in types and not os.path.exists(m_pdf),
+              f"Strict math rejected {desc}: non-zero exit, math_mismatch, no PDF written (rc={r_m.returncode}, types={sorted(types)})")
+    kept_inv = os.path.join(tmp, "math_kept.pdf")
+    with open(kept_inv, "wb") as f:
+        f.write(sentinel)
+    jp_kept = os.path.join(tmp, "math_reject.json")
+    with open(jp_kept, "w") as f:
+        json.dump(item_variant(1, drop="qty"), f)
+    r_kept = run(["render", "--preset", "invoice", "--data", jp_kept, "--embed-font", "sans", kept_inv])
+    with open(kept_inv, "rb") as f:
+        check(r_kept.returncode != 0 and f.read() == sentinel, "Strict math rejection leaves an existing target PDF untouched")
+
+    def total_printed(pdf, amount):
+        return amount in subprocess.check_output(["pdftotext", "-layout", pdf, "-"]).decode("utf-8")
+
+    for desc, inv, total in [
+        ("baseline 5 items", study_inv, "13,680.00"),
+        ("discount_pct 10", inv_variant(discount_pct=10), "12,312.00"),
+        ("discount_pct 0", inv_variant(discount_pct=0), "13,680.00"),
+        ("discount_pct 100", inv_variant(discount_pct=100), "0.00"),
+        ("'quantity' alias instead of 'qty'", inv_variant(items=[{"description": "Hours", "quantity": 2.5, "unit_price": 19.99}]), "59.98"),
+        ("explicit quantity 0", item_variant(1, qty=0), "8,280.00"),
+        ("line item discount_pct 50", item_variant(1, discount_pct=50), "10,980.00"),
+    ]:
+        r_v, v_pdf = render_invoice(inv, "math_ok")
+        check(r_v.returncode == 0 and os.path.exists(v_pdf) and total_printed(v_pdf, total),
+              f"Valid invoice still accepted: {desc} (Total TTC {total})")
+    with open(os.path.join(ROOT, "examples", "atelier_solis.json"), "r", encoding="utf-8") as f:
+        ex_inv = json.load(f)
+    check(all(str(it.get("qty", it.get("quantity", ""))) != "" for it in ex_inv["items"]),
+          "examples/atelier_solis.json states a quantity on every line item")
+    r_ex, ex_pdf = render_invoice(ex_inv, "example_inv")
+    check(r_ex.returncode == 0 and qpdf_ok(ex_pdf), "examples/atelier_solis.json still renders and passes qpdf --check")
+
+    # ---- 9f. Factur-X XML totals must agree with the invoice's visible total (13,680.00)
+    def cii(grand=None, due=None, prefix="ram:", note=""):
+        g = f"<{prefix}GrandTotalAmount>{grand}</{prefix}GrandTotalAmount>" if grand is not None else ""
+        d = f"<{prefix}DuePayableAmount>{due}</{prefix}DuePayableAmount>" if due is not None else ""
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
+                ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">\n'
+                '<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
+                '<ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\n'
+                '<rsm:ExchangedDocument><ram:ID>AS-2026-0418</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>\n'
+                '<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>'
+                '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>' + note + g + d +
+                '</ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+                '</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction>\n'
+                '</rsm:CrossIndustryInvoice>\n')
+
+    def render_fx(xml_text, name, inv=study_inv):
+        xp = os.path.join(tmp, name + ".xml")
+        with open(xp, "w", encoding="utf-8") as f:
+            f.write(xml_text)
+        r, pp = render_invoice(inv, name, extra=["--attach-xml", xp, "--facturx"])
+        return r, pp, xp
+
+    fx_accept = [
+        ("matching GrandTotalAmount + DuePayableAmount", cii("13680.00", "13680.00")),
+        ("matching GrandTotalAmount only", cii("13680.00")),
+        ("matching DuePayableAmount only", cii(due="13680.00")),
+        ("matching amounts without namespace prefix", cii("13680.00", "13680.00", prefix="")),
+        ("matching amounts written 13680 / 13680.0 with whitespace", cii("\n  13680 ", "13680.0")),
+        ("matching amounts with a commented-out wrong total", cii("13680.00", "13680.00", note="<!-- <ram:GrandTotalAmount>1.00</ram:GrandTotalAmount> -->")),
+        ("matching GrandTotalAmount carrying a currencyID attribute",
+         cii("13680.00", "13680.00").replace("<ram:GrandTotalAmount>", '<ram:GrandTotalAmount currencyID="EUR">')),
+    ]
+    for desc, xml_text in fx_accept:
+        r_fx, fx_pdf, fx_xml = render_fx(xml_text, "fx_accept")
+        good = r_fx.returncode == 0 and os.path.exists(fx_pdf) and qpdf_ok(fx_pdf)
+        if good:
+            fx_dir = os.path.join(tmp, "fx_accept_ext")
+            shutil.rmtree(fx_dir, ignore_errors=True)
+            os.makedirs(fx_dir)
+            subprocess.run(["pdfdetach", "-saveall", "-o", fx_dir, fx_pdf], check=True)
+            with open(os.path.join(fx_dir, "factur-x.xml"), "rb") as fa, open(fx_xml, "rb") as fb:
+                good = fa.read() == fb.read()
+        check(good, f"Factur-X accepted with {desc}: exit 0, qpdf --check clean, XML embedded byte-for-byte (out={r_fx.stdout.decode()[:120]!r})")
+    fx_reject = [
+        ("mismatched GrandTotalAmount (13680.01, 1 cent off)", cii("13680.01", "13680.00"), "GrandTotalAmount"),
+        ("mismatched GrandTotalAmount (9999.00)", cii("9999.00", "13680.00"), "GrandTotalAmount"),
+        ("mismatched DuePayableAmount (13000.00)", cii("13680.00", "13000.00"), "DuePayableAmount"),
+        ("mismatched DuePayableAmount (13679.99, 1 cent off)", cii("13680.00", "13679.99"), "DuePayableAmount"),
+        ("mismatched GrandTotalAmount without namespace prefix", cii("99", prefix=""), "GrandTotalAmount"),
+        ("non-numeric GrandTotalAmount", cii("thirteen thousand"), "GrandTotalAmount"),
+        ("sub-cent GrandTotalAmount (13680.004)", cii("13680.004"), "GrandTotalAmount"),
+    ]
+    for desc, xml_text, elem in fx_reject:
+        r_fx, fx_pdf, fx_xml = render_fx(xml_text, "fx_reject")
+        try:
+            jf = json.loads(r_fx.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            jf = {}
+        msgs = " | ".join(e.get("message", "") for e in jf.get("errors", []))
+        check(r_fx.returncode != 0 and jf.get("ok") is False and elem in msgs and "13680.00" in msgs and not os.path.exists(fx_pdf),
+              f"Factur-X rejected {desc}: non-zero exit, JSON error names {elem}, no PDF written (rc={r_fx.returncode})")
+    fx_kept = os.path.join(tmp, "fx_kept.pdf")
+    with open(fx_kept, "wb") as f:
+        f.write(sentinel)
+    r_fk = run(["render", "--preset", "invoice", "--data", os.path.join(tmp, "fx_reject.json"), "--embed-font", "sans", "--locale", "en",
+                "--attach-xml", os.path.join(tmp, "fx_reject.xml"), "--facturx", fx_kept])
+    with open(fx_kept, "rb") as f:
+        check(r_fk.returncode != 0 and f.read() == sentinel, "Factur-X total mismatch leaves an existing target PDF untouched")
+    r_fd, fd_pdf, _ = render_fx(cii("12312.00", "12312.00"), "fx_disc", inv=inv_variant(discount_pct=10))
+    check(r_fd.returncode == 0 and qpdf_ok(fd_pdf), "Factur-X cross-check follows the computed total (10% discount invoice matches 12312.00)")
+    r_fd2, fd2_pdf, _ = render_fx(cii("13680.00", "13680.00"), "fx_disc_bad", inv=inv_variant(discount_pct=10))
+    check(r_fd2.returncode != 0 and not os.path.exists(fd2_pdf), "Factur-X cross-check rejects the undiscounted total on a discounted invoice")
+    fx_ok_xml = os.path.join(tmp, "fx_mcp_ok.xml")
+    fx_bad_xml = os.path.join(tmp, "fx_mcp_bad.xml")
+    with open(fx_ok_xml, "w") as f:
+        f.write(cii("13680.00", "13680.00"))
+    with open(fx_bad_xml, "w") as f:
+        f.write(cii("13680.00", "1.00"))
+    mcp_ok_pdf = os.path.join(tmp, "fx_mcp_ok.pdf")
+    mcp_bad_pdf = os.path.join(tmp, "fx_mcp_bad.pdf")
+    fx_mcp_in = ("\n".join(json.dumps(q) for q in [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "render_preset", "arguments": {
+            "preset": "invoice", "data": study_inv, "locale": "en", "output_path": mcp_ok_pdf, "attach_xml": fx_ok_xml, "facturx": True}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "render_preset", "arguments": {
+            "preset": "invoice", "data": study_inv, "locale": "en", "output_path": mcp_bad_pdf, "attach_xml": fx_bad_xml, "facturx": True}}},
+    ]) + "\n").encode()
+    r_fm = run(["mcp", "--embed-font", "sans"], stdin_bytes=fx_mcp_in)
+    fm = {json.loads(ln)["id"]: json.loads(ln) for ln in r_fm.stdout.decode().splitlines() if ln.strip()}
+    check(fm.get(2, {}).get("result", {}).get("isError") is False and qpdf_ok(mcp_ok_pdf),
+          "MCP render_preset invoice + matching Factur-X totals succeeds and passes qpdf --check")
+    check(fm.get(3, {}).get("result", {}).get("isError") is True and "DuePayableAmount" in json.dumps(fm.get(3, {}))
+          and not os.path.exists(mcp_bad_pdf),
+          "MCP render_preset invoice + mismatched DuePayableAmount is an error and writes no PDF")
+
+    # ---- 9g. Dockerfile pins v1.5.1
+    with open(os.path.join(ROOT, "Dockerfile"), "r", encoding="utf-8") as f:
+        dockerfile = f.read()
+    check(re.search(r"^ARG RATPRESS_VERSION=1\.5\.1$", dockerfile, re.M) is not None, "Dockerfile pins ARG RATPRESS_VERSION=1.5.1")
+    check("ratpress v1.5.1" in dockerfile.splitlines()[1] and "1.5.0" not in "".join(
+        ln for ln in dockerfile.splitlines() if ln.startswith("ARG RATPRESS_VERSION") or ln.startswith("# ratpress v")),
+        "Dockerfile header comment says v1.5.1 and no version line still says 1.5.0")
+    sha_at = dockerfile.index("ARG RATPRESS_SHA256=")
+    sha_note = dockerfile[dockerfile.index("ARG RATPRESS_VERSION"):sha_at]
+    check(re.search(r"^ARG RATPRESS_SHA256=[0-9a-f]{64}$", dockerfile, re.M) is not None
+          and "v1.5.1" in sha_note and "SHA-256" in sha_note and "published" in sha_note,
+          "Dockerfile documents that RATPRESS_SHA256 must be replaced with the v1.5.1 release zip SHA-256 once published")
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

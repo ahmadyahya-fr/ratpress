@@ -30,7 +30,10 @@ forget() {
      n=${f#Mir}; n=${n%.log}
      [[ $n =~ ^[0-9]+$ ]] && [ -n "$start" ] && ((n >= start)) && rm -f "$f" "src/$f.antt" "src/Step$f.antt"
    done
+   # Imported_<crate> is the intermediate stage0.sh writes for crates of 400 kB or more; if it
+   # is left behind, every later build silently links the previous build's code.
    rm -rf Syntax*_"$1"* src/*Syntax*_"$1".antt pieces/"$1".* Part*_"$1"* src/*Part*_"$1".antt \
+     Imported_"$1"* src/*Imported_"$1".antt \
      Crate_"$1"* src/*Crate_"$1".antt src/Seen_"$1".antt src/Every.antt Ends* src/StepEnds.antt \
      BuiltIn* Definers* Main* src/{,Step}{BuiltIn,Definers,Main,Whole}.antt statics skipped Uncompiled uncompiled \
      Linked* Image* Program* code* stubs 2>/dev/null || true)

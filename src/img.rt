@@ -1,10 +1,13 @@
 // Pure-Rattle image decoder for PDF embedding (v1.4).
 // Supports:
-//  - JPEG (SOF0/SOF1/SOF2, 8-bit, Gray/RGB/CMYK incl. Adobe APP14 YCCK) via raw /DCTDecode pass-through.
-//  - PNG (8-bit non-interlaced Gray, RGB, GrayA, RGBA) via full RFC 1951 Inflate (stored/fixed/dynamic)
-//    + PNG scanline unfiltering (None/Sub/Up/Average/Paeth) + alpha /SMask extraction.
+//  - JPEG (SOF0/SOF1/SOF2, 8-bit, Gray/RGB/CMYK incl. Adobe APP14 YCCK) via raw /DCTDecode pass-through,
+//    after strict validation of every marker segment and entropy-coded scan (jpeg.rt).
+//  - PNG (non-interlaced: Gray 1/2/4/8-bit, Palette 1/2/4/8-bit, RGB, GrayA, RGBA 8-bit) via full
+//    RFC 1951 Inflate (stored/fixed/dynamic) + PNG scanline unfiltering (None/Sub/Up/Average/Paeth)
+//    + alpha /SMask extraction. Every chunk CRC, the zlib Adler-32, sizes and palette bounds are checked.
 
 use alloc::vec::Vec;
+use crate::jpeg;
 
 pub const CS_GRAY: u8 = 1;
 pub const CS_RGB: u8 = 3;
@@ -23,10 +26,6 @@ pub struct PdfImage {
     pub is_jpeg: bool,
     pub data: Vec<u8>,
     pub smask: Vec<u8>,
-}
-
-fn u16_be(b: &[u8], i: usize) -> u16 {
-    ((b[i] as u16) << 8) | (b[i + 1] as u16)
 }
 
 fn u32_be(b: &[u8], i: usize) -> u32 {
@@ -55,141 +54,28 @@ pub fn decode(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
 }
 
 fn parse_jpeg(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
-    let mut i: usize = 2;
-    let mut adobe_transform: u8 = 0;
-    let mut has_adobe = false;
-    while i + 1 < raw.len() {
-        // Skip padding 0xFF bytes
-        if raw[i] != 0xFF {
-            return Err(b"corrupt JPEG marker stream");
-        }
-        while i < raw.len() && raw[i] == 0xFF {
-            i += 1;
-        }
-        if i >= raw.len() {
-            break;
-        }
-        let marker = raw[i];
-        i += 1;
-        if marker == 0xD9 || marker == 0xDA {
-            // EOI or SOS before SOF
-            break;
-        }
-        // Standalone markers without length
-        if marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) {
-            continue;
-        }
-        if i + 2 > raw.len() {
-            return Err(b"truncated JPEG segment length");
-        }
-        let seg_len = u16_be(raw, i) as usize;
-        if seg_len < 2 || i + seg_len > raw.len() {
-            return Err(b"invalid JPEG segment length");
-        }
-        // Adobe APP14 marker
-        if marker == 0xEE && seg_len >= 14 {
-            if raw[i + 2] == b'A' && raw[i + 3] == b'd' && raw[i + 4] == b'o'
-                && raw[i + 5] == b'b' && raw[i + 6] == b'e'
-            {
-                has_adobe = true;
-                adobe_transform = raw[i + 13];
-            }
-        }
-        // SOF0 (Baseline), SOF1 (Extended), SOF2 (Progressive)
-        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
-            if seg_len < 8 {
-                return Err(b"truncated JPEG SOF segment");
-            }
-            let precision = raw[i + 2];
-            let h = u16_be(raw, i + 3) as u32;
-            let w = u16_be(raw, i + 5) as u32;
-            let comps = raw[i + 7];
-            if seg_len != 8 + 3 * (comps as usize) {
-                return Err(b"malformed JPEG SOF component table length");
-            }
-            if precision != 8 {
-                return Err(b"unsupported JPEG bit depth (only 8-bit supported)");
-            }
-            if w == 0 || h == 0 || w > MAX_IMG_DIM || h > MAX_IMG_DIM {
-                return Err(b"invalid JPEG dimensions");
-            }
-            let cs = if comps == 1 {
-                CS_GRAY
-            } else if comps == 3 {
-                CS_RGB
-            } else if comps == 4 {
-                CS_CMYK
-            } else {
-                return Err(b"unsupported JPEG component count");
-            };
-            // Continue validating JPEG markers through SOS and entropy scan to EOI (0xFFD9)
-            let mut j = i + seg_len;
-            let mut saw_sos = false;
-            let mut saw_eoi = false;
-            while j + 1 < raw.len() {
-                if raw[j] != 0xFF {
-                    return Err(b"malformed JPEG marker stream after SOF");
-                }
-                while j < raw.len() && raw[j] == 0xFF { j += 1; }
-                if j >= raw.len() { break; }
-                let m2 = raw[j];
-                j += 1;
-                if m2 == 0xD9 {
-                    saw_eoi = true;
-                    break;
-                }
-                if m2 == 0x00 || (m2 >= 0xD0 && m2 <= 0xD7) || m2 == 0x01 {
-                    continue;
-                }
-                if j + 2 > raw.len() {
-                    return Err(b"truncated JPEG segment after SOF");
-                }
-                let sl2 = u16_be(raw, j) as usize;
-                if sl2 < 2 || j + sl2 > raw.len() {
-                    return Err(b"invalid JPEG segment length after SOF");
-                }
-                j += sl2;
-                if m2 == 0xDA {
-                    saw_sos = true;
-                    // Scan entropy-coded data handling 0xFF 0x00 stuffing and RST0..RST7
-                    while j < raw.len() {
-                        if raw[j] == 0xFF {
-                            if j + 1 >= raw.len() { break; }
-                            let nx = raw[j + 1];
-                            if nx == 0x00 || (nx >= 0xD0 && nx <= 0xD7) {
-                                j += 2;
-                                continue;
-                            }
-                            if nx == 0xFF {
-                                j += 1;
-                                continue;
-                            }
-                            // Real marker reached; back up to 0xFF for outer loop
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            if !saw_sos || !saw_eoi {
-                return Err(b"truncated JPEG missing SOS scan data or EOI marker");
-            }
-            let mut data: Vec<u8> = Vec::with_capacity(raw.len());
-            data.extend_from_slice(raw);
-            return Ok(PdfImage {
-                w: w,
-                h: h,
-                bpc: 8,
-                color_space: cs,
-                invert_cmyk: cs == CS_CMYK && has_adobe,
-                is_jpeg: true,
-                data: data,
-                smask: Vec::new(),
-            });
-        }
-        i += seg_len;
-    }
-    Err(b"JPEG missing SOF0/SOF1/SOF2 frame header")
+    // Full structural + entropy-stream validation (see jpeg.rt): a JPEG is only passed through
+    // to /DCTDecode once every scan has been Huffman-decoded without error or warning.
+    let info = jpeg::validate(raw)?;
+    let cs = if info.comps == 1 {
+        CS_GRAY
+    } else if info.comps == 3 {
+        CS_RGB
+    } else {
+        CS_CMYK
+    };
+    let mut data: Vec<u8> = Vec::with_capacity(info.end);
+    data.extend_from_slice(&raw[..info.end]);
+    Ok(PdfImage {
+        w: info.w,
+        h: info.h,
+        bpc: 8,
+        color_space: cs,
+        invert_cmyk: cs == CS_CMYK && info.has_adobe,
+        is_jpeg: true,
+        data: data,
+        smask: Vec::new(),
+    })
 }
 
 // ---------- RFC 1951 Full Inflate (for PNG IDAT) ----------
@@ -596,6 +482,9 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
             return Err(b"PNG chunk CRC-32 mismatch");
         }
         let body = &raw[pos + 8..pos + 8 + len];
+        if !has_ihdr && ctype != b"IHDR" {
+            return Err(b"invalid PNG: first chunk must be IHDR");
+        }
         if ctype == b"IHDR" {
             if has_ihdr || len != 13 {
                 return Err(b"invalid PNG IHDR chunk");
@@ -614,9 +503,13 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
                 if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 {
                     return Err(b"unsupported indexed PNG bit depth (expected 1/2/4/8)");
                 }
-            } else if color_type == 0 || color_type == 2 || color_type == 4 || color_type == 6 {
+            } else if color_type == 0 {
+                if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 {
+                    return Err(b"unsupported grayscale PNG bit depth (expected 1/2/4/8)");
+                }
+            } else if color_type == 2 || color_type == 4 || color_type == 6 {
                 if bit_depth != 8 {
-                    return Err(b"unsupported PNG bit depth (only 8-bit supported for non-indexed)");
+                    return Err(b"unsupported PNG bit depth (only 8-bit supported for RGB/alpha)");
                 }
             } else {
                 return Err(b"unsupported PNG color type (only Gray/RGB/Palette/GrayA/RGBA supported)");
@@ -679,6 +572,9 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
             }
             seen_trns = true;
         } else if ctype == b"IEND" {
+            if len != 0 {
+                return Err(b"invalid PNG IEND chunk");
+            }
             saw_iend = true;
             break;
         } else {
@@ -703,7 +599,7 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
         else if color_type == 2 { 3 }
         else if color_type == 4 { 2 }
         else { 4 };
-    let rowbytes: usize = if color_type == 3 {
+    let rowbytes: usize = if color_type == 3 || color_type == 0 {
         ((w as usize) * (bit_depth as usize) + 7) / 8
     } else {
         (w as usize) * bpp
@@ -712,6 +608,8 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
     let npix = (w as usize) * (h as usize);
     let expanded_bytes: usize = if color_type == 3 {
         npix * (if trns.len() > 0 { 4 } else { 3 })
+    } else if color_type == 0 {
+        npix * (if trns.len() > 0 { 2 } else { 1 })
     } else {
         expected
     };
@@ -794,19 +692,41 @@ fn parse_png(raw: &[u8]) -> Result<PdfImage, &'static [u8]> {
         });
     }
     if color_type == 0 {
-        let mut smask: Vec<u8> = Vec::new();
-        if trns.len() == 2 && trns[0] == 0 {
-            let tg = trns[1];
-            smask = Vec::with_capacity(npix);
-            let mut p: usize = 0;
-            while p < npix {
-                smask.push(if unfilt[p] == tg { 0 } else { 255 });
-                p += 1;
+        // Grayscale 1/2/4/8-bit: unpack sub-byte samples (MSB first) and scale to 8 bits.
+        let bd = bit_depth as usize;
+        let maxv: u16 = ((1u16 << (bd as u16)) - 1) as u16;
+        let scale: u8 = (255 / maxv) as u8;
+        let has_key = trns.len() == 2;
+        if has_key && (((trns[0] as u16) << 8) | (trns[1] as u16)) > maxv {
+            return Err(b"invalid PNG tRNS gray sample out of range");
+        }
+        let key: u8 = if has_key { trns[1] } else { 0 };
+        let mut gray: Vec<u8> = Vec::with_capacity(npix);
+        let mut smask: Vec<u8> = if has_key { Vec::with_capacity(npix) } else { Vec::new() };
+        let mut ry: usize = 0;
+        while ry < h as usize {
+            let row_off = ry * rowbytes;
+            let mut rx: usize = 0;
+            while rx < w as usize {
+                let v: u8 = if bd == 8 {
+                    unfilt[row_off + rx]
+                } else {
+                    let bit_pos = rx * bd;
+                    let byte = unfilt[row_off + (bit_pos >> 3)];
+                    let shift = 8 - bd - (bit_pos & 7);
+                    (byte >> (shift as u32)) & (maxv as u8)
+                };
+                gray.push(v * scale);
+                if has_key {
+                    smask.push(if v == key { 0 } else { 255 });
+                }
+                rx += 1;
             }
+            ry += 1;
         }
         return Ok(PdfImage {
             w: w, h: h, bpc: 8, color_space: CS_GRAY, invert_cmyk: false,
-            is_jpeg: false, data: unfilt, smask: smask,
+            is_jpeg: false, data: gray, smask: smask,
         });
     }
     if color_type == 2 {

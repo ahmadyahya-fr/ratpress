@@ -25,6 +25,7 @@ mod spec;
 mod clock;
 mod invoice;
 mod img;
+mod jpeg;
 mod qr;
 mod presets;
 mod sandbox;
@@ -587,6 +588,150 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
     Ok(())
 }
 
+fn trim_xml_ws(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b: usize = s.len();
+    while a < b && is_xml_ws(s[a]) { a += 1; }
+    while b > a && is_xml_ws(s[b - 1]) { b -= 1; }
+    &s[a..b]
+}
+
+/// Parse an xs:decimal amount ("13680.00", "13680", "-12.5") into cents. Decimals beyond the
+/// second must be zero; anything else is not a valid monetary amount for this check.
+fn parse_xml_amount_cents(raw: &[u8]) -> Option<i64> {
+    let s = trim_xml_ws(raw);
+    let mut i: usize = 0;
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'-' || s[i] == b'+') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    let mut int_digits: usize = 0;
+    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
+        if int_digits >= 15 { return None; }
+        v = v * 10 + (s[i] - b'0') as i64;
+        int_digits += 1;
+        i += 1;
+    }
+    let mut frac_digits: usize = 0;
+    let mut cents: i64 = 0;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
+            let d = (s[i] - b'0') as i64;
+            if frac_digits == 0 { cents += d * 10; }
+            else if frac_digits == 1 { cents += d; }
+            else if d != 0 { return None; }
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if i != s.len() || (int_digits == 0 && frac_digits == 0) {
+        return None;
+    }
+    let total = v * 100 + cents;
+    if neg { Some(0 - total) } else { Some(total) }
+}
+
+/// Compare every `<[prefix:]local>amount</...>` element in `xml` against `expect` cents.
+/// Returns None when all occurrences agree (or there are none), else the offending text.
+fn find_xml_amount_mismatch(xml: &[u8], local: &[u8], expect: i64) -> Option<Vec<u8>> {
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
+            match find_bytes(xml, b"-->", i + 4) {
+                Some(end) => { i = end + 3; continue; }
+                None => return None,
+            }
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
+            j += 1;
+        }
+        if j > name_start && j < xml.len() && (is_xml_ws(xml[j]) || xml[j] == b'>' || xml[j] == b'/')
+            && matches_local_name(&xml[name_start..j], local)
+        {
+            let gt = match find_bytes(xml, b">", j) {
+                Some(g) => g,
+                None => return Some(util::to_vec(b"unterminated element")),
+            };
+            if xml[gt - 1] == b'/' {
+                return Some(util::to_vec(b"empty element"));
+            }
+            let lt = match find_bytes(xml, b"<", gt + 1) {
+                Some(p) => p,
+                None => return Some(util::to_vec(b"unterminated element")),
+            };
+            if lt + 1 >= xml.len() || xml[lt + 1] != b'/' {
+                return Some(util::to_vec(b"not a plain amount"));
+            }
+            let text = &xml[gt + 1..lt];
+            let agrees = match parse_xml_amount_cents(text) {
+                Some(c) => c == expect,
+                None => false,
+            };
+            if !agrees {
+                return Some(util::to_vec(trim_xml_ws(text)));
+            }
+            i = lt;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_facturx_mismatch(l: &mut L, elem: &[u8], got: &[u8], expect: i64) {
+    let mut msg: Vec<u8> = Vec::with_capacity(160);
+    push(&mut msg, b"Factur-X XML ");
+    push(&mut msg, elem);
+    push(&mut msg, b" (");
+    let mut k: usize = 0;
+    while k < got.len() && k < 40 {
+        let c = got[k];
+        msg.push(if c >= 0x20 && c < 0x7F { c } else { b'?' });
+        k += 1;
+    }
+    push(&mut msg, b") does not match the invoice's visible Total TTC (");
+    if expect < 0 { msg.push(b'-'); }
+    let a = if expect < 0 { 0 - expect } else { expect };
+    util::push_uint(&mut msg, (a / 100) as u64);
+    msg.push(b'.');
+    msg.push(b'0' + ((a % 100) / 10) as u8);
+    msg.push(b'0' + (a % 10) as u8);
+    push(&mut msg, b"), 0-cent tolerance");
+    l.issues.push(model::issue(true, model::I_MATH, 0, 0, 0, msg.as_slice()));
+}
+
+/// Factur-X consistency: the machine-readable totals in the attached CII XML
+/// (GrandTotalAmount and, when present, DuePayableAmount) must equal the total the
+/// invoice preset computed and printed. A disagreement is a math_mismatch error, so no
+/// PDF is written. Skipped when there is no computed total (non-invoice documents) or
+/// when the invoice already has errors.
+pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
+    let expect = match invoice_total {
+        Some(t) => t,
+        None => return,
+    };
+    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
+        return;
+    }
+    let bad_grand = find_xml_amount_mismatch(l.attach_xml.as_slice(), b"GrandTotalAmount", expect);
+    let bad_due = find_xml_amount_mismatch(l.attach_xml.as_slice(), b"DuePayableAmount", expect);
+    if let Some(got) = bad_grand {
+        push_facturx_mismatch(l, b"GrandTotalAmount", got.as_slice(), expect);
+    }
+    if let Some(got) = bad_due {
+        push_facturx_mismatch(l, b"DuePayableAmount", got.as_slice(), expect);
+    }
+}
+
 pub fn apply_attach_xml(l: &mut L, path: &[u8], facturx: bool) -> bool {
     apply_attach_xml_checked(l, path, facturx).is_ok()
 }
@@ -668,6 +813,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let mut errs: Vec<Issue> = Vec::new();
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
+    let mut inv_total: Option<i64> = None;
 
     if args.preset.len() > 0 {
         if !presets::is_valid_preset(args.preset.as_slice()) {
@@ -685,7 +831,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             Some(v) => v,
             None => return fail(b"invalid JSON in --data file"),
         };
-        cmds = presets::build(args.preset.as_slice(), &val, args.locale, &mut errs);
+        cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, &mut errs, &mut inv_total);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {
             prof.read_us = (tr1 - tr0) / 1000;
@@ -725,6 +871,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             os::write_stderr(b"\n");
             return fail(msg);
         }
+        facturx_cross_check(&mut l, inv_total);
     }
     let nerr = count_errors(&l.issues);
     if nerr > 0 {

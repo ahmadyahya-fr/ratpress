@@ -217,6 +217,7 @@ fn handle_tool_call(
     let mut errs: Vec<Issue> = Vec::new();
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let mut effective_verify = verify_totals;
+    let mut inv_total: Option<i64> = None;
 
     if is_render_preset || (is_validate && opt_str(tool_args, b"preset").is_some()) {
         let preset_name = match opt_str(tool_args, b"preset") {
@@ -240,7 +241,7 @@ fn handle_tool_call(
         if preset_name == b"invoice" {
             effective_verify = false;
         }
-        cmds = presets::build(preset_name, data_val, locale, &mut errs);
+        cmds = presets::build_with_total(preset_name, data_val, locale, &mut errs, &mut inv_total);
     } else {
         let src_raw = match opt_str(tool_args, b"source") {
             Some(s) => s,
@@ -306,6 +307,7 @@ fn handle_tool_call(
                 emit_tool_result(id_opt, err_buf.as_slice(), true);
                 return;
             }
+            crate::facturx_cross_check(&mut l, inv_total);
         }
     }
 

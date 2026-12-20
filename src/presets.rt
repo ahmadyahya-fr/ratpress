@@ -148,8 +148,14 @@ pub fn is_valid_preset(name: &[u8]) -> bool {
 }
 
 pub fn build(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd> {
+    let mut unused_total: Option<i64> = None;
+    build_with_total(preset, root, locale, errs, &mut unused_total)
+}
+
+/// Like `build`, and for the invoice preset also reports the computed Total (TTC) in cents.
+pub fn build_with_total(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
     if preset == b"invoice" {
-        return invoice::build_cmds(root, locale, errs);
+        return invoice::build_cmds(root, locale, errs, total_out);
     }
     if preset == b"report" {
         return build_report(root);

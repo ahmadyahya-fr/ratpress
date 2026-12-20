@@ -1,0 +1,715 @@
+// Strict JPEG validator for /DCTDecode pass-through (v1.5.1).
+//
+// ratpress embeds JPEG files byte-for-byte, so a corrupt file would become a corrupt image
+// XObject that qpdf --check and PDF viewers choke on. Before embedding we therefore walk the
+// whole file the way a decoder would: every marker segment (SOF/DQT/DHT/DRI/SOS/APPn) is
+// checked, and every scan's entropy-coded data is Huffman-decoded block by block (baseline,
+// extended and progressive, with restart intervals) without reconstructing pixels.
+// Anything libjpeg would report as an error *or* a "corrupt data" warning is rejected:
+// bad Huffman codes, a marker in the middle of a scan, extraneous bytes before a marker,
+// wrong restart markers, inconsistent progressive scans, undefined tables, missing EOI.
+
+use alloc::vec::Vec;
+
+const MAX_DIM: u32 = 4096;
+const MAX_SCANS: u32 = 128;
+
+pub struct JpegInfo {
+    pub w: u32,
+    pub h: u32,
+    pub comps: u8,
+    pub has_adobe: bool,
+    /// Byte offset just past the EOI marker (trailing bytes are not embedded).
+    pub end: usize,
+}
+
+struct HTab {
+    defined: bool,
+    maxcode: [i32; 17],
+    mincode: [i32; 17],
+    valptr: [i32; 17],
+    vals: [u8; 256],
+    max_sym: u8,
+}
+
+fn empty_htab() -> HTab {
+    HTab { defined: false, maxcode: [-1; 17], mincode: [0; 17], valptr: [0; 17], vals: [0; 256], max_sym: 0 }
+}
+
+fn build_htab(counts: &[u8], vals: &[u8]) -> Result<HTab, &'static [u8]> {
+    let mut t = empty_htab();
+    let mut code: i32 = 0;
+    let mut k: i32 = 0;
+    let mut l: usize = 1;
+    while l <= 16 {
+        let n = counts[l - 1] as i32;
+        t.valptr[l] = k;
+        t.mincode[l] = code;
+        if n > 0 {
+            t.maxcode[l] = code + n - 1;
+        }
+        code += n;
+        k += n;
+        // No code may be all ones, and the code space must not be oversubscribed.
+        if code >= (1i32 << (l as u32)) {
+            return Err(b"corrupt JPEG: bogus Huffman table definition");
+        }
+        code <<= 1;
+        l += 1;
+    }
+    let mut i: usize = 0;
+    while i < vals.len() {
+        t.vals[i] = vals[i];
+        if vals[i] > t.max_sym {
+            t.max_sym = vals[i];
+        }
+        i += 1;
+    }
+    t.defined = true;
+    Ok(t)
+}
+
+struct Bits<'a> {
+    d: &'a [u8],
+    pos: usize,
+    cur: u32,
+    left: u32,
+}
+
+impl<'a> Bits<'a> {
+    fn fill(&mut self) -> Result<(), &'static [u8]> {
+        if self.pos >= self.d.len() {
+            return Err(b"truncated JPEG: scan data ends before EOI");
+        }
+        let b = self.d[self.pos];
+        if b == 0xFF {
+            let mut q = self.pos + 1;
+            while q < self.d.len() && self.d[q] == 0xFF {
+                q += 1;
+            }
+            if q >= self.d.len() {
+                return Err(b"truncated JPEG: scan data ends before EOI");
+            }
+            if self.d[q] != 0 {
+                return Err(b"corrupt JPEG: premature end of scan data (marker inside entropy-coded segment)");
+            }
+            self.pos = q + 1;
+        } else {
+            self.pos += 1;
+        }
+        self.cur = (self.cur << 8) | (b as u32);
+        self.left += 8;
+        Ok(())
+    }
+
+    fn get(&mut self, n: u32) -> Result<u32, &'static [u8]> {
+        while self.left < n {
+            self.fill()?;
+        }
+        self.left -= n;
+        let v = (self.cur >> self.left) & ((1u32 << n) - 1);
+        self.cur &= (1u32 << self.left) - 1;
+        Ok(v)
+    }
+
+    fn decode(&mut self, t: &HTab) -> Result<u32, &'static [u8]> {
+        let mut code: i32 = 0;
+        let mut l: usize = 1;
+        while l <= 16 {
+            if self.left == 0 {
+                self.fill()?;
+            }
+            self.left -= 1;
+            code = (code << 1) | (((self.cur >> self.left) & 1) as i32);
+            self.cur &= (1u32 << self.left) - 1;
+            if code <= t.maxcode[l] {
+                return Ok(t.vals[(t.valptr[l] + code - t.mincode[l]) as usize] as u32);
+            }
+            l += 1;
+        }
+        Err(b"corrupt JPEG: bad Huffman code in scan data")
+    }
+
+    /// Drop the padding bits of the current byte (always fewer than 8 are buffered).
+    fn align(&mut self) {
+        self.cur = 0;
+        self.left = 0;
+    }
+}
+
+struct Comp {
+    id: u8,
+    h: u32,
+    v: u32,
+    tq: u8,
+    /// Component size in 8x8 blocks (non-interleaved scan geometry).
+    bw: u32,
+    bh: u32,
+    q_latched: bool,
+    seq_done: bool,
+    /// Progressive: successive-approximation bit position reached per coefficient (-1 = unseen).
+    coef_bits: [i32; 64],
+    /// Progressive: one bit per coefficient per block, set once the coefficient is non-zero.
+    nz: Vec<u64>,
+}
+
+fn div_up(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+fn starts_with(s: &[u8], p: &[u8]) -> bool {
+    s.len() >= p.len() && &s[..p.len()] == p
+}
+
+fn seq_block(br: &mut Bits, dc: &HTab, ac: &HTab) -> Result<(), &'static [u8]> {
+    let s = br.decode(dc)?;
+    if s > 0 {
+        br.get(s)?;
+    }
+    let mut k: u32 = 1;
+    while k < 64 {
+        let rs = br.decode(ac)?;
+        let r = rs >> 4;
+        let s2 = rs & 15;
+        if s2 != 0 {
+            k += r;
+            if k > 63 {
+                return Err(b"corrupt JPEG: AC coefficient run past end of block");
+            }
+            br.get(s2)?;
+            k += 1;
+        } else {
+            if r != 15 {
+                break;
+            }
+            k += 16;
+            if k > 63 {
+                return Err(b"corrupt JPEG: AC zero run past end of block");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Progressive AC first pass for one block; returns the new EOB run.
+fn ac_first_block(br: &mut Bits, ac: &HTab, ss: u32, se: u32, nz: &mut u64) -> Result<u32, &'static [u8]> {
+    let mut k = ss;
+    while k <= se {
+        let rs = br.decode(ac)?;
+        let r = rs >> 4;
+        let s = rs & 15;
+        if s != 0 {
+            k += r;
+            if k > se {
+                return Err(b"corrupt JPEG: AC coefficient run past end of spectral band");
+            }
+            br.get(s)?;
+            *nz |= 1u64 << (k as u64);
+        } else if r == 15 {
+            k += 15;
+            if k > se {
+                return Err(b"corrupt JPEG: AC zero run past end of spectral band");
+            }
+        } else {
+            let mut run: u32 = 1u32 << r;
+            if r > 0 {
+                run += br.get(r)?;
+            }
+            return Ok(run - 1);
+        }
+        k += 1;
+    }
+    Ok(0)
+}
+
+/// Progressive AC refinement pass for one block; `eobrun` is updated in place.
+fn ac_refine_block(br: &mut Bits, ac: &HTab, ss: u32, se: u32, nz: &mut u64, eobrun: &mut u32) -> Result<(), &'static [u8]> {
+    let mut k = ss;
+    if *eobrun == 0 {
+        while k <= se {
+            let rs = br.decode(ac)?;
+            let mut r = rs >> 4;
+            let s = rs & 15;
+            if s != 0 {
+                if s != 1 {
+                    return Err(b"corrupt JPEG: bad Huffman code in refinement scan");
+                }
+                br.get(1)?;
+            } else if r != 15 {
+                let mut run: u32 = 1u32 << r;
+                if r > 0 {
+                    run += br.get(r)?;
+                }
+                *eobrun = run;
+                break;
+            }
+            // Skip `r` still-zero coefficients, reading a correction bit for each non-zero one.
+            loop {
+                if ((*nz >> (k as u64)) & 1) != 0 {
+                    br.get(1)?;
+                } else {
+                    if r == 0 {
+                        break;
+                    }
+                    r -= 1;
+                }
+                k += 1;
+                if k > se {
+                    break;
+                }
+            }
+            if s != 0 {
+                if k > se {
+                    return Err(b"corrupt JPEG: refinement coefficient past end of spectral band");
+                }
+                *nz |= 1u64 << (k as u64);
+            }
+            k += 1;
+        }
+    }
+    if *eobrun > 0 {
+        while k <= se {
+            if (*nz >> (k as u64)) == 0 {
+                break;
+            }
+            if ((*nz >> (k as u64)) & 1) != 0 {
+                br.get(1)?;
+            }
+            k += 1;
+        }
+        *eobrun -= 1;
+    }
+    Ok(())
+}
+
+pub fn validate(raw: &[u8]) -> Result<JpegInfo, &'static [u8]> {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return Err(b"not a JPEG file (missing SOI marker)");
+    }
+    let mut i: usize = 2;
+    let mut sof_seen = false;
+    let mut progressive = false;
+    let mut w: u32 = 0;
+    let mut h: u32 = 0;
+    let mut hmax: u32 = 1;
+    let mut vmax: u32 = 1;
+    let mut ri: u32 = 0;
+    let mut scans: u32 = 0;
+    let mut has_adobe = false;
+    let mut adobe_transform: u8 = 0;
+    let mut qt_def: [bool; 4] = [false; 4];
+    let mut htabs: Vec<HTab> = Vec::with_capacity(8);
+    let mut t: usize = 0;
+    while t < 8 {
+        htabs.push(empty_htab());
+        t += 1;
+    }
+    let mut comps: Vec<Comp> = Vec::new();
+    let mut end: usize = 0;
+
+    loop {
+        if i >= raw.len() {
+            return Err(b"truncated JPEG: missing EOI marker");
+        }
+        if raw[i] != 0xFF {
+            return Err(b"corrupt JPEG: extraneous bytes where a marker was expected");
+        }
+        while i < raw.len() && raw[i] == 0xFF {
+            i += 1;
+        }
+        if i >= raw.len() {
+            return Err(b"truncated JPEG: missing EOI marker");
+        }
+        let m = raw[i];
+        i += 1;
+        if m == 0xD9 {
+            end = i;
+            break;
+        }
+        if m == 0x01 || (m >= 0xD0 && m <= 0xD7) {
+            continue;
+        }
+        if m == 0xD8 {
+            return Err(b"corrupt JPEG: duplicate SOI marker");
+        }
+        if m == 0x00 {
+            return Err(b"corrupt JPEG: extraneous bytes where a marker was expected");
+        }
+        if i + 2 > raw.len() {
+            return Err(b"truncated JPEG segment length");
+        }
+        let seg_len = (((raw[i] as usize) << 8) | (raw[i + 1] as usize)) as usize;
+        if seg_len < 2 || i + seg_len > raw.len() {
+            return Err(b"invalid JPEG segment length");
+        }
+        let seg = &raw[i + 2..i + seg_len];
+
+        if m == 0xE0 {
+            // JFIF APP0: decoders warn about unknown major versions.
+            if seg.len() >= 14 && starts_with(seg, b"JFIF\x00") && seg[5] != 1 {
+                return Err(b"unsupported JPEG: unknown JFIF major version");
+            }
+        } else if m == 0xEE {
+            if seg.len() >= 12 && starts_with(seg, b"Adobe") {
+                has_adobe = true;
+                adobe_transform = seg[11];
+            }
+        } else if (m >= 0xE1 && m <= 0xEF) || m == 0xFE || m == 0xDC {
+            // APPn / COM / DNL: skipped.
+        } else if m == 0xDB {
+            let mut p: usize = 0;
+            while p < seg.len() {
+                let pq = seg[p] >> 4;
+                let tq = (seg[p] & 15) as usize;
+                if pq > 1 || tq > 3 {
+                    return Err(b"corrupt JPEG: bogus DQT table index or precision");
+                }
+                let n: usize = if pq == 1 { 128 } else { 64 };
+                if p + 1 + n > seg.len() {
+                    return Err(b"corrupt JPEG: bogus DQT segment length");
+                }
+                qt_def[tq] = true;
+                p += 1 + n;
+            }
+        } else if m == 0xC4 {
+            let mut p: usize = 0;
+            while p < seg.len() {
+                if p + 17 > seg.len() {
+                    return Err(b"corrupt JPEG: bogus DHT segment length");
+                }
+                let tc = (seg[p] >> 4) as usize;
+                let th = (seg[p] & 15) as usize;
+                if tc > 1 || th > 3 {
+                    return Err(b"corrupt JPEG: bogus DHT table index");
+                }
+                let mut total: usize = 0;
+                let mut c: usize = 0;
+                while c < 16 {
+                    total += seg[p + 1 + c] as usize;
+                    c += 1;
+                }
+                if total > 256 || p + 17 + total > seg.len() {
+                    return Err(b"corrupt JPEG: bogus Huffman table definition");
+                }
+                htabs[tc * 4 + th] = build_htab(&seg[p + 1..p + 17], &seg[p + 17..p + 17 + total])?;
+                p += 17 + total;
+            }
+        } else if m == 0xDD {
+            if seg.len() != 2 {
+                return Err(b"corrupt JPEG: bogus DRI segment length");
+            }
+            ri = ((seg[0] as u32) << 8) | (seg[1] as u32);
+        } else if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            if sof_seen {
+                return Err(b"corrupt JPEG: duplicate SOF frame header");
+            }
+            if seg.len() < 6 {
+                return Err(b"truncated JPEG SOF segment");
+            }
+            let precision = seg[0];
+            h = ((seg[1] as u32) << 8) | (seg[2] as u32);
+            w = ((seg[3] as u32) << 8) | (seg[4] as u32);
+            let nc = seg[5] as usize;
+            if seg.len() != 6 + 3 * nc {
+                return Err(b"malformed JPEG SOF component table length");
+            }
+            if precision != 8 {
+                return Err(b"unsupported JPEG bit depth (only 8-bit supported)");
+            }
+            if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+                return Err(b"invalid JPEG dimensions");
+            }
+            if nc != 1 && nc != 3 && nc != 4 {
+                return Err(b"unsupported JPEG component count");
+            }
+            progressive = m == 0xC2;
+            let mut c: usize = 0;
+            while c < nc {
+                let id = seg[6 + 3 * c];
+                let ch = (seg[7 + 3 * c] >> 4) as u32;
+                let cv = (seg[7 + 3 * c] & 15) as u32;
+                let tq = seg[8 + 3 * c];
+                if ch < 1 || ch > 4 || cv < 1 || cv > 4 {
+                    return Err(b"corrupt JPEG: bogus sampling factors");
+                }
+                if tq > 3 {
+                    return Err(b"corrupt JPEG: bogus quantization table selector");
+                }
+                for prev in comps.iter() {
+                    if prev.id == id {
+                        return Err(b"corrupt JPEG: duplicate component ID in SOF");
+                    }
+                }
+                if ch > hmax { hmax = ch; }
+                if cv > vmax { vmax = cv; }
+                comps.push(Comp {
+                    id: id, h: ch, v: cv, tq: tq, bw: 0, bh: 0, q_latched: false, seq_done: false,
+                    coef_bits: [-1; 64], nz: Vec::new(),
+                });
+                c += 1;
+            }
+            c = 0;
+            while c < nc {
+                if (hmax % comps[c].h) != 0 || (vmax % comps[c].v) != 0 {
+                    return Err(b"unsupported JPEG: fractional chroma sampling ratio");
+                }
+                comps[c].bw = div_up(w * comps[c].h, hmax * 8);
+                comps[c].bh = div_up(h * comps[c].v, vmax * 8);
+                if progressive {
+                    let nblocks = (comps[c].bw as usize) * (comps[c].bh as usize);
+                    let mut nzv: Vec<u64> = Vec::with_capacity(nblocks);
+                    let mut b: usize = 0;
+                    while b < nblocks {
+                        nzv.push(0);
+                        b += 1;
+                    }
+                    comps[c].nz = nzv;
+                }
+                c += 1;
+            }
+            sof_seen = true;
+        } else if m == 0xDA {
+            if !sof_seen {
+                return Err(b"corrupt JPEG: SOS scan before SOF frame header");
+            }
+            scans += 1;
+            if scans > MAX_SCANS {
+                return Err(b"unsupported JPEG: too many scans");
+            }
+            if seg.len() < 1 {
+                return Err(b"corrupt JPEG: bogus SOS segment length");
+            }
+            let ns = seg[0] as usize;
+            if ns < 1 || ns > 4 || seg.len() != 1 + 2 * ns + 3 {
+                return Err(b"corrupt JPEG: bogus SOS segment length");
+            }
+            let mut sc_idx: [usize; 4] = [0; 4];
+            let mut sc_td: [usize; 4] = [0; 4];
+            let mut sc_ta: [usize; 4] = [0; 4];
+            let mut blocks_in_mcu: u32 = 0;
+            let mut s: usize = 0;
+            while s < ns {
+                let cid = seg[1 + 2 * s];
+                let mut found: usize = comps.len();
+                let mut c: usize = 0;
+                while c < comps.len() {
+                    if comps[c].id == cid {
+                        found = c;
+                    }
+                    c += 1;
+                }
+                if found == comps.len() {
+                    return Err(b"corrupt JPEG: invalid component ID in SOS");
+                }
+                let mut p: usize = 0;
+                while p < s {
+                    if sc_idx[p] == found {
+                        return Err(b"corrupt JPEG: duplicate component in SOS");
+                    }
+                    p += 1;
+                }
+                sc_idx[s] = found;
+                sc_td[s] = (seg[2 + 2 * s] >> 4) as usize;
+                sc_ta[s] = (seg[2 + 2 * s] & 15) as usize;
+                if sc_td[s] > 3 || sc_ta[s] > 3 {
+                    return Err(b"corrupt JPEG: Huffman table selector out of range");
+                }
+                blocks_in_mcu += comps[found].h * comps[found].v;
+                if !comps[found].q_latched {
+                    if !qt_def[comps[found].tq as usize] {
+                        return Err(b"corrupt JPEG: quantization table was not defined");
+                    }
+                    comps[found].q_latched = true;
+                }
+                s += 1;
+            }
+            if ns > 1 && blocks_in_mcu > 10 {
+                return Err(b"corrupt JPEG: sampling factors too large for interleaved scan");
+            }
+            let ss = seg[1 + 2 * ns] as u32;
+            let se = seg[2 + 2 * ns] as u32;
+            let ah = (seg[3 + 2 * ns] >> 4) as u32;
+            let al = (seg[3 + 2 * ns] & 15) as u32;
+
+            // 0 = sequential, 1 = DC first, 2 = DC refine, 3 = AC first, 4 = AC refine
+            let mut mode: u8 = 0;
+            if !progressive {
+                if ss != 0 || se != 63 || ah != 0 || al != 0 {
+                    return Err(b"corrupt JPEG: invalid SOS parameters for sequential JPEG");
+                }
+                s = 0;
+                while s < ns {
+                    if comps[sc_idx[s]].seq_done {
+                        return Err(b"corrupt JPEG: component coded in more than one scan");
+                    }
+                    comps[sc_idx[s]].seq_done = true;
+                    let dct = &htabs[sc_td[s]];
+                    if !dct.defined || !htabs[4 + sc_ta[s]].defined {
+                        return Err(b"corrupt JPEG: Huffman table was not defined");
+                    }
+                    if dct.max_sym > 15 {
+                        return Err(b"corrupt JPEG: bogus Huffman table definition");
+                    }
+                    s += 1;
+                }
+            } else {
+                let is_dc = ss == 0;
+                if is_dc {
+                    if se != 0 {
+                        return Err(b"corrupt JPEG: invalid progressive scan parameters");
+                    }
+                } else if ss > se || se > 63 || ns != 1 {
+                    return Err(b"corrupt JPEG: invalid progressive scan parameters");
+                }
+                if ah != 0 && al + 1 != ah {
+                    return Err(b"corrupt JPEG: invalid progressive scan parameters");
+                }
+                if al > 13 {
+                    return Err(b"corrupt JPEG: invalid progressive scan parameters");
+                }
+                s = 0;
+                while s < ns {
+                    let ci = sc_idx[s];
+                    if !is_dc && comps[ci].coef_bits[0] < 0 {
+                        return Err(b"corrupt JPEG: inconsistent progression sequence (AC scan before DC scan)");
+                    }
+                    let mut k = ss as usize;
+                    while k <= se as usize {
+                        let cb = comps[ci].coef_bits[k];
+                        let expected: u32 = if cb < 0 { 0 } else { cb as u32 };
+                        if ah != expected {
+                            return Err(b"corrupt JPEG: inconsistent progression sequence");
+                        }
+                        comps[ci].coef_bits[k] = al as i32;
+                        k += 1;
+                    }
+                    if is_dc {
+                        if ah == 0 {
+                            let dct = &htabs[sc_td[s]];
+                            if !dct.defined {
+                                return Err(b"corrupt JPEG: Huffman table was not defined");
+                            }
+                            if dct.max_sym > 15 {
+                                return Err(b"corrupt JPEG: bogus Huffman table definition");
+                            }
+                        }
+                    } else if !htabs[4 + sc_ta[s]].defined {
+                        return Err(b"corrupt JPEG: Huffman table was not defined");
+                    }
+                    s += 1;
+                }
+                mode = if is_dc { if ah == 0 { 1 } else { 2 } } else if ah == 0 { 3 } else { 4 };
+            }
+
+            let total: u32 = if ns == 1 {
+                comps[sc_idx[0]].bw * comps[sc_idx[0]].bh
+            } else {
+                div_up(w, 8 * hmax) * div_up(h, 8 * vmax)
+            };
+            let mut br = Bits { d: raw, pos: i + seg_len, cur: 0, left: 0 };
+            let mut eobrun: u32 = 0;
+            let mut to_go: u32 = ri;
+            let mut next_rst: u8 = 0;
+            let mut mcu: u32 = 0;
+            while mcu < total {
+                if ri > 0 && to_go == 0 {
+                    if eobrun != 0 {
+                        return Err(b"corrupt JPEG: EOB run crosses a restart marker");
+                    }
+                    br.align();
+                    let mut p = br.pos;
+                    if p >= raw.len() || raw[p] != 0xFF {
+                        return Err(b"corrupt JPEG: extraneous bytes before restart marker");
+                    }
+                    while p < raw.len() && raw[p] == 0xFF {
+                        p += 1;
+                    }
+                    if p >= raw.len() || raw[p] != 0xD0 + next_rst {
+                        return Err(b"corrupt JPEG: missing or out-of-sequence restart marker");
+                    }
+                    br.pos = p + 1;
+                    next_rst = (next_rst + 1) & 7;
+                    to_go = ri;
+                }
+                if mode == 0 || mode == 1 || mode == 2 {
+                    s = 0;
+                    while s < ns {
+                        let ci = sc_idx[s];
+                        let nb: u32 = if ns == 1 { 1 } else { comps[ci].h * comps[ci].v };
+                        let mut b: u32 = 0;
+                        while b < nb {
+                            if mode == 0 {
+                                seq_block(&mut br, &htabs[sc_td[s]], &htabs[4 + sc_ta[s]])?;
+                            } else if mode == 1 {
+                                let sz = br.decode(&htabs[sc_td[s]])?;
+                                if sz > 0 {
+                                    br.get(sz)?;
+                                }
+                            } else {
+                                br.get(1)?;
+                            }
+                            b += 1;
+                        }
+                        s += 1;
+                    }
+                } else if mode == 3 {
+                    if eobrun > 0 {
+                        // Whole blocks covered by an EOB run carry no data: skip them in one step.
+                        let mut n = total - mcu;
+                        if ri > 0 && to_go < n { n = to_go; }
+                        if eobrun < n { n = eobrun; }
+                        eobrun -= n;
+                        mcu += n;
+                        if ri > 0 { to_go -= n; }
+                        continue;
+                    }
+                    let ci = sc_idx[0];
+                    let mut nzb = comps[ci].nz[mcu as usize];
+                    eobrun = ac_first_block(&mut br, &htabs[4 + sc_ta[0]], ss, se, &mut nzb)?;
+                    comps[ci].nz[mcu as usize] = nzb;
+                } else {
+                    let ci = sc_idx[0];
+                    let mut nzb = comps[ci].nz[mcu as usize];
+                    ac_refine_block(&mut br, &htabs[4 + sc_ta[0]], ss, se, &mut nzb, &mut eobrun)?;
+                    comps[ci].nz[mcu as usize] = nzb;
+                }
+                if ri > 0 { to_go -= 1; }
+                mcu += 1;
+            }
+            if eobrun != 0 {
+                return Err(b"corrupt JPEG: EOB run extends past end of scan");
+            }
+            br.align();
+            i = br.pos;
+            continue;
+        } else {
+            return Err(b"unsupported or corrupt JPEG marker (only Huffman SOF0/SOF1/SOF2 supported)");
+        }
+        i += seg_len;
+    }
+
+    if !sof_seen {
+        return Err(b"JPEG missing SOF0/SOF1/SOF2 frame header");
+    }
+    if scans == 0 {
+        return Err(b"truncated JPEG missing SOS scan data or EOI marker");
+    }
+    for c in comps.iter() {
+        if progressive {
+            if c.coef_bits[0] < 0 {
+                return Err(b"incomplete JPEG: component has no DC scan");
+            }
+        } else if !c.seq_done {
+            return Err(b"incomplete JPEG: component has no scan data");
+        }
+    }
+    if has_adobe {
+        if comps.len() == 3 && adobe_transform > 1 {
+            return Err(b"unsupported JPEG: unknown Adobe color transform");
+        }
+        if comps.len() == 4 && adobe_transform != 0 && adobe_transform != 2 {
+            return Err(b"unsupported JPEG: unknown Adobe color transform");
+        }
+    }
+    Ok(JpegInfo { w: w, h: h, comps: comps.len() as u8, has_adobe: has_adobe, end: end })
+}

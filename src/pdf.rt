@@ -6,6 +6,7 @@ use crate::flate;
 use crate::img;
 use crate::img::PdfImage;
 use crate::flate::FlateCtx;
+use crate::layout;
 use crate::layout::{sz, L};
 use crate::metrics;
 use crate::model;
@@ -317,6 +318,77 @@ fn draw_op(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, o: &Op, page: u
     }
 }
 
+/// Gap kept between the left and right parts of a running header / footer (centi-points).
+const BAND_GAP: i32 = 1600;
+
+/// Longest prefix of `s` that fits `maxw`, with "..." appended when something was cut.
+fn fit_ellipsis(l: &L, s: &[u8], fs: i32, maxw: i32) -> Vec<u8> {
+    if font_text_w(l, s, metrics::REG, fs, 0) <= maxw {
+        return util::to_vec(s);
+    }
+    let mut n = s.len();
+    loop {
+        while n > 0 && s[n - 1] == b' ' {
+            n -= 1;
+        }
+        let mut t = util::to_vec(&s[..n]);
+        push(&mut t, b"...");
+        if n == 0 || font_text_w(l, t.as_slice(), metrics::REG, fs, 0) <= maxw {
+            return t;
+        }
+        n -= 1;
+    }
+}
+
+/// Lay out one running band (header or footer) so its two parts can never collide or run
+/// off the page: the right part keeps its line (capped at 60% of the width), and the left
+/// part is word-wrapped into the remaining width, on at most `max_lines` lines (the last
+/// one is cut with "..." if the text still does not fit).
+/// Returns (left lines, right text), with {page}/{pages} already substituted.
+fn band_layout(l: &L, pg: &Page, left_s: &[u8], right_s: &[u8], fs: i32, max_lines: usize, page: usize, pages: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let total_w = pg.w - 2 * pg.m;
+    let s1 = subst(right_s, page, pages);
+    let right = fit_ellipsis(l, s1.as_slice(), fs, total_w * 6 / 10);
+    let rw = font_text_w(l, right.as_slice(), metrics::REG, fs, 0);
+    let avail = if rw > 0 { total_w - rw - BAND_GAP } else { total_w };
+    let s0 = subst(left_s, page, pages);
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    if font_text_w(l, s0.as_slice(), metrics::REG, fs, 0) <= avail {
+        lines.push(s0);
+        return (lines, right);
+    }
+    let wrapped = metrics::wrap_checked_opt(s0.as_slice(), metrics::REG, fs, avail, layout::font_widths(l, metrics::REG)).0;
+    let cap = if max_lines < 1 { 1 } else { max_lines };
+    let mut k: usize = 0;
+    while k < wrapped.len() && k < cap {
+        let (a, b) = wrapped[k];
+        if k + 1 == cap && k + 1 < wrapped.len() {
+            // Out of room: put the rest of the text on this line and cut it.
+            lines.push(fit_ellipsis(l, &s0[a..], fs, avail));
+        } else {
+            lines.push(fit_ellipsis(l, &s0[a..b], fs, avail));
+        }
+        k += 1;
+    }
+    (lines, right)
+}
+
+/// Line pitch and number of footer lines that fit between the footer rule and the page edge.
+fn footer_room(pg: &Page, fy: i32, fs: i32) -> (i32, usize) {
+    let lh = fs * 125 / 100;
+    let room = pg.h - 300 - (fy + 500 + fs);
+    let n = if room < 0 { 1 } else { (room / lh) as usize + 1 };
+    (lh, n)
+}
+
+fn band_text(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, x: i32, y: i32, fs: i32, right: bool, s: &[u8]) {
+    let mut o = model::text(x, y, metrics::REG, fs, pg.theme.muted, s);
+    if right {
+        o.align = model::AL_RIGHT;
+    }
+    emit_text_inner(out, gs, l, pg, &o, s);
+}
+
 fn draw_bands(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, page: usize, pages: usize) {
     if pg.cover {
         return;
@@ -328,25 +400,24 @@ fn draw_bands(out: &mut Vec<u8>, gs: &mut GState, l: &L, pg: &Page, page: usize,
         let ry = util::max_i(pg.m - 1000, 600);
         let lo = model::line(left, ry, right - left, 0, th.border, 50);
         line_op(out, gs, pg, &lo);
-        let mut a = model::text(left, ry - 500, metrics::REG, fs, th.muted, l.header[0].as_slice());
-        a.subst = true;
-        text_op(out, gs, l, pg, &a, page, pages);
-        let mut b = model::text(right, ry - 500, metrics::REG, fs, th.muted, l.header[1].as_slice());
-        b.subst = true;
-        b.align = model::AL_RIGHT;
-        text_op(out, gs, l, pg, &b, page, pages);
+        let (ll, rs) = band_layout(l, pg, l.header[0].as_slice(), l.header[1].as_slice(), fs, 1, page, pages);
+        band_text(out, gs, l, pg, left, ry - 500, fs, false, ll[0].as_slice());
+        band_text(out, gs, l, pg, right, ry - 500, fs, true, rs.as_slice());
     }
     let fy = util::min_i(pg.h - pg.m + 1000, pg.h - 600);
     if l.footer.len() == 2 {
         let lo = model::line(left, fy, right - left, 0, th.border, 50);
         line_op(out, gs, pg, &lo);
-        let mut a = model::text(left, fy + 500 + fs, metrics::REG, fs, th.muted, l.footer[0].as_slice());
-        a.subst = true;
-        text_op(out, gs, l, pg, &a, page, pages);
-        let mut b = model::text(right, fy + 500 + fs, metrics::REG, fs, th.muted, l.footer[1].as_slice());
-        b.subst = true;
-        b.align = model::AL_RIGHT;
-        text_op(out, gs, l, pg, &b, page, pages);
+        // A long left part (e.g. a very long seller name on an invoice) wraps onto extra
+        // lines below the rule, inside the bottom margin, clear of the right-hand block.
+        let (lh, max_lines) = footer_room(pg, fy, fs);
+        let (ll, rs) = band_layout(l, pg, l.footer[0].as_slice(), l.footer[1].as_slice(), fs, max_lines, page, pages);
+        let mut k: usize = 0;
+        while k < ll.len() {
+            band_text(out, gs, l, pg, left, fy + 500 + fs + (k as i32) * lh, fs, false, ll[k].as_slice());
+            k += 1;
+        }
+        band_text(out, gs, l, pg, right, fy + 500 + fs, fs, true, rs.as_slice());
     } else if l.deck {
         let mut b = model::text(right, fy + 500 + fs, metrics::REG, fs, th.muted, b"{page} / {pages}");
         b.subst = true;
@@ -391,17 +462,19 @@ fn collect_usage(l: &L) -> UsageInfo {
             }
         }
         if !pg.cover {
+            // Mark exactly what draw_bands will draw (wrapping can add a "..." cut marker).
+            let bfs = sz(l, 800, 1000);
             if l.header.len() == 2 {
-                let s0 = subst(l.header[0].as_slice(), i + 1, npages);
-                let s1 = subst(l.header[1].as_slice(), i + 1, npages);
-                mark_slice(&mut u.reg_seen, s0.as_slice());
-                mark_slice(&mut u.reg_seen, s1.as_slice());
+                let (ll, rs) = band_layout(l, pg, l.header[0].as_slice(), l.header[1].as_slice(), bfs, 1, i + 1, npages);
+                for s in ll.iter() { mark_slice(&mut u.reg_seen, s.as_slice()); }
+                mark_slice(&mut u.reg_seen, rs.as_slice());
             }
             if l.footer.len() == 2 {
-                let s0 = subst(l.footer[0].as_slice(), i + 1, npages);
-                let s1 = subst(l.footer[1].as_slice(), i + 1, npages);
-                mark_slice(&mut u.reg_seen, s0.as_slice());
-                mark_slice(&mut u.reg_seen, s1.as_slice());
+                let fy = util::min_i(pg.h - pg.m + 1000, pg.h - 600);
+                let (_lh, max_lines) = footer_room(pg, fy, bfs);
+                let (ll, rs) = band_layout(l, pg, l.footer[0].as_slice(), l.footer[1].as_slice(), bfs, max_lines, i + 1, npages);
+                for s in ll.iter() { mark_slice(&mut u.reg_seen, s.as_slice()); }
+                mark_slice(&mut u.reg_seen, rs.as_slice());
             } else if l.deck {
                 let s1 = subst(b"{page} / {pages}", i + 1, npages);
                 mark_slice(&mut u.reg_seen, s1.as_slice());
