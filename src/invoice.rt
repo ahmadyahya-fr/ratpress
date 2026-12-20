@@ -1,0 +1,487 @@
+// Native --preset invoice typed JSON pipeline (v1.3).
+// Computes authoritative line totals, discounts, and per-rate VAT using checked i64
+// arithmetic (half-away-from-zero, 0-cent tolerance) and feeds layout directly.
+use alloc::vec::Vec;
+use crate::json;
+use crate::json::JVal;
+use crate::model;
+use crate::model::Issue;
+use crate::parser;
+use crate::parser::Cmd;
+use crate::table;
+use crate::util;
+
+fn mk_cmd(line: u32, kw: &[u8]) -> Cmd {
+    Cmd { line: line, kw: util::to_vec(kw), args: Vec::new(), quoted: Vec::new() }
+}
+
+fn push_arg(c: &mut Cmd, val: &[u8], q: bool) {
+    c.args.push(util::to_vec(val));
+    c.quoted.push(q);
+}
+
+fn cmd1(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, true);
+    cmds.push(c);
+}
+
+fn cmd1_bare(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, false);
+    cmds.push(c);
+}
+
+fn cmd2(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8], a1: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, true);
+    push_arg(&mut c, a1, true);
+    cmds.push(c);
+}
+
+fn cmd2_qb(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8], a1: &[u8]) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, kw);
+    push_arg(&mut c, a0, true);
+    push_arg(&mut c, a1, false);
+    cmds.push(c);
+}
+
+fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool) {
+    let mut c = mk_cmd((cmds.len() + 1) as u32, b"kpi");
+    push_arg(&mut c, label, true);
+    push_arg(&mut c, val, true);
+    push_arg(&mut c, sub, true);
+    if hi { push_arg(&mut c, b"highlight", false); }
+    cmds.push(c);
+}
+
+fn str_at(root: &JVal, path: &[u8]) -> Vec<u8> {
+    match json::lookup(root, path) {
+        Some(v) => parser::utf8_to_winansi(v.text.as_slice()),
+        None => Vec::new(),
+    }
+}
+
+fn str_or(root: &JVal, p1: &[u8], p2: &[u8], def: &[u8]) -> Vec<u8> {
+    let a = str_at(root, p1);
+    if a.len() > 0 { return a; }
+    let b = str_at(root, p2);
+    if b.len() > 0 { return b; }
+    util::to_vec(def)
+}
+
+fn push_pipe_escaped(out: &mut Vec<u8>, s: &[u8]) {
+    for &c in s.iter() {
+        if c == b'|' || c == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+}
+
+fn parse_cur_code(s: &[u8]) -> u8 {
+    if s.len() == 0 { return 0; }
+    if s[0] == 0x80 { return table::CUR_EUR; }
+    if s[0] == b'$' { return table::CUR_USD; }
+    if s[0] == 0xA3 { return table::CUR_GBP; }
+    if s == b"EUR" || s == b"eur" { return table::CUR_EUR; }
+    if s == b"USD" || s == b"usd" { return table::CUR_USD; }
+    if s == b"GBP" || s == b"gbp" { return table::CUR_GBP; }
+    if s == b"CHF" || s == b"chf" { return table::CUR_CHF; }
+    0
+}
+
+fn err_math(errs: &mut Vec<Issue>, msg: &[u8]) {
+    errs.push(model::issue(true, model::I_MATH, 0, 0, 0, msg));
+}
+
+fn format_bps(bps: i64, fr_style: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(12);
+    let whole = bps / 100;
+    let frac = bps % 100;
+    util::push_int(&mut out, whole);
+    if frac != 0 {
+        out.push(if fr_style { b',' } else { b'.' });
+        if frac % 10 == 0 {
+            out.push(b'0' + (frac / 10) as u8);
+        } else {
+            out.push(b'0' + (frac / 10) as u8);
+            out.push(b'0' + (frac % 10) as u8);
+        }
+    }
+    out.push(b'%');
+    out
+}
+
+fn add_vat_bucket(buckets: &mut Vec<(i64, i64)>, rate_bps: i64, net_cents: i64) {
+    let mut i: usize = 0;
+    while i < buckets.len() {
+        if buckets[i].0 == rate_bps {
+            buckets[i].1 += net_cents;
+            return;
+        }
+        i += 1;
+    }
+    buckets.push((rate_bps, net_cents));
+}
+
+fn sort_buckets(buckets: &mut Vec<(i64, i64)>) {
+    let mut i: usize = 1;
+    while i < buckets.len() {
+        let key = buckets[i];
+        let mut j = i;
+        while j > 0 && buckets[j - 1].0 > key.0 {
+            buckets[j] = buckets[j - 1];
+            j -= 1;
+        }
+        buckets[j] = key;
+        i += 1;
+    }
+}
+
+/// Build layout Cmds directly from a parsed invoice JSON object.
+pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::with_capacity(64);
+    if root.kind != json::J_OBJ {
+        errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"invoice JSON root must be an object"));
+        return cmds;
+    }
+
+    // Determine effective locale
+    let loc_s = str_at(root, b"locale");
+    let locale: u8 = if cli_locale != 0 {
+        cli_locale
+    } else if loc_s == b"fr" || loc_s == b"FR" {
+        table::LOCALE_FR
+    } else if loc_s == b"en" || loc_s == b"EN" {
+        table::LOCALE_EN
+    } else {
+        table::LOCALE_AUTO
+    };
+    let mut fr_style = locale == table::LOCALE_FR;
+
+    // Currency
+    let cur_s = str_at(root, b"currency");
+    let mut cur = parse_cur_code(cur_s.as_slice());
+
+    // Default VAT rate
+    let vat_s = str_or(root, b"vat_rate", b"totals.vat_rate", b"");
+    let vat_s2 = if vat_s.len() > 0 { vat_s } else { str_at(root, b"tax_pct") };
+    let default_vat_bps: i64 = if vat_s2.len() > 0 {
+        match table::parse_pct_bps(vat_s2.as_slice()) {
+            Some(b) => b,
+            None => {
+                err_math(errs, b"invalid default vat_rate / tax_pct");
+                0
+            }
+        }
+    } else {
+        2000 // 20% default if unspecified
+    };
+
+    // Items array
+    let items_arr = match json::lookup(root, b"items") {
+        Some(v) if v.kind == json::J_ARR => &v.arr,
+        _ => {
+            errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"invoice JSON missing 'items' array"));
+            return cmds;
+        }
+    };
+    let n_items = items_arr.len();
+
+    // Document settings (tighter margin for large multi-page invoices so 100 items fit in <= 4 pages)
+    cmd1_bare(&mut cmds, b"doc", b"A4");
+    cmd1_bare(&mut cmds, b"theme", b"light");
+    cmd1_bare(&mut cmds, b"accent", b"#14213D");
+    cmd1_bare(&mut cmds, b"margin", if n_items > 20 { b"36" } else { b"44" });
+
+    let issuer_name = str_or(root, b"issuer.name", b"from", b"Issuer");
+    let issuer_legal = str_at(root, b"issuer.legal");
+    let inv_num = str_or(root, b"invoice.number", b"invoice_number", b"INV-0001");
+    let inv_kind = str_or(root, b"invoice.kind", b"kind", b"invoice");
+    let is_credit = inv_kind == b"credit_note" || inv_kind == b"avoir" || inv_kind == b"credit";
+
+    // Footer
+    let mut fl = util::to_vec(issuer_name.as_slice());
+    if issuer_legal.len() > 0 {
+        util::push(&mut fl, b" \xB7 ");
+        util::push(&mut fl, issuer_legal.as_slice());
+    }
+    let mut fr = util::to_vec(if is_credit { b"Credit Note " } else { b"Invoice " });
+    util::push(&mut fr, inv_num.as_slice());
+    util::push(&mut fr, b" \xB7 Page {page}/{pages}");
+    cmd2(&mut cmds, b"footer", fl.as_slice(), fr.as_slice());
+
+    // Header
+    cmd1(&mut cmds, b"kicker", if is_credit { b"CREDIT NOTE" } else { b"COMMERCIAL INVOICE" });
+    cmd1(&mut cmds, b"h1", issuer_name.as_slice());
+    let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else { b"UNPAID" });
+    let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else { b"danger" });
+    cmd2_qb(&mut cmds, b"badge", status.as_slice(), status_tone.as_slice());
+    let terms = str_or(root, b"invoice.terms", b"terms", b"NET 30");
+    cmd2_qb(&mut cmds, b"badge", terms.as_slice(), b"neutral");
+
+    // Two-column metadata block
+    cmd1_bare(&mut cmds, b"columns", b"2");
+    cmd1(&mut cmds, b"h3", b"Bill To");
+    let client_name = str_or(root, b"client.name", b"to", b"-");
+    cmd2(&mut cmds, b"kv", b"Client", client_name.as_slice());
+    let client_contact = str_at(root, b"client.contact");
+    if client_contact.len() > 0 { cmd2(&mut cmds, b"kv", b"Attention", client_contact.as_slice()); }
+    let client_addr = str_at(root, b"client.address");
+    if client_addr.len() > 0 { cmd2(&mut cmds, b"kv", b"Address", client_addr.as_slice()); }
+    let client_tax = str_at(root, b"client.tax_id");
+    if client_tax.len() > 0 { cmd2(&mut cmds, b"kv", b"VAT / SIRET", client_tax.as_slice()); }
+    cmds.push(mk_cmd((cmds.len() + 1) as u32, b"col"));
+    cmd1(&mut cmds, b"h3", if is_credit { b"Credit Note Details" } else { b"Invoice Details" });
+    cmd2(&mut cmds, b"kv", if is_credit { b"Credit Note No." } else { b"Invoice No." }, inv_num.as_slice());
+    let issue_date = str_or(root, b"invoice.issue_date", b"issued", b"-");
+    cmd2(&mut cmds, b"kv", b"Issue Date", issue_date.as_slice());
+    let due_date = str_or(root, b"invoice.due_date", b"due", b"-");
+    cmd2(&mut cmds, b"kv", b"Due Date", due_date.as_slice());
+    let po_ref = str_at(root, b"invoice.po_ref");
+    if po_ref.len() > 0 { cmd2(&mut cmds, b"kv", b"PO Reference", po_ref.as_slice()); }
+    cmds.push(mk_cmd((cmds.len() + 1) as u32, b"endcolumns"));
+
+    // Compute authoritative line items + per-rate VAT buckets
+    let mut vat_buckets: Vec<(i64, i64)> = Vec::new();
+    let mut raw_rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = Vec::with_capacity(n_items);
+    let mut sum_ht: i64 = 0;
+
+    for item in items_arr.iter() {
+        let desc = str_at(item, b"description");
+        let qty_s = str_or(item, b"qty", b"quantity", b"1");
+        let qm = match table::parse_qty_milli(qty_s.as_slice(), locale) {
+            Some(q) => q,
+            None => {
+                err_math(errs, b"invalid or ambiguous item qty");
+                0
+            }
+        };
+        let up_s = str_at(item, b"unit_price");
+        let up = table::parse_money_ex(up_s.as_slice(), locale);
+        if up.status == table::M_AMBIG {
+            err_math(errs, b"ambiguous item unit_price (use --locale fr or --locale en)");
+            continue;
+        }
+        if up.status != table::M_OK {
+            err_math(errs, b"invalid item unit_price");
+            continue;
+        }
+        if cur != 0 && up.cur != 0 && up.cur != cur {
+            err_math(errs, b"mixed currency in invoice items");
+        }
+        if cur == 0 && up.cur != 0 { cur = up.cur; }
+        if up.fr_style { fr_style = true; }
+
+        let gross = match util::mul_div_round_half_away(qm, up.cents, 1000) {
+            Some(g) => g,
+            None => { err_math(errs, b"monetary overflow in line item"); 0 }
+        };
+
+        // Optional line discount_pct
+        let mut line_net = gross;
+        let ldisc_s = str_at(item, b"discount_pct");
+        if ldisc_s.len() > 0 {
+            match table::parse_pct_bps(ldisc_s.as_slice()) {
+                Some(dbps) => {
+                    if let Some(d_cents) = util::mul_div_round_half_away(gross, dbps, 10000) {
+                        line_net -= d_cents;
+                    } else {
+                        err_math(errs, b"monetary overflow in line discount");
+                    }
+                }
+                None => err_math(errs, b"invalid item discount_pct"),
+            }
+        }
+
+        // If caller supplied item.total, verify 0-cent match!
+        let sup_tot_s = str_at(item, b"total");
+        if sup_tot_s.len() > 0 {
+            let st = table::parse_money_ex(sup_tot_s.as_slice(), locale);
+            if st.status == table::M_AMBIG {
+                err_math(errs, b"ambiguous item total (use --locale fr or --locale en)");
+            } else if st.status != table::M_OK {
+                err_math(errs, b"invalid item total");
+            } else {
+                if cur != 0 && st.cur != 0 && st.cur != cur {
+                    err_math(errs, b"mixed currency in item total");
+                }
+                if st.cents != line_net {
+                    err_math(errs, b"item total mismatch against qty * unit_price (0-cent tolerance)");
+                }
+            }
+        }
+
+        // Item VAT rate (or default)
+        let ivat_s = str_at(item, b"vat_rate");
+        let item_vat_bps = if ivat_s.len() > 0 {
+            match table::parse_pct_bps(ivat_s.as_slice()) {
+                Some(b) => b,
+                None => { err_math(errs, b"invalid item vat_rate"); default_vat_bps }
+            }
+        } else {
+            default_vat_bps
+        };
+
+        match util::checked_add_i64(sum_ht, line_net) {
+            Some(ns) => sum_ht = ns,
+            None => err_math(errs, b"monetary overflow in subtotal"),
+        }
+        add_vat_bucket(&mut vat_buckets, item_vat_bps, line_net);
+        raw_rows.push((desc, qty_s, up.cents, line_net));
+    }
+
+    if cur == 0 { cur = table::CUR_EUR; }
+
+    // Optional invoice-level discount_pct (applied to each VAT bucket proportionally)
+    let mut inv_disc_cents: i64 = 0;
+    let idisc_s = str_at(root, b"discount_pct");
+    if idisc_s.len() > 0 {
+        match table::parse_pct_bps(idisc_s.as_slice()) {
+            Some(dbps) => {
+                let mut bi: usize = 0;
+                while bi < vat_buckets.len() {
+                    if let Some(dc) = util::mul_div_round_half_away(vat_buckets[bi].1, dbps, 10000) {
+                        vat_buckets[bi].1 -= dc;
+                        inv_disc_cents += dc;
+                    } else {
+                        err_math(errs, b"monetary overflow in invoice discount");
+                    }
+                    bi += 1;
+                }
+            }
+            None => err_math(errs, b"invalid invoice discount_pct"),
+        }
+    }
+    let net_ht = sum_ht - inv_disc_cents;
+
+    // Sort VAT buckets deterministically and compute VAT per rate
+    sort_buckets(&mut vat_buckets);
+    let mut total_vat: i64 = 0;
+    let mut vat_lines: Vec<(i64, i64)> = Vec::with_capacity(vat_buckets.len());
+    for &(rbps, bnet) in vat_buckets.iter() {
+        let vc = match util::mul_div_round_half_away(bnet, rbps, 10000) {
+            Some(v) => v,
+            None => { err_math(errs, b"monetary overflow in VAT calculation"); 0 }
+        };
+        match util::checked_add_i64(total_vat, vc) {
+            Some(nv) => total_vat = nv,
+            None => err_math(errs, b"monetary overflow in total VAT"),
+        }
+        vat_lines.push((rbps, vc));
+    }
+    let total_ttc = match util::checked_add_i64(net_ht, total_vat) {
+        Some(t) => t,
+        None => { err_math(errs, b"monetary overflow in total TTC"); 0 }
+    };
+
+    // Verify any caller-supplied totals (0-cent tolerance)
+    let sup_ht = str_at(root, b"totals.ht");
+    if sup_ht.len() > 0 {
+        let mv = table::parse_money_ex(sup_ht.as_slice(), locale);
+        if mv.status != table::M_OK || mv.cents != net_ht {
+            err_math(errs, b"supplied totals.ht does not match computed subtotal (0-cent tolerance)");
+        }
+    }
+    let sup_vat = str_at(root, b"totals.vat");
+    if sup_vat.len() > 0 {
+        let mv = table::parse_money_ex(sup_vat.as_slice(), locale);
+        if mv.status != table::M_OK || mv.cents != total_vat {
+            err_math(errs, b"supplied totals.vat does not match computed VAT (0-cent tolerance)");
+        }
+    }
+    let sup_ttc = str_at(root, b"totals.ttc");
+    if sup_ttc.len() > 0 {
+        let mv = table::parse_money_ex(sup_ttc.as_slice(), locale);
+        if mv.status != table::M_OK || mv.cents != total_ttc {
+            err_math(errs, b"supplied totals.ttc does not match computed Total TTC (0-cent tolerance)");
+        }
+    }
+
+    let s_ht = table::format_money_ex(net_ht, cur, true, fr_style);
+    let s_vat = table::format_money_ex(total_vat, cur, true, fr_style);
+    let s_ttc = table::format_money_ex(total_ttc, cur, true, fr_style);
+
+    // KPI strip
+    let mut vat_kpi_lab = util::to_vec(b"VAT");
+    if vat_lines.len() == 1 {
+        util::push(&mut vat_kpi_lab, b" (");
+        let ps = format_bps(vat_lines[0].0, fr_style);
+        util::push(&mut vat_kpi_lab, ps.as_slice());
+        vat_kpi_lab.push(b')');
+    } else if vat_lines.len() > 1 {
+        util::push(&mut vat_kpi_lab, b" (Mixed)");
+    }
+    let mut due_sub = util::to_vec(b"Due ");
+    util::push(&mut due_sub, due_date.as_slice());
+    cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"Excl. VAT", false);
+    cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"Computed VAT", false);
+    cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true);
+
+    // Itemized table
+    cmd1(&mut cmds, b"h3", b"Itemized Services");
+    cmd1(&mut cmds, b"table", b"Description|>Qty|>Unit Price|>Line Total");
+    for (desc, qty_s, up_c, ln_c) in raw_rows.iter() {
+        let up_fmt = table::format_money_ex(*up_c, cur, true, fr_style);
+        let ln_fmt = table::format_money_ex(*ln_c, cur, true, fr_style);
+        let mut row_s: Vec<u8> = Vec::with_capacity(desc.len() + 48);
+        push_pipe_escaped(&mut row_s, desc.as_slice());
+        row_s.push(b'|');
+        push_pipe_escaped(&mut row_s, qty_s.as_slice());
+        row_s.push(b'|');
+        util::push(&mut row_s, up_fmt.as_slice());
+        row_s.push(b'|');
+        util::push(&mut row_s, ln_fmt.as_slice());
+        cmd1(&mut cmds, b"row", row_s.as_slice());
+    }
+
+    // Summary rows (kept together automatically by table.rt)
+    let mut sub_s = util::to_vec(b"Subtotal (HT)|");
+    let raw_sub = table::format_money_ex(sum_ht, cur, true, fr_style);
+    util::push(&mut sub_s, raw_sub.as_slice());
+    cmd1(&mut cmds, b"subtotal", sub_s.as_slice());
+
+    if inv_disc_cents != 0 {
+        let mut ds = util::to_vec(b"Discount (");
+        util::push(&mut ds, idisc_s.as_slice());
+        if idisc_s.len() > 0 && idisc_s[idisc_s.len() - 1] != b'%' { ds.push(b'%'); }
+        util::push(&mut ds, b")|");
+        let dfmt = table::format_money_ex(0 - inv_disc_cents, cur, true, fr_style);
+        util::push(&mut ds, dfmt.as_slice());
+        cmd1(&mut cmds, b"subtotal", ds.as_slice());
+    }
+
+    for &(rbps, vc) in vat_lines.iter() {
+        let mut vs = util::to_vec(b"VAT (");
+        let ps = format_bps(rbps, fr_style);
+        util::push(&mut vs, ps.as_slice());
+        util::push(&mut vs, b")|");
+        let vfmt = table::format_money_ex(vc, cur, true, fr_style);
+        util::push(&mut vs, vfmt.as_slice());
+        cmd1(&mut cmds, b"subtotal", vs.as_slice());
+    }
+
+    let mut tot_s = util::to_vec(if is_credit { b"Credit Total (TTC)|" } else { b"Total Due (TTC)|" });
+    util::push(&mut tot_s, s_ttc.as_slice());
+    cmd1(&mut cmds, b"total", tot_s.as_slice());
+
+    // Payment Instructions
+    let bank = str_at(root, b"payment.bank");
+    let iban = str_at(root, b"payment.iban");
+    let bic = str_at(root, b"payment.bic");
+    let pref = str_at(root, b"payment.reference");
+    let note = str_or(root, b"payment.note", b"notes", b"");
+    if bank.len() > 0 || iban.len() > 0 || bic.len() > 0 || pref.len() > 0 {
+        cmd1(&mut cmds, b"h3", b"Payment Instructions");
+        if bank.len() > 0 { cmd2(&mut cmds, b"kv", b"Bank", bank.as_slice()); }
+        if iban.len() > 0 { cmd2(&mut cmds, b"kv", b"IBAN", iban.as_slice()); }
+        if bic.len() > 0 { cmd2(&mut cmds, b"kv", b"BIC / SWIFT", bic.as_slice()); }
+        if pref.len() > 0 { cmd2(&mut cmds, b"kv", b"Transfer Ref.", pref.as_slice()); }
+    }
+    if note.len() > 0 {
+        cmd2(&mut cmds, b"callout", b"Payment Terms & Notes", note.as_slice());
+    }
+
+    cmds
+}

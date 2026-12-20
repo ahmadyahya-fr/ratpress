@@ -179,7 +179,7 @@ pub fn parse(src: &[u8]) -> Option<JVal> {
     if end == src.len() { Some(v) } else { None }
 }
 
-fn obj_get<'a>(v: &'a JVal, key: &[u8]) -> Option<&'a JVal> {
+pub fn obj_get<'a>(v: &'a JVal, key: &[u8]) -> Option<&'a JVal> {
     if v.kind != J_OBJ { return None; }
     let mut i: usize = 0;
     while i < v.keys.len() {
@@ -189,7 +189,7 @@ fn obj_get<'a>(v: &'a JVal, key: &[u8]) -> Option<&'a JVal> {
     None
 }
 
-fn lookup<'a>(v: &'a JVal, path: &[u8]) -> Option<&'a JVal> {
+pub fn lookup<'a>(v: &'a JVal, path: &[u8]) -> Option<&'a JVal> {
     if path == b"." || path == b"this" { return Some(v); }
     let mut cur = v;
     let mut a: usize = 0;
@@ -207,11 +207,24 @@ fn lookup<'a>(v: &'a JVal, path: &[u8]) -> Option<&'a JVal> {
     Some(cur)
 }
 
-fn push_escaped(out: &mut Vec<u8>, s: &[u8], in_q: bool) {
+fn line_is_pipe_cmd(tpl: &[u8], line_start: usize) -> bool {
+    let mut j = line_start;
+    while j < tpl.len() && (tpl[j] == b' ' || tpl[j] == b'\t') { j += 1; }
+    let rem = &tpl[j..];
+    (rem.len() >= 4 && &rem[..4] == b"row ")
+        || (rem.len() >= 6 && &rem[..6] == b"table ")
+        || (rem.len() >= 9 && &rem[..9] == b"subtotal ")
+        || (rem.len() >= 6 && &rem[..6] == b"total ")
+}
+
+fn push_escaped(out: &mut Vec<u8>, s: &[u8], in_q: bool, esc_pipe: bool) {
     for &c in s.iter() {
         if in_q && (c == b'"' || c == b'\\') {
             out.push(b'\\');
             out.push(c);
+        } else if in_q && esc_pipe && c == b'|' {
+            out.push(b'\\');
+            out.push(b'|');
         } else if in_q && c == b'\n' {
             util::push(out, b"\\n");
         } else {
@@ -264,8 +277,9 @@ fn find_close_each(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
 fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, out: &mut Vec<u8>, errs: &mut Vec<Issue>) {
     let mut i: usize = 0;
     let mut in_q = false;
+    let mut esc_pipe = line_is_pipe_cmd(tpl, 0);
     while i < tpl.len() {
-        if tpl[i] == b'\n' { line += 1; in_q = false; out.push(b'\n'); i += 1; continue; }
+        if tpl[i] == b'\n' { line += 1; in_q = false; out.push(b'\n'); i += 1; esc_pipe = line_is_pipe_cmd(tpl, i); continue; }
         if tpl[i] == b'"' && (i == 0 || tpl[i - 1] != b'\\') { in_q = !in_q; }
         if i + 1 < tpl.len() && tpl[i] == b'{' && tpl[i + 1] == b'{' {
             if let Some(end) = find_tag_end(tpl, i + 2) {
@@ -291,7 +305,7 @@ fn expand_into(tpl: &[u8], root: &JVal, ctx: &JVal, mut line: u32, out: &mut Vec
                 }
                 let val_opt = match lookup(ctx, tag) { Some(v) => Some(v), None => lookup(root, tag) };
                 match val_opt {
-                    Some(v) => push_escaped(out, v.text.as_slice(), in_q),
+                    Some(v) => push_escaped(out, v.text.as_slice(), in_q, esc_pipe),
                     None => missing_err(errs, line, tag),
                 }
                 i = end + 2;

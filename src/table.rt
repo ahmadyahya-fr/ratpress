@@ -1,5 +1,6 @@
-// Tables: auto column widths, wrapped cells, header fill, zebra rows,
-// numeric right-alignment, '>' header hint, subtotal/total summary rows,
+// Tables: auto column widths, cached wrapped cells, header fill, zebra rows,
+// numeric right-alignment, '>' header hint, locale-safe financial parsing &
+// checked i64 verification (0-cent tolerance), summary keep-together,
 // and header repetition across doc page breaks.
 use alloc::vec::Vec;
 use crate::layout;
@@ -10,12 +11,46 @@ use crate::parser::Cmd;
 use crate::theme;
 use crate::util;
 
+pub const LOCALE_AUTO: u8 = 0;
+pub const LOCALE_EN: u8 = 1;
+pub const LOCALE_FR: u8 = 2;
+
+pub const CUR_NONE: u8 = 0;
+pub const CUR_USD: u8 = b'$';
+pub const CUR_EUR: u8 = 0x80;
+pub const CUR_GBP: u8 = 0xA3;
+pub const CUR_CHF: u8 = b'C';
+
+pub const M_OK: u8 = 0;
+pub const M_EMPTY: u8 = 1;
+pub const M_AMBIG: u8 = 2;
+pub const M_INVALID: u8 = 3;
+
+pub struct MoneyVal {
+    pub status: u8,
+    pub cents: i64,
+    pub cur: u8,
+    pub has_dec: bool,
+    pub fr_style: bool,
+}
+
 struct Tbl {
     widths: Vec<i32>,
     numeric: Vec<bool>,
     fs: i32,
     lh: i32,
     pad: i32,
+}
+
+struct WrappedCell {
+    lines: Vec<(usize, usize)>,
+    truncated: bool,
+}
+
+struct WrappedRow {
+    cells: Vec<Vec<u8>>,
+    wrapped: Vec<WrappedCell>,
+    height: i32,
 }
 
 fn cells_of(c: &Cmd, ncol: usize) -> Vec<Vec<u8>> {
@@ -28,8 +63,8 @@ fn cells_of(c: &Cmd, ncol: usize) -> Vec<Vec<u8>> {
 
 fn header_cells(c: &Cmd, ncol: usize) -> (Vec<Vec<u8>>, Vec<bool>) {
     let raw = cells_of(c, ncol);
-    let mut clean: Vec<Vec<u8>> = Vec::new();
-    let mut forced: Vec<bool> = Vec::new();
+    let mut clean: Vec<Vec<u8>> = Vec::with_capacity(raw.len());
+    let mut forced: Vec<bool> = Vec::with_capacity(raw.len());
     for cell in raw.iter() {
         let s = cell.as_slice();
         if s.len() > 0 && s[0] == b'>' {
@@ -47,15 +82,35 @@ fn is_d(c: u8) -> bool {
     c >= b'0' && c <= b'9'
 }
 
+fn is_ws(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == 0xA0
+}
+
+fn trim_ws(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b: usize = s.len();
+    while a < b && is_ws(s[a]) { a += 1; }
+    while b > a && is_ws(s[b - 1]) { b -= 1; }
+    &s[a..b]
+}
+
 fn looks_numeric(s: &[u8]) -> bool {
-    if s.len() == 0 {
+    let t = trim_ws(s);
+    if t.len() == 0 {
         return true;
     }
-    if is_d(s[0]) {
+    if is_d(t[0]) {
         return true;
     }
-    let lead = s[0] == b'$' || s[0] == b'+' || s[0] == b'-' || s[0] == b'(' || s[0] == 0x80 || s[0] == 0xA3 || s[0] == 0x96;
-    lead && s.len() > 1 && (is_d(s[1]) || s[1] == b'$' || s[1] == 0x80)
+    let lead = t[0] == b'$' || t[0] == b'+' || t[0] == b'-' || t[0] == b'(' || t[0] == 0x80 || t[0] == 0xA3 || t[0] == 0x96;
+    if lead && t.len() > 1 && (is_d(t[1]) || t[1] == b'$' || t[1] == 0x80 || t[1] == 0xA3 || is_ws(t[1])) {
+        return true;
+    }
+    // ISO currency prefix e.g. "EUR 100", "CHF 50"
+    if t.len() >= 4 && (match_iso3(&t[..3]) != 0) && (is_ws(t[3]) || is_d(t[3]) || t[3] == b'-') {
+        return true;
+    }
+    false
 }
 
 fn nat_width(l: &L, t_fs: i32, pad: i32, s: &[u8], font: u8) -> i32 {
@@ -64,7 +119,7 @@ fn nat_width(l: &L, t_fs: i32, pad: i32, s: &[u8], font: u8) -> i32 {
 
 fn measure(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>, forced: &Vec<bool>, fs: i32, pad: i32, t: &mut Tbl) -> Vec<i32> {
     let ncol = head.len();
-    let mut nat: Vec<i32> = Vec::new();
+    let mut nat: Vec<i32> = Vec::with_capacity(ncol);
     let mut c: usize = 0;
     while c < ncol {
         nat.push(nat_width(l, fs, pad, head[c].as_slice(), metrics::BOLD));
@@ -94,7 +149,7 @@ fn distribute(nat: &Vec<i32>, total: i32) -> Vec<i32> {
     let lo = util::max_i(safe_total / (2 * n), 1);
     let hi = util::max_i(safe_total * 60 / 100, lo);
     let mut sum: i64 = 0;
-    let mut cl: Vec<i32> = Vec::new();
+    let mut cl: Vec<i32> = Vec::with_capacity(nat.len());
     for &w in nat.iter() {
         let v = util::min_i(util::max_i(w, lo), hi);
         cl.push(v);
@@ -103,7 +158,7 @@ fn distribute(nat: &Vec<i32>, total: i32) -> Vec<i32> {
     if sum <= 0 {
         sum = 1;
     }
-    let mut out: Vec<i32> = Vec::new();
+    let mut out: Vec<i32> = Vec::with_capacity(cl.len());
     let mut used: i32 = 0;
     let mut c: usize = 0;
     while c < cl.len() {
@@ -116,26 +171,29 @@ fn distribute(nat: &Vec<i32>, total: i32) -> Vec<i32> {
     out
 }
 
-fn row_h(l: &L, t: &Tbl, cells: &Vec<Vec<u8>>, font: u8) -> i32 {
-    let mut lines: i32 = 1;
+fn wrap_row(l: &L, t: &Tbl, cells: Vec<Vec<u8>>, font: u8) -> WrappedRow {
+    let ncol = t.widths.len();
+    let widths_opt = layout::font_widths(l, font);
+    let mut wrapped: Vec<WrappedCell> = Vec::with_capacity(ncol);
+    let mut max_lines: i32 = 1;
     let mut c: usize = 0;
-    while c < t.widths.len() {
+    while c < ncol {
         let cw = util::max_i(t.widths[c] - 2 * t.pad, 100);
-        let n = metrics::wrap_checked_opt(cells[c].as_slice(), font, t.fs, cw, layout::font_widths(l, font)).0.len() as i32;
-        lines = util::max_i(lines, n);
+        let (lines, truncated) = metrics::wrap_checked_opt(cells[c].as_slice(), font, t.fs, cw, widths_opt);
+        let n = lines.len() as i32;
+        if n > max_lines { max_lines = n; }
+        wrapped.push(WrappedCell { lines: lines, truncated: truncated });
         c += 1;
     }
-    lines * t.lh + 2 * t.pad
+    WrappedRow { cells: cells, wrapped: wrapped, height: max_lines * t.lh + 2 * t.pad }
 }
 
-fn draw_cell(l: &mut L, t: &Tbl, s: &[u8], x: i32, y: i32, w: i32, font: u8, color: u32, right: bool, line: u32) {
-    let cw = util::max_i(w - 2 * t.pad, 100);
-    let (lines, truncated) = metrics::wrap_checked_opt(s, font, t.fs, cw, layout::font_widths(l, font));
-    if truncated {
+fn draw_cell_wrapped(l: &mut L, t: &Tbl, s: &[u8], wc: &WrappedCell, x: i32, y: i32, w: i32, font: u8, color: u32, right: bool, line: u32) {
+    if wc.truncated {
         layout::warn_wrap(l, line);
     }
     let mut k: i32 = 0;
-    for &(a, b) in lines.iter() {
+    for &(a, b) in wc.lines.iter() {
         let base = y + t.pad + k * t.lh + layout::base_off(t.lh, t.fs);
         let mut op = model::text(x + t.pad, base, font, t.fs, color, &s[a..b]);
         if right {
@@ -147,10 +205,10 @@ fn draw_cell(l: &mut L, t: &Tbl, s: &[u8], x: i32, y: i32, w: i32, font: u8, col
     }
 }
 
-fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, line: u32) {
+fn draw_row_wrapped(l: &mut L, t: &Tbl, wr: &WrappedRow, header: bool, alt: bool, line: u32) {
     let th = l.th;
     let font = if header { metrics::BOLD } else { metrics::REG };
-    let h = row_h(l, t, cells, font);
+    let h = wr.height;
     let (x0, y, cw) = (l.x0, l.y, l.cw);
     let fill = if header { th.accent } else if alt { th.card } else { layout::cur_bg(l) };
     if header || alt {
@@ -160,7 +218,7 @@ fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, l
     let mut x = x0;
     let mut c: usize = 0;
     while c < t.widths.len() {
-        draw_cell(l, t, cells[c].as_slice(), x, y, t.widths[c], font, color, t.numeric[c], line);
+        draw_cell_wrapped(l, t, wr.cells[c].as_slice(), &wr.wrapped[c], x, y, t.widths[c], font, color, t.numeric[c], line);
         x += t.widths[c];
         c += 1;
     }
@@ -170,52 +228,338 @@ fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, l
     l.y = y + h;
 }
 
-fn parse_money(s: &[u8]) -> Option<(i64, u8, bool)> {
-    let mut cur: u8 = 0;
+fn match_iso3(s: &[u8]) -> u8 {
+    if s.len() < 3 { return 0; }
+    let a = if s[0] >= b'a' && s[0] <= b'z' { s[0] - 32 } else { s[0] };
+    let b = if s[1] >= b'a' && s[1] <= b'z' { s[1] - 32 } else { s[1] };
+    let c = if s[2] >= b'a' && s[2] <= b'z' { s[2] - 32 } else { s[2] };
+    if a == b'E' && b == b'U' && c == b'R' { return CUR_EUR; }
+    if a == b'U' && b == b'S' && c == b'D' { return CUR_USD; }
+    if a == b'G' && b == b'B' && c == b'P' { return CUR_GBP; }
+    if a == b'C' && b == b'H' && c == b'F' { return CUR_CHF; }
+    0
+}
+
+fn is_cur_sym(c: u8) -> bool {
+    c == CUR_USD || c == CUR_EUR || c == CUR_GBP
+}
+
+fn money_err(status: u8) -> MoneyVal {
+    MoneyVal { status: status, cents: 0, cur: 0, has_dec: false, fr_style: false }
+}
+
+/// Validate strict thousands grouping (1..3 leading digits, then 3-digit groups)
+/// and parse integer value into checked i64.
+fn parse_grouped_int(s: &[u8], sep: u8) -> Option<i64> {
+    if s.len() == 0 { return None; }
+    let max_whole: i64 = 90_000_000_000_000; // <= 9e13 whole units (safe * 100 in i64)
+    let mut v: i64 = 0;
+    let mut grp: usize = 0;
+    let mut groups: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if is_d(c) {
+            if v > max_whole { return None; }
+            v = v * 10 + (c - b'0') as i64;
+            grp += 1;
+        } else if (sep != 0 && c == sep) || is_ws(c) {
+            if grp == 0 { return None; }
+            if groups == 0 {
+                if grp > 3 { return None; }
+            } else {
+                if grp != 3 { return None; }
+            }
+            groups += 1;
+            grp = 0;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if grp == 0 { return None; }
+    if groups > 0 && grp != 3 { return None; }
+    Some(v)
+}
+
+/// Locale-safe monetary parser.
+/// - Supports FR decimals (1234,56 / 1 234,56 €), EN decimals (1,234.56 / €1,234.56),
+///   prefix & suffix currencies (€, $, £, EUR, USD, GBP, CHF), negatives (-, –, (..)).
+/// - Rejects ambiguous single 3-digit separators (1,234 or 1.234) with M_AMBIG when locale == LOCALE_AUTO.
+/// - Rejects >2 decimal digits, malformed grouping, mixed currencies, and i64 overflow with M_INVALID.
+pub fn parse_money_ex(raw: &[u8], locale: u8) -> MoneyVal {
+    let mut s = trim_ws(raw);
+    if s.len() == 0 { return money_err(M_EMPTY); }
+
     let mut neg = false;
-    let mut clean: Vec<u8> = Vec::new();
-    let mut has_dec = false;
-    for &c in s.iter() {
-        let is_cur = c == b'$' || c == 0x80 || c == 0xA3;
-        let is_neg = c == b'-' || c == 0x96;
-        if c == b' ' || c == b',' {
-            continue;
-        } else if is_cur && clean.len() == 0 && cur == 0 {
-            cur = c;
-        } else if is_neg && clean.len() == 0 && !neg {
+    let mut cur: u8 = 0;
+    let mut fr_style = locale == LOCALE_FR;
+
+    // Accounting parentheses e.g. (€100.00) or (100,00 €)
+    if s.len() >= 2 && s[0] == b'(' && s[s.len() - 1] == b')' {
+        neg = true;
+        s = trim_ws(&s[1..s.len() - 1]);
+    }
+
+    // Strip leading sign / currency (may appear in either order: -€100 or €-100)
+    let mut iter: usize = 0;
+    while iter < 3 && s.len() > 0 {
+        if (s[0] == b'-' || s[0] == 0x96) && !neg {
             neg = true;
-        } else if is_d(c) {
-            clean.push(c);
-        } else if c == b'.' && !has_dec {
+            s = trim_ws(&s[1..]);
+        } else if s[0] == b'+' {
+            s = trim_ws(&s[1..]);
+        } else if is_cur_sym(s[0]) {
+            if cur != 0 { return money_err(M_INVALID); }
+            cur = s[0];
+            s = trim_ws(&s[1..]);
+        } else if s.len() >= 3 && match_iso3(&s[..3]) != 0 && (s.len() == 3 || !is_alpha(s[3])) {
+            if cur != 0 { return money_err(M_INVALID); }
+            cur = match_iso3(&s[..3]);
+            s = trim_ws(&s[3..]);
+        } else {
+            break;
+        }
+        iter += 1;
+    }
+
+    // Strip trailing currency symbol or 3-letter ISO code (e.g. "1 234,56 €" or "1234,56 EUR")
+    if s.len() > 0 && is_cur_sym(s[s.len() - 1]) {
+        if cur != 0 { return money_err(M_INVALID); }
+        cur = s[s.len() - 1];
+        if cur == CUR_EUR { fr_style = true; }
+        s = trim_ws(&s[..s.len() - 1]);
+    } else if s.len() >= 3 && match_iso3(&s[s.len() - 3..]) != 0 {
+        if s.len() == 3 || !is_alpha(s[s.len() - 4]) {
+            if cur != 0 { return money_err(M_INVALID); }
+            cur = match_iso3(&s[s.len() - 3..]);
+            s = trim_ws(&s[..s.len() - 3]);
+        }
+    }
+
+    if s.len() == 0 { return money_err(M_INVALID); }
+
+    // Count dots and commas and record their last positions
+    let mut n_dot: usize = 0;
+    let mut n_com: usize = 0;
+    let mut last_dot: usize = 0;
+    let mut last_com: usize = 0;
+    let mut has_space = false;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'.' { n_dot += 1; last_dot = i; }
+        else if c == b',' { n_com += 1; last_com = i; }
+        else if is_ws(c) { has_space = true; }
+        else if !is_d(c) { return money_err(M_INVALID); }
+        i += 1;
+    }
+    if has_space { fr_style = true; }
+
+    let mut dec_pos: usize = s.len();
+    let mut thou_sep: u8 = 0;
+    let mut has_dec = false;
+
+    if n_dot > 0 && n_com > 0 {
+        // Both present: whichever is last must be decimal separator (occurring once)
+        if last_dot > last_com {
+            if n_dot > 1 { return money_err(M_INVALID); }
+            dec_pos = last_dot;
+            thou_sep = b',';
             has_dec = true;
-            clean.push(c);
+            fr_style = false;
+        } else {
+            if n_com > 1 { return money_err(M_INVALID); }
+            dec_pos = last_com;
+            thou_sep = b'.';
+            has_dec = true;
+            fr_style = true;
+        }
+    } else if n_dot > 1 {
+        thou_sep = b'.';
+        fr_style = true;
+    } else if n_com > 1 {
+        thou_sep = b',';
+    } else if n_dot == 1 || n_com == 1 {
+        let sep_pos = if n_dot == 1 { last_dot } else { last_com };
+        let sep_ch = s[sep_pos];
+        let frac = &s[sep_pos + 1..];
+        if frac.len() == 0 { return money_err(M_INVALID); }
+        // No spaces allowed after a single separator if it's decimal
+        let mut frac_digits: usize = 0;
+        for &fc in frac.iter() {
+            if !is_d(fc) { return money_err(M_INVALID); }
+            frac_digits += 1;
+        }
+        if frac_digits == 1 || frac_digits == 2 {
+            dec_pos = sep_pos;
+            has_dec = true;
+            if sep_ch == b',' { fr_style = true; }
+        } else if frac_digits == 3 {
+            // Ambiguous 3-digit separator (e.g. 1,234 or 1.234)
+            if locale == LOCALE_AUTO {
+                return money_err(M_AMBIG);
+            } else if locale == LOCALE_EN && sep_ch == b',' {
+                thou_sep = b',';
+            } else if locale == LOCALE_FR && sep_ch == b'.' {
+                thou_sep = b'.';
+            } else {
+                // Excess decimal precision (e.g. 1.234 in EN or 1,234 in FR)
+                return money_err(M_INVALID);
+            }
+        } else {
+            return money_err(M_INVALID);
+        }
+    }
+
+    let whole_slice = &s[..dec_pos];
+    let whole = match parse_grouped_int(whole_slice, thou_sep) {
+        Some(w) => w,
+        None => return money_err(M_INVALID),
+    };
+
+    let mut frac_cents: i64 = 0;
+    if has_dec {
+        let frac = &s[dec_pos + 1..];
+        if frac.len() == 0 || frac.len() > 2 { return money_err(M_INVALID); }
+        let mut k: usize = 0;
+        while k < frac.len() {
+            if !is_d(frac[k]) { return money_err(M_INVALID); }
+            frac_cents = frac_cents * 10 + (frac[k] - b'0') as i64;
+            k += 1;
+        }
+        if frac.len() == 1 { frac_cents = frac_cents * 10; }
+    }
+
+    let total_cents = whole * 100 + frac_cents;
+    let signed = if neg { 0 - total_cents } else { total_cents };
+    MoneyVal { status: M_OK, cents: signed, cur: cur, has_dec: has_dec, fr_style: fr_style }
+}
+
+/// Parse a numeric quantity into milli-units (1000 = 1.000).
+/// Supports integer and fractional quantities (1, 1.5, 0.25, 2,5, -1.5).
+/// Rejects ambiguous 3-digit comma/dot unless locale is set.
+pub fn parse_qty_milli(raw: &[u8], locale: u8) -> Option<i64> {
+    let mut s = trim_ws(raw);
+    if s.len() == 0 { return None; }
+    let mut neg = false;
+    if s[0] == b'-' || s[0] == 0x96 {
+        neg = true;
+        s = trim_ws(&s[1..]);
+    } else if s[0] == b'+' {
+        s = trim_ws(&s[1..]);
+    }
+    if s.len() == 0 { return None; }
+    let mut n_dot: usize = 0;
+    let mut n_com: usize = 0;
+    let mut sep_pos: usize = s.len();
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'.' { n_dot += 1; sep_pos = i; }
+        else if c == b',' { n_com += 1; sep_pos = i; }
+        else if !is_d(c) { return None; }
+        i += 1;
+    }
+    if n_dot + n_com > 1 { return None; }
+    let mut whole: i64 = 0;
+    let mut frac: i64 = 0;
+    if n_dot + n_com == 1 {
+        let f = &s[sep_pos + 1..];
+        if f.len() == 0 || f.len() > 3 { return None; }
+        if f.len() == 3 && locale == LOCALE_AUTO && sep_pos > 0 && sep_pos <= 3 {
+            // Could be ambiguous 1,234 vs 1.234; treat 0.125 / 0,125 (leading 0) as unambiguous fractional qty
+            if !(sep_pos == 1 && s[0] == b'0') {
+                return None;
+            }
+        }
+        let mut k: usize = 0;
+        while k < sep_pos {
+            if whole > 1_000_000_000 { return None; }
+            whole = whole * 10 + (s[k] - b'0') as i64;
+            k += 1;
+        }
+        let mut d: usize = 0;
+        while d < f.len() {
+            frac = frac * 10 + (f[d] - b'0') as i64;
+            d += 1;
+        }
+        while d < 3 { frac = frac * 10; d += 1; }
+    } else {
+        let mut k: usize = 0;
+        while k < s.len() {
+            if whole > 1_000_000_000 { return None; }
+            whole = whole * 10 + (s[k] - b'0') as i64;
+            k += 1;
+        }
+    }
+    let val = whole * 1000 + frac;
+    Some(if neg { 0 - val } else { val })
+}
+
+/// Parse a percentage like "20%", "5.5%", "2,1%", "10" into basis points (2000, 550, 210, 1000).
+pub fn parse_pct_bps(raw: &[u8]) -> Option<i64> {
+    let mut s = trim_ws(raw);
+    if s.len() == 0 { return None; }
+    if s[s.len() - 1] == b'%' {
+        s = trim_ws(&s[..s.len() - 1]);
+    }
+    if s.len() == 0 { return None; }
+    let mut whole: i64 = 0;
+    let mut frac: i64 = 0;
+    let mut fd: usize = 0;
+    let mut in_frac = false;
+    let mut seen = false;
+    for &c in s.iter() {
+        if is_d(c) {
+            seen = true;
+            if in_frac {
+                if fd >= 2 { return None; }
+                frac = frac * 10 + (c - b'0') as i64;
+                fd += 1;
+            } else {
+                if whole > 10_000 { return None; }
+                whole = whole * 10 + (c - b'0') as i64;
+            }
+        } else if (c == b'.' || c == b',') && !in_frac {
+            in_frac = true;
         } else {
             return None;
         }
     }
-    let v = util::parse_dec(clean.as_slice(), 2)?;
-    Some((if neg { 0 - v } else { v }, cur, has_dec))
+    if !seen { return None; }
+    while fd < 2 { frac = frac * 10; fd += 1; }
+    Some(whole * 100 + frac)
 }
 
-fn format_money(cents: i64, cur: u8, has_dec: bool) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
+pub fn format_money_ex(cents: i64, cur: u8, has_dec: bool, fr_style: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(24);
     let mut a = cents;
     if a < 0 { out.push(b'-'); a = 0 - a; }
-    if cur != 0 { out.push(cur); }
+    if !fr_style && cur != 0 {
+        if cur == CUR_CHF { util::push(&mut out, b"CHF "); }
+        else { out.push(cur); }
+    }
     let mut whole: Vec<u8> = Vec::new();
     util::push_uint(&mut whole, (a / 100) as u64);
     let n = whole.len();
+    let thou: u8 = if fr_style { b' ' } else { b',' };
     let mut i: usize = 0;
     while i < n {
-        if i > 0 && (n - i) % 3 == 0 { out.push(b','); }
+        if i > 0 && (n - i) % 3 == 0 { out.push(thou); }
         out.push(whole[i]);
         i += 1;
     }
     if has_dec {
         let frac = (a % 100) as u64;
-        out.push(b'.');
+        out.push(if fr_style { b',' } else { b'.' });
         out.push(b'0' + (frac / 10) as u8);
         out.push(b'0' + (frac % 10) as u8);
+    }
+    if fr_style && cur != 0 {
+        out.push(b' ');
+        if cur == CUR_CHF { util::push(&mut out, b"CHF"); }
+        else { out.push(cur); }
     }
     out
 }
@@ -284,9 +628,10 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 fn is_adjustment_label(lab: &[u8]) -> bool {
     contains_ci(lab, b"vat") || contains_ci(lab, b"tva") || contains_ci(lab, b"tax")
         || contains_ci(lab, b"gst") || contains_ci(lab, b"hst")
-        || contains_ci(lab, b"discount") || contains_ci(lab, b"shipping")
-        || contains_ci(lab, b"freight") || contains_ci(lab, b"fee")
-        || contains_ci(lab, b"credit") || contains_ci(lab, b"deposit")
+        || contains_ci(lab, b"discount") || contains_ci(lab, b"remise")
+        || contains_ci(lab, b"shipping") || contains_ci(lab, b"freight")
+        || contains_ci(lab, b"fee") || contains_ci(lab, b"credit")
+        || contains_ci(lab, b"avoir") || contains_ci(lab, b"deposit")
         || contains_ci(lab, b"withholding")
 }
 
@@ -301,7 +646,34 @@ fn math_err(l: &mut L, line: u32, kind: &[u8], expected: &[u8], actual: &[u8]) {
     l.issues.push(model::issue(true, model::I_MATH, page, line, 0, m.as_slice()));
 }
 
-fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur: u8, mut has_dec: bool, has_nums: bool) -> usize {
+fn money_msg_err(l: &mut L, line: u32, msg: &[u8], actual: &[u8]) {
+    let mut m: Vec<u8> = Vec::new();
+    util::push(&mut m, msg);
+    util::push(&mut m, b": ");
+    util::push(&mut m, actual);
+    let page = layout::cur_page(l) + 1;
+    l.issues.push(model::issue(true, model::I_MATH, page, line, 0, m.as_slice()));
+}
+
+fn summary_block_height(t: &Tbl, cmds: &Vec<Cmd>, mut k: usize) -> i32 {
+    let mut total_h: i32 = 0;
+    while k < cmds.len() {
+        let kw = cmds[k].kw.as_slice();
+        if kw != b"subtotal" && kw != b"total" { break; }
+        let fs = if kw == b"total" { t.fs + 100 } else { t.fs };
+        let lh = fs * 135 / 100;
+        total_h += lh + 2 * t.pad;
+        k += 1;
+    }
+    total_h
+}
+
+fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, mut cur: u8, mut has_dec: bool, has_nums: bool, fr_style: bool) -> usize {
+    // Keep consecutive subtotal/total rows together on one page
+    let block_h = summary_block_height(t, cmds, k);
+    if block_h > 0 && !l.deck && !l.in_cols {
+        layout::need(l, block_h);
+    }
     let mut running: i64 = sum;
     let mut saw_subtotal = false;
     while k < cmds.len() {
@@ -312,7 +684,7 @@ fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur
         if a0 == b"auto" {
             let lab: &[u8] = if cmds[k].arg(1).len() > 0 { cmds[k].arg(1) } else if is_total { &b"Total"[..] } else { &b"Subtotal"[..] };
             let target = if is_total { running } else { sum };
-            let amt = format_money(target, cur, has_dec || (target % 100 != 0));
+            let amt = format_money_ex(target, cur, has_dec || (target % 100 != 0), fr_style);
             draw_summary_row(l, t, lab, amt.as_slice(), is_total, cmds[k].line);
             if !is_total { saw_subtotal = true; }
         } else {
@@ -320,32 +692,43 @@ fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur
             let lab = if parts.len() > 0 { parts[0].as_slice() } else { b"" };
             let amt = if parts.len() > 1 { parts[1].as_slice() } else { b"" };
             draw_summary_row(l, t, lab, amt, is_total, cmds[k].line);
-            match parse_money(amt) {
-                Some((v, c2, d2)) => {
-                    let eff_cur = if cur != 0 { cur } else { c2 };
-                    if d2 { has_dec = true; }
-                    if is_total {
-                        let eff_dec = has_dec || (running % 100 != 0);
-                        if l.verify_totals && has_nums && v != running {
-                            let exp = format_money(running, eff_cur, eff_dec);
-                            math_err(l, cmds[k].line, b"total", exp.as_slice(), amt);
-                        }
-                    } else if is_adjustment_label(lab) || saw_subtotal {
-                        running += v;
-                    } else {
-                        let eff_dec = has_dec || (sum % 100 != 0);
-                        if l.verify_totals && has_nums && v != sum {
-                            let exp = format_money(sum, eff_cur, eff_dec);
-                            math_err(l, cmds[k].line, b"subtotal", exp.as_slice(), amt);
-                        }
-                        saw_subtotal = true;
-                    }
+            let mv = parse_money_ex(amt, l.locale);
+            if mv.status == M_OK {
+                if l.verify_totals && cur != 0 && mv.cur != 0 && mv.cur != cur {
+                    money_msg_err(l, cmds[k].line, b"mixed currency in summary row", amt);
                 }
-                None => {
-                    if is_total && l.verify_totals && has_nums {
-                        let exp = format_money(running, cur, has_dec || (running % 100 != 0));
+                if cur == 0 && mv.cur != 0 { cur = mv.cur; }
+                let eff_cur = if cur != 0 { cur } else { mv.cur };
+                let eff_fr = fr_style || mv.fr_style;
+                if mv.has_dec { has_dec = true; }
+                if is_total {
+                    let eff_dec = has_dec || (running % 100 != 0);
+                    if l.verify_totals && has_nums && mv.cents != running {
+                        let exp = format_money_ex(running, eff_cur, eff_dec, eff_fr);
                         math_err(l, cmds[k].line, b"total", exp.as_slice(), amt);
                     }
+                } else if is_adjustment_label(lab) || saw_subtotal {
+                    match util::checked_add_i64(running, mv.cents) {
+                        Some(nr) => running = nr,
+                        None => money_msg_err(l, cmds[k].line, b"monetary overflow in summary", amt),
+                    }
+                } else {
+                    let eff_dec = has_dec || (sum % 100 != 0);
+                    if l.verify_totals && has_nums && mv.cents != sum {
+                        let exp = format_money_ex(sum, eff_cur, eff_dec, eff_fr);
+                        math_err(l, cmds[k].line, b"subtotal", exp.as_slice(), amt);
+                    }
+                    saw_subtotal = true;
+                }
+            } else if mv.status == M_AMBIG {
+                if l.verify_totals {
+                    money_msg_err(l, cmds[k].line, b"ambiguous monetary amount (use --locale fr or --locale en)", amt);
+                }
+            } else {
+                if l.verify_totals && has_nums {
+                    let kind: &[u8] = if is_total { &b"total"[..] } else { &b"subtotal"[..] };
+                    let exp = format_money_ex(if is_total { running } else { sum }, cur, has_dec || (running % 100 != 0), fr_style);
+                    math_err(l, cmds[k].line, kind, exp.as_slice(), amt);
                 }
             }
         }
@@ -354,12 +737,13 @@ fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur
     k
 }
 
-fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>) -> (i64, u8, bool, bool) {
+fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head_wr: &WrappedRow) -> (i64, u8, bool, bool, bool) {
     let ncol = t.widths.len();
     let mut sum: i64 = 0;
     let mut cur: u8 = 0;
     let mut has_dec = false;
     let mut has_nums = false;
+    let mut fr_style = l.locale == LOCALE_FR;
     let mut k = i + 1;
     while k < j {
         let cells = cells_of(&cmds[k], ncol);
@@ -367,22 +751,58 @@ fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec
             layout::syntax(l, cmds[k].line, b"row has more cells than the table header");
         }
         if ncol > 0 {
-            if let Some((v, c, d)) = parse_money(cells[ncol - 1].as_slice()) {
-                sum += v;
+            let last_s = cells[ncol - 1].as_slice();
+            let mv = parse_money_ex(last_s, l.locale);
+            if mv.status == M_OK {
+                if l.verify_totals && cur != 0 && mv.cur != 0 && mv.cur != cur {
+                    money_msg_err(l, cmds[k].line, b"mixed currency in table column", last_s);
+                }
+                match util::checked_add_i64(sum, mv.cents) {
+                    Some(ns) => sum = ns,
+                    None => if l.verify_totals { money_msg_err(l, cmds[k].line, b"monetary overflow in table sum", last_s); },
+                }
                 has_nums = true;
-                if c != 0 { cur = c; }
-                if d { has_dec = true; }
+                if mv.cur != 0 && cur == 0 { cur = mv.cur; }
+                if mv.has_dec { has_dec = true; }
+                if mv.fr_style { fr_style = true; }
+
+                // Line-item check (qty * unit_price == line_total) on 4-col tables under --verify-totals
+                if l.verify_totals && ncol == 4 {
+                    if let Some(qm) = parse_qty_milli(cells[1].as_slice(), l.locale) {
+                        let up = parse_money_ex(cells[2].as_slice(), l.locale);
+                        if up.status == M_OK {
+                            if cur != 0 && up.cur != 0 && up.cur != cur {
+                                money_msg_err(l, cmds[k].line, b"mixed currency in unit price", cells[2].as_slice());
+                            }
+                            match util::mul_div_round_half_away(qm, up.cents, 1000) {
+                                Some(exp_line) => {
+                                    if exp_line != mv.cents {
+                                        let exp_s = format_money_ex(exp_line, if cur != 0 { cur } else { up.cur }, has_dec || (exp_line % 100 != 0), fr_style);
+                                        math_err(l, cmds[k].line, b"line total", exp_s.as_slice(), last_s);
+                                    }
+                                }
+                                None => money_msg_err(l, cmds[k].line, b"monetary overflow in line item", last_s),
+                            }
+                        } else if up.status == M_AMBIG {
+                            money_msg_err(l, cmds[k].line, b"ambiguous unit price (use --locale fr or --locale en)", cells[2].as_slice());
+                        }
+                    }
+                }
+            } else if mv.status == M_AMBIG {
+                if l.verify_totals {
+                    money_msg_err(l, cmds[k].line, b"ambiguous monetary amount (use --locale fr or --locale en)", last_s);
+                }
             }
         }
-        let h = row_h(l, t, &cells, metrics::REG);
-        if !l.deck && !l.in_cols && l.y + h > layout::bottom(l) && l.y > layout::page_top(l) {
+        let wr = wrap_row(l, t, cells, metrics::REG);
+        if !l.deck && !l.in_cols && l.y + wr.height > layout::bottom(l) && l.y > layout::page_top(l) {
             layout::new_page(l, false);
-            draw_row(l, t, head, true, false, cmds[i].line);
+            draw_row_wrapped(l, t, head_wr, true, false, cmds[i].line);
         }
-        draw_row(l, t, &cells, false, (k - i) % 2 == 0, cmds[k].line);
+        draw_row_wrapped(l, t, &wr, false, (k - i) % 2 == 0, cmds[k].line);
         k += 1;
     }
-    (sum, cur, has_dec, has_nums)
+    (sum, cur, has_dec, has_nums, fr_style)
 }
 
 pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
@@ -390,8 +810,9 @@ pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     let raw_head = util::split_cells(cmds[i].arg(0));
     let ncol = if raw_head.len() == 0 { 1 } else { raw_head.len() };
     let (head_full, forced) = header_cells(&cmds[i], ncol);
-    let fs = sz(l, 950, 1300);
-    let pad = sz(l, 600, 800);
+    let nrows = if j > i + 1 { j - i - 1 } else { 0 };
+    let fs = if nrows > 25 { sz(l, 880, 1300) } else { sz(l, 950, 1300) };
+    let pad = if nrows > 25 { sz(l, 420, 800) } else { sz(l, 600, 800) };
     let mut t = Tbl { widths: Vec::new(), numeric: Vec::new(), fs: fs, lh: fs * 135 / 100, pad: pad };
     layout::ensure_page(l);
     if l.y > layout::page_top(l) && !(l.in_cols && l.y == l.col_top) {
@@ -399,12 +820,18 @@ pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     }
     let nat = measure(l, cmds, i, j, &head_full, &forced, fs, pad, &mut t);
     t.widths = distribute(&nat, l.cw);
-    let first_h = row_h(l, &t, &head_full, metrics::BOLD) + if j > i + 1 { row_h(l, &t, &cells_of(&cmds[i + 1], ncol), metrics::REG) } else { 0 };
-    layout::need(l, first_h);
+    let head_wr = wrap_row(l, &t, head_full, metrics::BOLD);
+    let first_body_h = if j > i + 1 {
+        let c1 = cells_of(&cmds[i + 1], ncol);
+        wrap_row(l, &t, c1, metrics::REG).height
+    } else {
+        0
+    };
+    layout::need(l, head_wr.height + first_body_h);
     layout::mark_col(l);
-    draw_row(l, &t, &head_full, true, false, cmds[i].line);
-    let (sum, cur, has_dec, has_nums) = body_rows(l, &t, cmds, i, j, &head_full);
-    let end = summary_rows(l, &t, cmds, j, sum, cur, has_dec, has_nums);
+    draw_row_wrapped(l, &t, &head_wr, true, false, cmds[i].line);
+    let (sum, cur, has_dec, has_nums, fr_style) = body_rows(l, &t, cmds, i, j, &head_wr);
+    let end = summary_rows(l, &t, cmds, j, sum, cur, has_dec, has_nums, fr_style);
     l.y += sz(l, 1400, 1600);
     end
 }

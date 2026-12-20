@@ -1,0 +1,137 @@
+// Hybrid bump + bounded per-request resettable arena allocator for ratpress v1.3.
+// In one-shot CLI mode (A_TOP == null), delegates directly to bump::PerThread.
+// In NDJSON batch mode, arena_enter() activates a pre-mapped 16 MiB arena and
+// arena_exit() zeroes touched bytes (u64 bulk) and resets the cursor.
+
+#![total]
+
+use bump::PerThread;
+use core::alloc::{AllocError, Allocator};
+use core::cell::UnsafeCell;
+use core::marker::Owns;
+use core::operations::{addr, load, store, with_addr};
+
+#[derive(Drop)]
+struct PtrSlot(UnsafeCell<*mut u8>);
+
+unsafe impl Owns for PtrSlot {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.top_definition Self-mir };
+}
+
+#[thread_local]
+static A_START: PtrSlot;
+#[thread_local]
+static A_END: PtrSlot;
+#[thread_local]
+static A_TOP: PtrSlot;
+
+#[inline]
+unsafe fn zero_fast(p: *mut u8, n: usize) {
+    let mut i: usize = 0;
+    // Align to 8 bytes
+    let p_addr = addr(p);
+    let mis = p_addr & 7;
+    if mis != 0 {
+        let head = 8 - mis;
+        let lim = if head < n { head } else { n };
+        while i < lim {
+            *p.add(i) = 0;
+            i += 1;
+        }
+    }
+    while i + 8 <= n {
+        *(p.add(i) as *mut u64) = 0;
+        i += 8;
+    }
+    while i < n {
+        *p.add(i) = 0;
+        i += 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct HybridAlloc;
+
+unsafe impl Allocator for HybridAlloc {
+    ghost heap = { λ _. specs.the_heap };
+    ghost Extra = { specs.Extra };
+
+    #[inline]
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        unsafe {
+            let top = load(&raw const A_TOP.0 as *const *mut u8);
+            let high = addr(top);
+            if high == 0 {
+                return PerThread.allocate(size, align);
+            }
+            if size == 0 {
+                return Ok(with_addr(0 as *const u8, align));
+            }
+            let start = load(&raw const A_START.0 as *const *mut u8);
+            let low = addr(start);
+            if size <= high {
+                let latest = high - size;
+                let address = latest - (latest & (align - 1));
+                if low <= address {
+                    let block = with_addr(start, address);
+                    store(&raw const A_TOP.0 as *mut *mut u8, block);
+                    return Ok(block);
+                }
+            }
+            Err(AllocError)
+        }
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, _block: *mut u8, _size: usize, _align: usize) {}
+
+    #[inline]
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        unsafe {
+            let top = load(&raw const A_TOP.0 as *const *mut u8);
+            if addr(top) == 0 {
+                return PerThread.allocate_zeroed(size, align);
+            }
+            let p = self.allocate(size, align)?;
+            zero_fast(p, size);
+            Ok(p)
+        }
+    }
+}
+
+pub fn arena_init(cap: usize) -> bool {
+    match PerThread.allocate(cap, 16) {
+        Ok(start) => {
+            unsafe {
+                let end = with_addr(start, addr(start) + cap);
+                store(&raw const A_START.0 as *mut *mut u8, start);
+                store(&raw const A_END.0 as *mut *mut u8, end);
+                store(&raw const A_TOP.0 as *mut *mut u8, 0 as *mut u8);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn arena_enter() {
+    unsafe {
+        let end = load(&raw const A_END.0 as *const *mut u8);
+        store(&raw const A_TOP.0 as *mut *mut u8, end);
+    }
+}
+
+pub fn arena_exit() {
+    unsafe {
+        let top = load(&raw const A_TOP.0 as *const *mut u8);
+        let end = load(&raw const A_END.0 as *const *mut u8);
+        store(&raw const A_TOP.0 as *mut *mut u8, 0 as *mut u8);
+        let lo = addr(top);
+        let hi = addr(end);
+        if lo > 0 && hi > lo {
+            zero_fast(top, hi - lo);
+        }
+    }
+}

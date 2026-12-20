@@ -1,12 +1,12 @@
 #![dialect(Rust)]
 
-// ratpress v1.2 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
+// ratpress v1.3 - agent-first PDF & 16:9 slide deck engine, 100% pure Rattle.
 
 use alloc::vec::Vec;
-use bump::PerThread;
+use hybrid::HybridAlloc;
 
 #[global_allocator]
-static HEAP: PerThread = PerThread;
+static HEAP: HybridAlloc = HybridAlloc;
 
 mod util;
 mod metrics;
@@ -23,25 +23,23 @@ mod ttf;
 mod pdf;
 mod spec;
 mod clock;
+mod invoice;
 
+use crate::flate::FlateCtx;
 use crate::layout::L;
 use crate::model::Issue;
+use crate::ttf::TtfFont;
 use crate::util::push;
 
 const EINTR: isize = -4;
+const MAX_BATCH_LINE: usize = 2 * 1024 * 1024; // 2 MiB safety cap per NDJSON line
 
-fn read_file(path: &[u8]) -> Option<Vec<u8>> {
-    let mut p = util::to_vec(path);
-    p.push(0);
-    let fd = os::open_read_cstr(p.as_slice());
-    if fd < 0 {
-        return None;
-    }
-    let mut data: Vec<u8> = Vec::new();
+fn read_fd_all(fd: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = Vec::with_capacity(4096);
     let mut buf: [u8; 16384] = [0; 16384];
     let mut ok = true;
     loop {
-        let n = os::read_chunk(fd as u32, &mut buf);
+        let n = os::read_chunk(fd, &mut buf);
         if n == 0 {
             break;
         }
@@ -52,10 +50,28 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
             ok = false;
             break;
         }
+        if max_bytes > 0 && data.len() + (n as usize) > max_bytes {
+            ok = false;
+            break;
+        }
         data.extend_from_slice(&buf[..n as usize]);
     }
-    os::close_fd(fd as u32);
     if ok { Some(data) } else { None }
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    if path == b"-" {
+        return read_fd_all(0, 16 * 1024 * 1024);
+    }
+    let mut p = util::to_vec(path);
+    p.push(0);
+    let fd = os::open_read_cstr(p.as_slice());
+    if fd < 0 {
+        return None;
+    }
+    let res = read_fd_all(fd as u32, 16 * 1024 * 1024);
+    os::close_fd(fd as u32);
+    res
 }
 
 fn build_tmp_path(path: &[u8], pid: u64, seq: u64) -> Vec<u8> {
@@ -154,7 +170,6 @@ fn count_errors(issues: &Vec<Issue>) -> usize {
     n
 }
 
-/// Shared report body: "ok":..,"mode":..,"pages":..,"elements":..
 fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
     push(out, b"{\"ok\":");
     if nerr == 0 { push(out, b"true"); } else { push(out, b"false"); }
@@ -166,11 +181,40 @@ fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
     util::push_uint(out, l.elems.len() as u64);
 }
 
-fn json_tail(out: &mut Vec<u8>, issues: &Vec<Issue>, t0: u64) {
+struct Prof {
+    enabled: bool,
+    read_us: u64,
+    parse_us: u64,
+    layout_us: u64,
+    lint_us: u64,
+    pdf_us: u64,
+    write_us: u64,
+}
+
+fn prof_new(enabled: bool) -> Prof {
+    Prof { enabled: enabled, read_us: 0, parse_us: 0, layout_us: 0, lint_us: 0, pdf_us: 0, write_us: 0 }
+}
+
+fn json_tail(out: &mut Vec<u8>, issues: &Vec<Issue>, t0: u64, prof: &Prof) {
     push(out, b",\"errors\":");
     json_list(out, issues, true);
     push(out, b",\"warnings\":");
     json_list(out, issues, false);
+    if prof.enabled {
+        push(out, b",\"profile\":{\"read_us\":");
+        util::push_uint(out, prof.read_us);
+        push(out, b",\"parse_us\":");
+        util::push_uint(out, prof.parse_us);
+        push(out, b",\"layout_us\":");
+        util::push_uint(out, prof.layout_us);
+        push(out, b",\"lint_us\":");
+        util::push_uint(out, prof.lint_us);
+        push(out, b",\"pdf_us\":");
+        util::push_uint(out, prof.pdf_us);
+        push(out, b",\"write_us\":");
+        util::push_uint(out, prof.write_us);
+        push(out, b"}");
+    }
     push(out, b",\"time_ms\":");
     let us = (clock::now_ns() - t0) / 1000;
     util::push_dec(out, us as i64, 3);
@@ -201,74 +245,43 @@ fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Ve
     Ok(json::expand(src, &val, errs))
 }
 
-/// Parse, lay out and lint. Issues end up in l.issues.
-fn build(src: &[u8], embed_font: &[u8], verify_totals: bool, mut errs: Vec<Issue>) -> L {
-    let mut cmds: Vec<parser::Cmd> = Vec::new();
-    parser::parse(src, &mut cmds, &mut errs);
-    let mut l = layout::run(&cmds, errs, embed_font, verify_totals);
+fn build_from_cmds(
+    cmds: &Vec<parser::Cmd>,
+    errs: Vec<Issue>,
+    embed_font: &[u8],
+    verify_totals: bool,
+    locale: u8,
+    compress_mode: u8,
+    pre_reg: Option<TtfFont>,
+    pre_bold: Option<TtfFont>,
+    prof: &mut Prof,
+) -> L {
+    let tl0 = if prof.enabled { clock::now_ns() } else { 0 };
+    let mut l = layout::run_opts(cmds, errs, embed_font, verify_totals, locale, compress_mode, pre_reg, pre_bold);
+    let tl1 = if prof.enabled { clock::now_ns() } else { 0 };
     let mut issues: Vec<Issue> = Vec::new();
     core::mem::swap(&mut issues, &mut l.issues);
     lint::lint(&l, &mut issues);
     l.issues = issues;
+    let tl2 = if prof.enabled { clock::now_ns() } else { 0 };
+    if prof.enabled {
+        prof.layout_us = (tl1 - tl0) / 1000;
+        prof.lint_us = (tl2 - tl1) / 1000;
+    }
     l
 }
 
-fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], verify_totals: bool, t0: u64) -> u8 {
-    let raw_src = match read_file(path) {
-        Some(s) => s,
-        None => return fail(b"cannot read input file"),
-    };
-    let mut tpl_errs: Vec<Issue> = Vec::new();
-    let src = match expand_data(raw_src.as_slice(), data_path, &mut tpl_errs) {
-        Ok(s) => s,
-        Err(msg) => return fail(msg),
-    };
-    let l = build(src.as_slice(), embed_font, verify_totals, tpl_errs);
-    let nerr = count_errors(&l.issues);
-    let mut out: Vec<u8> = Vec::new();
-    json_head(&mut out, &l, nerr);
-    json_tail(&mut out, &l.issues, t0);
-    os::write_stdout(out.as_slice());
-    if nerr == 0 { 0 } else { 1 }
+fn parse_locale_arg(s: &[u8]) -> Option<u8> {
+    if s == b"en" || s == b"EN" { return Some(table::LOCALE_EN); }
+    if s == b"fr" || s == b"FR" { return Some(table::LOCALE_FR); }
+    if s == b"auto" { return Some(table::LOCALE_AUTO); }
+    None
 }
 
-fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], verify_totals: bool, t0: u64) -> u8 {
-    let raw_src = match read_file(path) {
-        Some(s) => s,
-        None => return fail(b"cannot read input file"),
-    };
-    let mut tpl_errs: Vec<Issue> = Vec::new();
-    let src = match expand_data(raw_src.as_slice(), data_path, &mut tpl_errs) {
-        Ok(s) => s,
-        Err(msg) => return fail(msg),
-    };
-    let l = build(src.as_slice(), embed_font, verify_totals, tpl_errs);
-    let nerr = count_errors(&l.issues);
-    if nerr > 0 {
-        let mut out: Vec<u8> = Vec::new();
-        json_head(&mut out, &l, nerr);
-        json_tail(&mut out, &l.issues, t0);
-        os::write_stdout(out.as_slice());
-        return 1;
-    }
-    let bytes = pdf::write(&l);
-    if !write_file_atomic(dest, bytes.as_slice()) {
-        return fail(b"cannot write output file");
-    }
-    let mut out: Vec<u8> = Vec::new();
-    json_head(&mut out, &l, 0);
-    push(&mut out, b",\"output\":");
-    util::push_json_str(&mut out, dest);
-    push(&mut out, b",\"bytes\":");
-    util::push_uint(&mut out, bytes.len() as u64);
-    json_tail(&mut out, &l.issues, t0);
-    os::write_stdout(out.as_slice());
-    0
-}
-
-fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals] (<out.pdf> | -o <out.pdf>)\n");
-    2
+fn parse_compress_arg(s: &[u8]) -> u8 {
+    if s == b"compact" { return flate::MODE_COMPACT; }
+    if s == b"fast" { return flate::MODE_FAST; }
+    flate::MODE_AUTO
 }
 
 struct CliArgs {
@@ -276,11 +289,398 @@ struct CliArgs {
     out_path: Vec<u8>,
     data_path: Vec<u8>,
     embed_font: Vec<u8>,
+    preset: Vec<u8>,
     verify_totals: bool,
+    locale: u8,
+    compress_mode: u8,
+    profile: bool,
+}
+
+fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
+    let mut prof = prof_new(args.profile);
+    let tr0 = if prof.enabled { clock::now_ns() } else { 0 };
+    let mut errs: Vec<Issue> = Vec::new();
+    let mut cmds: Vec<parser::Cmd> = Vec::new();
+    let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
+
+    if args.preset == b"invoice" {
+        if args.data_path.len() == 0 {
+            return fail(b"--preset invoice requires --data <file|->");
+        }
+        let raw = match read_file(args.data_path.as_slice()) {
+            Some(b) => b,
+            None => return fail(b"cannot read --data JSON file"),
+        };
+        let tr1 = if prof.enabled { clock::now_ns() } else { 0 };
+        let val = match json::parse(raw.as_slice()) {
+            Some(v) => v,
+            None => return fail(b"invalid JSON in --data file"),
+        };
+        cmds = invoice::build_cmds(&val, args.locale, &mut errs);
+        let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
+        if prof.enabled {
+            prof.read_us = (tr1 - tr0) / 1000;
+            prof.parse_us = (tr2 - tr1) / 1000;
+        }
+    } else {
+        let raw_src = match read_file(path) {
+            Some(s) => s,
+            None => return fail(b"cannot read input file"),
+        };
+        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs) {
+            Ok(s) => s,
+            Err(msg) => return fail(msg),
+        };
+        let tr1 = if prof.enabled { clock::now_ns() } else { 0 };
+        parser::parse(src.as_slice(), &mut cmds, &mut errs);
+        let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
+        if prof.enabled {
+            prof.read_us = (tr1 - tr0) / 1000;
+            prof.parse_us = (tr2 - tr1) / 1000;
+        }
+    }
+
+    let l = build_from_cmds(&cmds, errs, args.embed_font.as_slice(), verify, args.locale, args.compress_mode, None, None, &mut prof);
+    let nerr = count_errors(&l.issues);
+    let mut out: Vec<u8> = Vec::new();
+    json_head(&mut out, &l, nerr);
+    json_tail(&mut out, &l.issues, t0, &prof);
+    os::write_stdout(out.as_slice());
+    if nerr == 0 { 0 } else { 1 }
+}
+
+fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
+    let mut prof = prof_new(args.profile);
+    let tr0 = if prof.enabled { clock::now_ns() } else { 0 };
+    let mut errs: Vec<Issue> = Vec::new();
+    let mut cmds: Vec<parser::Cmd> = Vec::new();
+    let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
+
+    if args.preset == b"invoice" {
+        if args.data_path.len() == 0 {
+            return fail(b"--preset invoice requires --data <file|->");
+        }
+        let raw = match read_file(args.data_path.as_slice()) {
+            Some(b) => b,
+            None => return fail(b"cannot read --data JSON file"),
+        };
+        let tr1 = if prof.enabled { clock::now_ns() } else { 0 };
+        let val = match json::parse(raw.as_slice()) {
+            Some(v) => v,
+            None => return fail(b"invalid JSON in --data file"),
+        };
+        cmds = invoice::build_cmds(&val, args.locale, &mut errs);
+        let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
+        if prof.enabled {
+            prof.read_us = (tr1 - tr0) / 1000;
+            prof.parse_us = (tr2 - tr1) / 1000;
+        }
+    } else {
+        let raw_src = match read_file(path) {
+            Some(s) => s,
+            None => return fail(b"cannot read input file"),
+        };
+        let src = match expand_data(raw_src.as_slice(), args.data_path.as_slice(), &mut errs) {
+            Ok(s) => s,
+            Err(msg) => return fail(msg),
+        };
+        let tr1 = if prof.enabled { clock::now_ns() } else { 0 };
+        parser::parse(src.as_slice(), &mut cmds, &mut errs);
+        let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
+        if prof.enabled {
+            prof.read_us = (tr1 - tr0) / 1000;
+            prof.parse_us = (tr2 - tr1) / 1000;
+        }
+    }
+
+    let l = build_from_cmds(&cmds, errs, args.embed_font.as_slice(), verify, args.locale, args.compress_mode, None, None, &mut prof);
+    let nerr = count_errors(&l.issues);
+    if nerr > 0 {
+        let mut out: Vec<u8> = Vec::new();
+        json_head(&mut out, &l, nerr);
+        json_tail(&mut out, &l.issues, t0, &prof);
+        os::write_stdout(out.as_slice());
+        return 1;
+    }
+    let tp0 = if prof.enabled { clock::now_ns() } else { 0 };
+    let bytes = pdf::write(&l);
+    let tp1 = if prof.enabled { clock::now_ns() } else { 0 };
+    if !write_file_atomic(dest, bytes.as_slice()) {
+        return fail(b"cannot write output file");
+    }
+    let tp2 = if prof.enabled { clock::now_ns() } else { 0 };
+    if prof.enabled {
+        prof.pdf_us = (tp1 - tp0) / 1000;
+        prof.write_us = (tp2 - tp1) / 1000;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    json_head(&mut out, &l, 0);
+    push(&mut out, b",\"output\":");
+    util::push_json_str(&mut out, dest);
+    push(&mut out, b",\"bytes\":");
+    util::push_uint(&mut out, bytes.len() as u64);
+    json_tail(&mut out, &l.issues, t0, &prof);
+    os::write_stdout(out.as_slice());
+    0
+}
+
+fn emit_batch_err(id_opt: Option<&[u8]>, msg: &[u8]) {
+    let mut out: Vec<u8> = Vec::with_capacity(128);
+    push(&mut out, b"{");
+    if let Some(id) = id_opt {
+        push(&mut out, b"\"id\":");
+        util::push_json_str(&mut out, id);
+        push(&mut out, b",");
+    }
+    push(&mut out, b"\"ok\":false,\"errors\":[{\"type\":\"batch\",\"message\":");
+    util::push_json_str(&mut out, msg);
+    push(&mut out, b"}]}\n");
+    os::write_stdout(out.as_slice());
+}
+
+fn process_batch_line(
+    line: &[u8],
+    args: &CliArgs,
+    flate_ctx: &mut FlateCtx,
+    ret_reg: &mut Option<TtfFont>,
+    ret_bold: &mut Option<TtfFont>,
+) {
+    let t0 = clock::now_ns();
+    if line.len() > MAX_BATCH_LINE {
+        emit_batch_err(None, b"NDJSON request exceeds 2 MiB limit");
+        return;
+    }
+    let req = match json::parse(line) {
+        Some(v) if v.kind == json::J_OBJ => v,
+        _ => {
+            emit_batch_err(None, b"invalid JSON object in NDJSON batch line");
+            return;
+        }
+    };
+    let id_val = match json::obj_get(&req, b"id") { Some(v) => Some(v.text.as_slice()), None => None };
+    let dest = match json::obj_get(&req, b"output") {
+        Some(v) if v.text.len() > 0 => v.text.as_slice(),
+        _ => {
+            emit_batch_err(id_val, b"missing required 'output' path in batch request");
+            return;
+        }
+    };
+
+    let req_locale = match json::obj_get(&req, b"locale") {
+        Some(v) => match parse_locale_arg(v.text.as_slice()) {
+            Some(loc) => loc,
+            None => { emit_batch_err(id_val, b"invalid locale in batch request"); return; }
+        },
+        None => args.locale,
+    };
+    let req_compress = match json::obj_get(&req, b"compress") {
+        Some(v) => parse_compress_arg(v.text.as_slice()),
+        None => args.compress_mode,
+    };
+    let req_embed = match json::obj_get(&req, b"embed_font") {
+        Some(v) => v.text.as_slice(),
+        None => args.embed_font.as_slice(),
+    };
+    let req_verify = match json::obj_get(&req, b"verify_totals") {
+        Some(v) => v.text.as_slice() == b"true",
+        None => args.verify_totals,
+    };
+
+    let mut errs: Vec<Issue> = Vec::new();
+    let mut cmds: Vec<parser::Cmd> = Vec::new();
+    let is_invoice_preset = match json::obj_get(&req, b"preset") {
+        Some(v) => v.text.as_slice() == b"invoice",
+        None => false,
+    };
+    let verify = if is_invoice_preset { false } else { req_verify };
+
+    if is_invoice_preset {
+        match json::obj_get(&req, b"data") {
+            Some(dv) if dv.kind == json::J_OBJ => {
+                cmds = invoice::build_cmds(dv, req_locale, &mut errs);
+            }
+            _ => match json::obj_get(&req, b"data_path") {
+                Some(dp) => match read_file(dp.text.as_slice()) {
+                    Some(raw) => match json::parse(raw.as_slice()) {
+                        Some(dv) => cmds = invoice::build_cmds(&dv, req_locale, &mut errs),
+                        None => { emit_batch_err(id_val, b"invalid JSON in data_path"); return; }
+                    },
+                    None => { emit_batch_err(id_val, b"cannot read data_path"); return; }
+                },
+                None => { emit_batch_err(id_val, b"preset 'invoice' requires 'data' object or 'data_path'"); return; }
+            },
+        }
+    } else {
+        let raw_src: Vec<u8> = match json::obj_get(&req, b"source") {
+            Some(sv) => util::to_vec(sv.text.as_slice()),
+            None => match json::obj_get(&req, b"input") {
+                Some(iv) => match read_file(iv.text.as_slice()) {
+                    Some(b) => b,
+                    None => { emit_batch_err(id_val, b"cannot read input file"); return; }
+                },
+                None => { emit_batch_err(id_val, b"batch request requires 'preset', 'input', or 'source'"); return; }
+            },
+        };
+        let src: Vec<u8> = match json::obj_get(&req, b"data") {
+            Some(dv) if dv.kind == json::J_OBJ => json::expand(raw_src.as_slice(), dv, &mut errs),
+            _ => match json::obj_get(&req, b"data_path") {
+                Some(dp) => match expand_data(raw_src.as_slice(), dp.text.as_slice(), &mut errs) {
+                    Ok(s) => s,
+                    Err(msg) => { emit_batch_err(id_val, msg); return; }
+                },
+                None => raw_src,
+            },
+        };
+        parser::parse(src.as_slice(), &mut cmds, &mut errs);
+    }
+
+    // Reuse retained fonts if request uses same embed_font as CLI default (zero copy!)
+    let use_retained = req_embed == args.embed_font.as_slice() && ret_reg.is_some();
+    let pre_reg = if use_retained { ret_reg.take() } else { None };
+    let pre_bold = if use_retained { ret_bold.take() } else { None };
+
+    let mut prof = prof_new(false);
+    let mut l = build_from_cmds(&cmds, errs, req_embed, verify, req_locale, req_compress, pre_reg, pre_bold, &mut prof);
+    let nerr = count_errors(&l.issues);
+    if nerr > 0 {
+        let mut out: Vec<u8> = Vec::with_capacity(256);
+        push(&mut out, b"{");
+        if let Some(id) = id_val {
+            push(&mut out, b"\"id\":");
+            util::push_json_str(&mut out, id);
+            push(&mut out, b",");
+        }
+        push(&mut out, b"\"ok\":false,\"pages\":");
+        util::push_uint(&mut out, l.pages.len() as u64);
+        push(&mut out, b",\"errors\":");
+        json_list(&mut out, &l.issues, true);
+        push(&mut out, b",\"warnings\":");
+        json_list(&mut out, &l.issues, false);
+        push(&mut out, b"}\n");
+        if use_retained {
+            *ret_reg = l.font_reg.take();
+            *ret_bold = l.font_bold.take();
+        }
+        os::write_stdout(out.as_slice());
+        return;
+    }
+
+    let bytes = pdf::write_with_ctx(&l, flate_ctx);
+    if use_retained {
+        *ret_reg = l.font_reg.take();
+        *ret_bold = l.font_bold.take();
+    }
+    if !write_file_atomic(dest, bytes.as_slice()) {
+        emit_batch_err(id_val, b"cannot write output file");
+        return;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(256);
+    push(&mut out, b"{");
+    if let Some(id) = id_val {
+        push(&mut out, b"\"id\":");
+        util::push_json_str(&mut out, id);
+        push(&mut out, b",");
+    }
+    push(&mut out, b"\"ok\":true,\"pages\":");
+    util::push_uint(&mut out, l.pages.len() as u64);
+    push(&mut out, b",\"bytes\":");
+    util::push_uint(&mut out, bytes.len() as u64);
+    push(&mut out, b",\"time_ms\":");
+    let us = (clock::now_ns() - t0) / 1000;
+    util::push_dec(&mut out, us as i64, 3);
+    push(&mut out, b"}\n");
+    os::write_stdout(out.as_slice());
+}
+
+fn cmd_batch(args: &CliArgs) -> u8 {
+    // 1. Allocate retained state in PerThread (before activating per-request arena)
+    if !hybrid::arena_init(16 * 1024 * 1024) {
+        return fail(b"cannot allocate batch request arena");
+    }
+    let mut flate_ctx = FlateCtx::new();
+    flate_ctx.preallocate_all();
+    let mut ret_reg: Option<TtfFont> = None;
+    let mut ret_bold: Option<TtfFont> = None;
+    if args.embed_font.len() > 0 {
+        let mut tmp_l = layout::new_state();
+        if layout::apply_embed_font(&mut tmp_l, args.embed_font.as_slice(), b"") {
+            ret_reg = tmp_l.font_reg.take();
+            ret_bold = tmp_l.font_bold.take();
+        }
+    }
+
+    // Retained stdin reader buffer & line buffer (allocated once in PerThread)
+    let mut line_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut rbuf: [u8; 16384] = [0; 16384];
+    let mut line_overflow = false;
+
+    loop {
+        let n = os::read_chunk(0, &mut rbuf);
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            if n == EINTR { continue; }
+            break;
+        }
+        let mut i: usize = 0;
+        while i < n as usize {
+            let c = rbuf[i];
+            if c == b'\n' {
+                if line_overflow {
+                    emit_batch_err(None, b"NDJSON request exceeds 2 MiB limit");
+                    line_overflow = false;
+                } else {
+                    let trimmed = util::trim(line_buf.as_slice());
+                    if trimmed.len() > 0 {
+                        hybrid::arena_enter();
+                        process_batch_line(trimmed, args, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+                        hybrid::arena_exit();
+                    }
+                }
+                line_buf.clear();
+            } else if c != b'\r' {
+                if !line_overflow {
+                    if line_buf.len() < MAX_BATCH_LINE {
+                        line_buf.push(c);
+                    } else {
+                        line_overflow = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    if line_overflow {
+        emit_batch_err(None, b"NDJSON request exceeds 2 MiB limit");
+    } else {
+        let trimmed = util::trim(line_buf.as_slice());
+        if trimmed.len() > 0 {
+            hybrid::arena_enter();
+            process_batch_line(trimmed, args, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+            hybrid::arena_exit();
+        }
+    }
+    0
+}
+
+fn usage() -> u8 {
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast]\n");
+    2
 }
 
 fn parse_cli(argc: usize) -> Option<CliArgs> {
-    let mut res = CliArgs { pos: Vec::new(), out_path: Vec::new(), data_path: Vec::new(), embed_font: Vec::new(), verify_totals: false };
+    let mut res = CliArgs {
+        pos: Vec::new(),
+        out_path: Vec::new(),
+        data_path: Vec::new(),
+        embed_font: Vec::new(),
+        preset: Vec::new(),
+        verify_totals: false,
+        locale: table::LOCALE_AUTO,
+        compress_mode: flate::MODE_AUTO,
+        profile: false,
+    };
     let mut i: usize = 2;
     while i < argc {
         let a = os::argv_get(i);
@@ -296,8 +696,31 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
             if i + 1 >= argc { return None; }
             res.out_path = util::to_vec(os::argv_get(i + 1));
             i += 2;
+        } else if a == b"--preset" {
+            if i + 1 >= argc { return None; }
+            res.preset = util::to_vec(os::argv_get(i + 1));
+            i += 2;
+        } else if a == b"--locale" {
+            if i + 1 >= argc { return None; }
+            res.locale = parse_locale_arg(os::argv_get(i + 1))?;
+            i += 2;
         } else if a == b"--verify-totals" {
             res.verify_totals = true;
+            i += 1;
+        } else if a == b"--auto" {
+            res.compress_mode = flate::MODE_AUTO;
+            i += 1;
+        } else if a == b"--compact" {
+            res.compress_mode = flate::MODE_COMPACT;
+            i += 1;
+        } else if a == b"--fast" {
+            res.compress_mode = flate::MODE_FAST;
+            i += 1;
+        } else if a == b"--profile" {
+            res.profile = true;
+            i += 1;
+        } else if a == b"--deterministic" {
+            // Deterministic mode is always on by default in v1.3
             i += 1;
         } else {
             res.pos.push(util::to_vec(a));
@@ -322,18 +745,37 @@ fn main() -> u8 {
         Some(a) => a,
         None => return usage(),
     };
-    if (cmd == b"check" || cmd == b"lint") && args.pos.len() >= 1 {
-        return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+    if cmd == b"batch" {
+        return cmd_batch(&args);
     }
-    if cmd == b"render" && args.pos.len() >= 1 {
-        if args.out_path.len() > 0 {
-            if args.pos.len() != 1 {
-                return usage();
-            }
-            return cmd_render(args.pos[0].as_slice(), args.out_path.as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+    if cmd == b"check" || cmd == b"lint" {
+        if args.preset == b"invoice" {
+            return cmd_check(&args, b"", t0);
         }
-        if args.pos.len() == 2 {
-            return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+        if args.pos.len() >= 1 {
+            return cmd_check(&args, args.pos[0].as_slice(), t0);
+        }
+    }
+    if cmd == b"render" {
+        if args.preset == b"invoice" {
+            if args.out_path.len() > 0 && args.pos.len() == 0 {
+                return cmd_render(&args, b"", args.out_path.as_slice(), t0);
+            }
+            if args.out_path.len() == 0 && args.pos.len() == 1 {
+                return cmd_render(&args, b"", args.pos[0].as_slice(), t0);
+            }
+            return usage();
+        }
+        if args.pos.len() >= 1 {
+            if args.out_path.len() > 0 {
+                if args.pos.len() != 1 {
+                    return usage();
+                }
+                return cmd_render(&args, args.pos[0].as_slice(), args.out_path.as_slice(), t0);
+            }
+            if args.pos.len() == 2 {
+                return cmd_render(&args, args.pos[0].as_slice(), args.pos[1].as_slice(), t0);
+            }
         }
     }
     usage()

@@ -112,7 +112,7 @@ fn is_heading(k: u8) -> bool {
     k == model::K_H1 || k == model::K_H2 || k == model::K_H3
 }
 
-fn orphan(l: &L, idx: usize, out: &mut Vec<Issue>) {
+fn orphan_on_page(l: &L, idx: usize, page_idxs: &Vec<usize>, out: &mut Vec<Issue>) {
     let e = &l.elems[idx];
     let pg = &l.pages[e.page];
     let bottom = e.y + e.h;
@@ -120,8 +120,9 @@ fn orphan(l: &L, idx: usize, out: &mut Vec<Issue>) {
     if !is_heading(e.kind) || bottom < zone {
         return;
     }
-    for o in l.elems.iter() {
-        if o.page == e.page && o.y >= bottom - 100 && o.line != e.line {
+    for &oi in page_idxs.iter() {
+        let o = &l.elems[oi];
+        if o.y >= bottom - 100 && o.line != e.line {
             return;
         }
     }
@@ -132,21 +133,42 @@ fn orphan(l: &L, idx: usize, out: &mut Vec<Issue>) {
 }
 
 pub fn lint(l: &L, out: &mut Vec<Issue>) {
+    let np = l.pages.len();
+    let mut by_page: Vec<Vec<usize>> = Vec::with_capacity(np);
+    let mut p: usize = 0;
+    while p < np {
+        by_page.push(Vec::new());
+        p += 1;
+    }
     let n = l.elems.len();
     let mut i: usize = 0;
     while i < n {
-        let e = &l.elems[i];
-        overflow(l, e, out);
-        margin(l, e, out);
-        let mut j: usize = 0;
-        while j < i {
-            overlap_pair(&l.elems[j], e, out);
-            j += 1;
+        let pg = l.elems[i].page;
+        if pg < np {
+            by_page[pg].push(i);
         }
-        if !contrast_one(e, e.fg, out) && e.fg2 != e.fg {
-            contrast_one(e, e.fg2, out);
-        }
-        orphan(l, i, out);
         i += 1;
+    }
+    p = 0;
+    while p < np {
+        let idxs = &by_page[p];
+        let mut a: usize = 0;
+        while a < idxs.len() {
+            let idx = idxs[a];
+            let e = &l.elems[idx];
+            overflow(l, e, out);
+            margin(l, e, out);
+            let mut b: usize = 0;
+            while b < a {
+                overlap_pair(&l.elems[idxs[b]], e, out);
+                b += 1;
+            }
+            if !contrast_one(e, e.fg, out) && e.fg2 != e.fg {
+                contrast_one(e, e.fg2, out);
+            }
+            orphan_on_page(l, idx, idxs, out);
+            a += 1;
+        }
+        p += 1;
     }
 }

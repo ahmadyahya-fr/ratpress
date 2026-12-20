@@ -1,4 +1,4 @@
-// Byte-buffer helpers: number formatting, parsing, JSON escaping.
+// Byte-buffer helpers: number formatting, parsing, JSON escaping, checked financial math.
 use alloc::vec::Vec;
 
 pub fn push(out: &mut Vec<u8>, s: &[u8]) {
@@ -14,7 +14,7 @@ pub fn min_i(a: i32, b: i32) -> i32 {
 }
 
 pub fn to_vec(s: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(s.len());
     v.extend_from_slice(s);
     v
 }
@@ -124,6 +124,51 @@ pub fn parse_dec(s: &[u8], digits: u32) -> Option<i64> {
     if neg { Some(0 - v) } else { Some(v) }
 }
 
+/// Checked (a * b) / d with half-away-from-zero rounding (including negative values).
+/// Returns None on d <= 0 or i64 overflow.
+pub fn mul_div_round_half_away(a: i64, b: i64, d: i64) -> Option<i64> {
+    if d <= 0 {
+        return None;
+    }
+    let max_i64: u64 = 9_223_372_036_854_775_807;
+    if a == -9_223_372_036_854_775_808 || b == -9_223_372_036_854_775_808 {
+        return None;
+    }
+    let neg = (a < 0) != (b < 0);
+    let ua: u64 = if a < 0 { (0 - a) as u64 } else { a as u64 };
+    let ub: u64 = if b < 0 { (0 - b) as u64 } else { b as u64 };
+    let ud: u64 = d as u64;
+    if ua == 0 || ub == 0 {
+        return Some(0);
+    }
+    let aq = ua / ud;
+    let ar = ua % ud;
+    if aq > max_i64 / ub {
+        return None;
+    }
+    let part1 = aq * ub;
+    let half = ud / 2;
+    let max_u64: u64 = 18_446_744_073_709_551_615;
+    if ar > (max_u64 - half) / ub {
+        return None;
+    }
+    let part2 = (ar * ub + half) / ud;
+    if part1 > max_i64 - part2 {
+        return None;
+    }
+    let mag = part1 + part2;
+    if neg { Some(0 - (mag as i64)) } else { Some(mag as i64) }
+}
+
+/// Checked addition of two i64 values.
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    let max_i64: i64 = 9_223_372_036_854_775_807;
+    let min_i64: i64 = -9_223_372_036_854_775_807;
+    if b > 0 && a > max_i64 - b { return None; }
+    if b < 0 && a < min_i64 - b { return None; }
+    Some(a + b)
+}
+
 fn hex_val(c: u8) -> Option<u32> {
     if c >= b'0' && c <= b'9' {
         return Some((c - b'0') as u32);
@@ -207,7 +252,7 @@ pub fn push_json_str(out: &mut Vec<u8>, s: &[u8]) {
 
 /// Replace every occurrence of `pat` in `s` with `rep`.
 pub fn replace(s: &[u8], pat: &[u8], rep: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(s.len());
     let mut i: usize = 0;
     while i < s.len() {
         if pat.len() > 0 && i + pat.len() <= s.len() && &s[i..i + pat.len()] == pat {
@@ -221,17 +266,25 @@ pub fn replace(s: &[u8], pat: &[u8], rep: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Split on '|' and trim each cell.
+/// Split on unescaped '|' and trim each cell. Recognizes '\|' -> '|' and '\\' -> '\'.
 pub fn split_cells(s: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut a: usize = 0;
+    let mut cur: Vec<u8> = Vec::new();
     let mut i: usize = 0;
-    while i <= s.len() {
-        if i == s.len() || s[i] == b'|' {
-            out.push(to_vec(trim(&s[a..i])));
-            a = i + 1;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'\\' && i + 1 < s.len() {
+            cur.push(s[i + 1]);
+            i += 2;
+        } else if c == b'|' {
+            out.push(to_vec(trim(cur.as_slice())));
+            cur.clear();
+            i += 1;
+        } else {
+            cur.push(c);
+            i += 1;
         }
-        i += 1;
     }
+    out.push(to_vec(trim(cur.as_slice())));
     out
 }

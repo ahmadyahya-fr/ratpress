@@ -39,6 +39,8 @@ pub struct L {
     pub font_reg: Option<TtfFont>,
     pub font_bold: Option<TtfFont>,
     pub verify_totals: bool,
+    pub locale: u8,
+    pub compress_mode: u8,
 }
 
 pub fn new_state() -> L {
@@ -47,7 +49,7 @@ pub fn new_state() -> L {
         pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
         col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
-        font_reg: None, font_bold: None, verify_totals: false,
+        font_reg: None, font_bold: None, verify_totals: false, locale: 0, compress_mode: 0,
     }
 }
 
@@ -218,7 +220,7 @@ fn heading_style(l: &L, kind: u8) -> Style {
         return s;
     }
     let mut s = style(kind, metrics::BOLD, sz(l, 1250, 1800), 125, l.th.fg, sz(l, 800, 600), sz(l, 400, 600));
-    s.keep = sz(l, 3000, 0);
+    s.keep = sz(l, 10000, 0);
     s
 }
 
@@ -531,11 +533,25 @@ fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     i + 1
 }
 
-pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_totals: bool) -> L {
+pub fn run_opts(
+    cmds: &Vec<Cmd>,
+    parse_errs: Vec<Issue>,
+    embed_font: &[u8],
+    verify_totals: bool,
+    locale: u8,
+    compress_mode: u8,
+    pre_reg: Option<TtfFont>,
+    pre_bold: Option<TtfFont>,
+) -> L {
     let mut l = new_state();
     l.issues = parse_errs;
     l.verify_totals = verify_totals;
-    if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
+    l.locale = locale;
+    l.compress_mode = compress_mode;
+    if pre_reg.is_some() {
+        l.font_reg = pre_reg;
+        l.font_bold = pre_bold;
+    } else if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
         if embed_font == b"sans" {
             syntax(&mut l, 0, b"cannot find sans TrueType font; place OpenSauceSans-Regular.ttf in ./fonts/ beside ratpress, install system sans fonts, or pass --embed-font /path/to/font.ttf");
         } else {
@@ -548,6 +564,10 @@ pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_to
     }
     ensure_page(&mut l);
     l
+}
+
+pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_totals: bool) -> L {
+    run_opts(cmds, parse_errs, embed_font, verify_totals, 0, 0, None, None)
 }
 
 /// Index just past a run of consecutive commands with keyword `kw`.

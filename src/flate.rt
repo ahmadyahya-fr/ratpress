@@ -1,194 +1,330 @@
-// Pure-Rattle zlib (RFC 1950) + fixed-Huffman LZ77 deflate (RFC 1951) compressor.
+// Pure-Rattle RFC 1950 (zlib) + RFC 1951 (DEFLATE fixed-Huffman) compressor.
+// v1.3: pre-reversed LUTs (<1 KB), u64 BitWriter, 4x unrolled batched Adler-32,
+// generation-stamped 16 KiB 1-candidate hash (MODE_AUTO) or chain=24 (MODE_COMPACT).
 use alloc::vec::Vec;
 
-struct BitWriter {
-    out: Vec<u8>,
-    buf: u32,
-    nbits: u8,
+pub const MODE_AUTO: u8 = 0;
+pub const MODE_COMPACT: u8 = 1;
+pub const MODE_FAST: u8 = 2;
+
+const LIT_CODE: [u16; 288] = [12,140,76,204,44,172,108,236,28,156,92,220,60,188,124,252,2,130,66,194,34,162,98,226,18,146,82,210,50,178,114,242,10,138,74,202,42,170,106,234,26,154,90,218,58,186,122,250,6,134,70,198,38,166,102,230,22,150,86,214,54,182,118,246,14,142,78,206,46,174,110,238,30,158,94,222,62,190,126,254,1,129,65,193,33,161,97,225,17,145,81,209,49,177,113,241,9,137,73,201,41,169,105,233,25,153,89,217,57,185,121,249,5,133,69,197,37,165,101,229,21,149,85,213,53,181,117,245,13,141,77,205,45,173,109,237,29,157,93,221,61,189,125,253,19,275,147,403,83,339,211,467,51,307,179,435,115,371,243,499,11,267,139,395,75,331,203,459,43,299,171,427,107,363,235,491,27,283,155,411,91,347,219,475,59,315,187,443,123,379,251,507,7,263,135,391,71,327,199,455,39,295,167,423,103,359,231,487,23,279,151,407,87,343,215,471,55,311,183,439,119,375,247,503,15,271,143,399,79,335,207,463,47,303,175,431,111,367,239,495,31,287,159,415,95,351,223,479,63,319,191,447,127,383,255,511,0,64,32,96,16,80,48,112,8,72,40,104,24,88,56,120,4,68,36,100,20,84,52,116,3,131,67,195,35,163,99,227];
+const LIT_BITS: [u8; 288] = [8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8];
+const DIST_REV: [u8; 30] = [0,16,8,24,4,20,12,28,2,18,10,26,6,22,14,30,1,17,9,25,5,21,13,29,3,19,11,27,7,23];
+
+const LEN_BASE: [u16; 29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+const LEN_EXTRA: [u8; 29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+const LEN_SYM_LUT: [u8; 256] = [0,1,2,3,4,5,6,7,8,8,9,9,10,10,11,11,12,12,12,12,13,13,13,13,14,14,14,14,15,15,15,15,16,16,16,16,16,16,16,16,17,17,17,17,17,17,17,17,18,18,18,18,18,18,18,18,19,19,19,19,19,19,19,19,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,22,22,22,22,22,22,22,22,22,22,22,22,22,22,22,22,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,25,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,27,28];
+
+const DIST_BASE: [u16; 30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+const DIST_EXTRA: [u8; 30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+
+#[inline]
+fn dist_code(dist: usize) -> usize {
+    if dist <= 4 { return dist - 1; }
+    let mut lo: usize = 4;
+    let mut hi: usize = 29;
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1;
+        if (DIST_BASE[mid] as usize) <= dist { lo = mid; } else { hi = mid - 1; }
+    }
+    lo
 }
 
-impl BitWriter {
-    fn new() -> BitWriter {
-        BitWriter { out: Vec::new(), buf: 0, nbits: 0 }
-    }
-
-    fn put_bits(&mut self, val: u32, n: u8) {
-        self.buf |= val << (self.nbits as u32);
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.buf & 0xFF) as u8);
-            self.buf >>= 8;
-            self.nbits -= 8;
-        }
-    }
-
-    fn put_rev(&mut self, code: u32, n: u8) {
-        let mut r: u32 = 0;
-        let mut i: u8 = 0;
-        while i < n {
-            r = (r << 1) | ((code >> (i as u32)) & 1);
-            i += 1;
-        }
-        self.put_bits(r, n);
-    }
-
-    fn put_lit(&mut self, sym: u32) {
-        if sym <= 143 {
-            self.put_rev(48 + sym, 8);
-        } else if sym <= 255 {
-            self.put_rev(400 + (sym - 144), 9);
-        } else if sym <= 279 {
-            self.put_rev(sym - 256, 7);
-        } else {
-            self.put_rev(192 + (sym - 280), 8);
-        }
-    }
-
-    fn flush_byte(&mut self) {
-        if self.nbits > 0 {
-            self.out.push((self.buf & 0xFF) as u8);
-            self.buf = 0;
-            self.nbits = 0;
-        }
-    }
-}
-
-static LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
-];
-static LEN_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-static DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-static DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
-];
-
-fn emit_match(bw: &mut BitWriter, len: usize, dist: usize) {
-    let mut li: usize = 28;
-    if len < 258 {
-        li = 0;
-        while li < 28 && (LEN_BASE[li + 1] as usize) <= len {
-            li += 1;
-        }
-    }
-    bw.put_lit(257 + li as u32);
-    let le = LEN_EXTRA[li];
-    if le > 0 {
-        bw.put_bits((len - LEN_BASE[li] as usize) as u32, le);
-    }
-    let mut di: usize = 0;
-    while di < 29 && (DIST_BASE[di + 1] as usize) <= dist {
-        di += 1;
-    }
-    bw.put_rev(di as u32, 5);
-    let de = DIST_EXTRA[di];
-    if de > 0 {
-        bw.put_bits((dist - DIST_BASE[di] as usize) as u32, de);
-    }
-}
-
-fn hash3(b: &[u8], i: usize) -> usize {
-    let v = ((b[i] as u32) << 16) | ((b[i + 1] as u32) << 8) | (b[i + 2] as u32);
-    ((v.wrapping_mul(2654435761)) >> 20) as usize
-}
-
+/// 4x unrolled batched Adler-32: reduces mod 65521 only every 5552 bytes.
 fn adler32(data: &[u8]) -> u32 {
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
+    let n = data.len();
     let mut i: usize = 0;
-    while i < data.len() {
-        s1 = (s1 + data[i] as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-        i += 1;
+    while i < n {
+        let mut end = i + 5552;
+        if end > n { end = n; }
+        while i + 4 <= end {
+            s1 += data[i] as u32; s2 += s1;
+            s1 += data[i + 1] as u32; s2 += s1;
+            s1 += data[i + 2] as u32; s2 += s1;
+            s1 += data[i + 3] as u32; s2 += s1;
+            i += 4;
+        }
+        while i < end {
+            s1 += data[i] as u32;
+            s2 += s1;
+            i += 1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
     }
     (s2 << 16) | s1
 }
 
-pub fn compress(data: &[u8]) -> Vec<u8> {
-    let mut bw = BitWriter::new();
-    // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x9C (default, FCHECK valid)
-    bw.out.push(0x78);
-    bw.out.push(0x9C);
-    // BFINAL=1, BTYPE=01 (fixed Huffman)
-    bw.put_bits(1, 1);
-    bw.put_bits(1, 2);
+/// Reusable scratch state across streams in a single PDF or batch worker.
+/// MODE_AUTO uses only 16 KiB (4096 * u32) with a generation stamp (no clear between streams!).
+pub struct FlateCtx {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    stamp: u32,
+}
 
+impl FlateCtx {
+    pub fn new() -> FlateCtx {
+        FlateCtx { head: Vec::new(), prev: Vec::new(), stamp: 0 }
+    }
+
+    /// Preallocate both hash buffers in the active (retained) allocator before entering batch loop.
+    pub fn preallocate_all(&mut self) {
+        if self.head.len() < 4096 { self.head = Vec::zeroed(4096); }
+        if self.prev.len() < 32768 { self.prev = Vec::zeroed(32768); }
+        self.stamp = 0;
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        if self.head.len() < 4096 {
+            self.head = Vec::zeroed(4096);
+            self.stamp = 1;
+            return 1;
+        }
+        self.stamp += 1;
+        if self.stamp >= 65535 {
+            let mut k: usize = 0;
+            while k < 4096 { self.head[k] = 0; k += 1; }
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+
+    fn reset_compact(&mut self) {
+        if self.head.len() < 4096 {
+            self.head = Vec::zeroed(4096);
+        }
+        if self.prev.len() < 32768 {
+            self.prev = Vec::zeroed(32768);
+        }
+        let mut k: usize = 0;
+        while k < 4096 { self.head[k] = 0; k += 1; }
+        self.stamp = 0;
+    }
+}
+
+pub fn compress_with(ctx: &mut FlateCtx, data: &[u8], mode: u8) -> Vec<u8> {
     let n = data.len();
-    let mut head: Vec<u32> = Vec::new();
-    let mut k: usize = 0;
-    while k < 4096 {
-        head.push(0xFFFF_FFFF);
-        k += 1;
-    }
-    let mut prev: Vec<u32> = Vec::new();
-    k = 0;
-    while k < 32768 {
-        prev.push(0xFFFF_FFFF);
-        k += 1;
-    }
+    let mut out: Vec<u8> = Vec::with_capacity(n / 2 + 64);
+    out.push(0x78);
+    out.push(0x01);
+    let mut bbuf: u64 = 3; // BFINAL=1 (bit 0) | BTYPE=01 (bits 1..2) = 0b011 = 3
+    let mut nbits: u32 = 3;
 
-    let mut i: usize = 0;
-    while i < n {
-        let mut best_len: usize = 0;
-        let mut best_dist: usize = 0;
-        if i + 3 <= n {
-            let h = hash3(data, i);
-            let mut cur = head[h];
-            prev[i & 32767] = cur;
-            head[h] = i as u32;
-            let mut steps: usize = 0;
-            while cur != 0xFFFF_FFFF && steps < 24 {
-                let p = cur as usize;
-                let dist = i - p;
-                if dist > 32768 { break; }
-                if data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
-                    let mut mlen: usize = 3;
-                    let max_l = if n - i < 258 { n - i } else { 258 };
-                    while mlen < max_l && data[p + mlen] == data[i + mlen] {
-                        mlen += 1;
+    if mode == MODE_COMPACT {
+        ctx.reset_compact();
+        let mut i: usize = 0;
+        while i < n {
+            let mut best_len: usize = 0;
+            let mut best_dist: usize = 0;
+            if i + 3 <= n {
+                let hv = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
+                let h = (((hv.wrapping_mul(2654435761)) >> 20) & 4095) as usize;
+                let mut cur = ctx.head[h];
+                ctx.prev[i & 32767] = cur;
+                ctx.head[h] = (i + 1) as u32;
+                let mut steps: usize = 0;
+                while cur != 0 && steps < 24 {
+                    let p = (cur - 1) as usize;
+                    let dist = i - p;
+                    if dist > 32768 { break; }
+                    if data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
+                        let mut mlen: usize = 3;
+                        let max_l = if n - i < 258 { n - i } else { 258 };
+                        while mlen < max_l && data[p + mlen] == data[i + mlen] {
+                            mlen += 1;
+                        }
+                        if mlen > best_len {
+                            best_len = mlen;
+                            best_dist = dist;
+                            if best_len >= 64 { break; }
+                        }
                     }
-                    if mlen > best_len {
-                        best_len = mlen;
-                        best_dist = dist;
-                        if best_len >= 64 { break; }
-                    }
+                    cur = ctx.prev[p & 32767];
+                    steps += 1;
                 }
-                cur = prev[p & 32767];
-                steps += 1;
+            }
+            if best_len >= 3 {
+                let li = LEN_SYM_LUT[best_len - 3] as usize;
+                let sym = 257 + li;
+                let le = LEN_EXTRA[li] as u32;
+                let lbits = (LIT_CODE[sym] as u64) | (((best_len - LEN_BASE[li] as usize) as u64) << LIT_BITS[sym]);
+                bbuf |= lbits << nbits;
+                nbits += LIT_BITS[sym] as u32 + le;
+                let di = dist_code(best_dist);
+                let de = DIST_EXTRA[di] as u32;
+                let dbits = (DIST_REV[di] as u64) | (((best_dist - DIST_BASE[di] as usize) as u64) << 5);
+                bbuf |= dbits << nbits;
+                nbits += 5 + de;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                let mut adv: usize = 1;
+                while adv < best_len {
+                    let pos = i + adv;
+                    if pos + 3 <= n {
+                        let hv = (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16);
+                        let h = (((hv.wrapping_mul(2654435761)) >> 20) & 4095) as usize;
+                        ctx.prev[pos & 32767] = ctx.head[h];
+                        ctx.head[h] = (pos + 1) as u32;
+                    }
+                    adv += 1;
+                }
+                i += best_len;
+            } else {
+                let sym = data[i] as usize;
+                bbuf |= (LIT_CODE[sym] as u64) << nbits;
+                nbits += LIT_BITS[sym] as u32;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                i += 1;
             }
         }
-        if best_len >= 3 {
-            emit_match(&mut bw, best_len, best_dist);
-            let mut adv: usize = 1;
-            while adv < best_len {
-                let pos = i + adv;
-                if pos + 3 <= n {
-                    let h = hash3(data, pos);
-                    prev[pos & 32767] = head[h];
-                    head[h] = pos as u32;
+    } else if n <= 65535 {
+        // Fast path for MODE_AUTO (all font subsets & page streams): generation-stamped 16 KiB hash, zero clear!
+        let tag: u32 = ctx.next_stamp() << 16;
+        let mut i: usize = 0;
+        let n3 = if n >= 3 { n - 3 } else { 0 };
+        while i < n {
+            let mut mlen: usize = 0;
+            let mut dist: usize = 0;
+            if i <= n3 && n >= 3 {
+                let hv = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
+                let h = (((hv.wrapping_mul(2654435761)) >> 20) & 4095) as usize;
+                let entry = ctx.head[h];
+                ctx.head[h] = tag | (i as u32);
+                if (entry & 0xFFFF_0000) == tag {
+                    let p = (entry & 0xFFFF) as usize;
+                    let d = i - p;
+                    if d > 0 && d <= 32768 && data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
+                        let max_l = if n - i < 258 { n - i } else { 258 };
+                        mlen = 3;
+                        while mlen < max_l && data[p + mlen] == data[i + mlen] {
+                            mlen += 1;
+                        }
+                        dist = d;
+                    }
                 }
-                adv += 1;
             }
-            i += best_len;
-        } else {
-            bw.put_lit(data[i] as u32);
-            i += 1;
+            if mlen >= 3 {
+                let li = LEN_SYM_LUT[mlen - 3] as usize;
+                let sym = 257 + li;
+                let le = LEN_EXTRA[li] as u32;
+                let lbits = (LIT_CODE[sym] as u64) | (((mlen - LEN_BASE[li] as usize) as u64) << LIT_BITS[sym]);
+                bbuf |= lbits << nbits;
+                nbits += LIT_BITS[sym] as u32 + le;
+                let di = dist_code(dist);
+                let de = DIST_EXTRA[di] as u32;
+                let dbits = (DIST_REV[di] as u64) | (((dist - DIST_BASE[di] as usize) as u64) << 5);
+                bbuf |= dbits << nbits;
+                nbits += 5 + de;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                i += mlen;
+            } else {
+                let sym = data[i] as usize;
+                bbuf |= (LIT_CODE[sym] as u64) << nbits;
+                nbits += LIT_BITS[sym] as u32;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                i += 1;
+            }
+        }
+    } else {
+        // MODE_AUTO for streams > 65535 bytes: full 32-bit positions
+        if ctx.head.len() < 4096 { ctx.head = Vec::zeroed(4096); }
+        else { let mut k: usize = 0; while k < 4096 { ctx.head[k] = 0; k += 1; } }
+        ctx.stamp = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let mut mlen: usize = 0;
+            let mut dist: usize = 0;
+            if i + 3 <= n {
+                let hv = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
+                let h = (((hv.wrapping_mul(2654435761)) >> 20) & 4095) as usize;
+                let cur = ctx.head[h];
+                ctx.head[h] = (i + 1) as u32;
+                if cur != 0 {
+                    let p = (cur - 1) as usize;
+                    let d = i - p;
+                    if d <= 32768 && data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
+                        let max_l = if n - i < 258 { n - i } else { 258 };
+                        mlen = 3;
+                        while mlen < max_l && data[p + mlen] == data[i + mlen] {
+                            mlen += 1;
+                        }
+                        dist = d;
+                    }
+                }
+            }
+            if mlen >= 3 {
+                let li = LEN_SYM_LUT[mlen - 3] as usize;
+                let sym = 257 + li;
+                let le = LEN_EXTRA[li] as u32;
+                let lbits = (LIT_CODE[sym] as u64) | (((mlen - LEN_BASE[li] as usize) as u64) << LIT_BITS[sym]);
+                bbuf |= lbits << nbits;
+                nbits += LIT_BITS[sym] as u32 + le;
+                let di = dist_code(dist);
+                let de = DIST_EXTRA[di] as u32;
+                let dbits = (DIST_REV[di] as u64) | (((dist - DIST_BASE[di] as usize) as u64) << 5);
+                bbuf |= dbits << nbits;
+                nbits += 5 + de;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                i += mlen;
+            } else {
+                let sym = data[i] as usize;
+                bbuf |= (LIT_CODE[sym] as u64) << nbits;
+                nbits += LIT_BITS[sym] as u32;
+                if nbits >= 32 {
+                    let v = bbuf as u32;
+                    let tb: [u8; 4] = [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]; out.extend_from_slice(&tb);
+                    bbuf >>= 32;
+                    nbits -= 32;
+                }
+                i += 1;
+            }
         }
     }
 
-    bw.put_lit(256); // End of block
-    bw.flush_byte();
+    // End of block (256)
+    bbuf |= (LIT_CODE[256] as u64) << nbits;
+    nbits += LIT_BITS[256] as u32;
+    while nbits >= 8 {
+        out.push((bbuf & 0xFF) as u8);
+        bbuf >>= 8;
+        nbits -= 8;
+    }
+    if nbits > 0 {
+        out.push((bbuf & 0xFF) as u8);
+    }
     let ad = adler32(data);
-    bw.out.push((ad >> 24) as u8);
-    bw.out.push(((ad >> 16) & 0xFF) as u8);
-    bw.out.push(((ad >> 8) & 0xFF) as u8);
-    bw.out.push((ad & 0xFF) as u8);
-    bw.out
+    let ab: [u8; 4] = [((ad >> 24) & 0xFF) as u8, ((ad >> 16) & 0xFF) as u8, ((ad >> 8) & 0xFF) as u8, (ad & 0xFF) as u8]; out.extend_from_slice(&ab);
+    out
+}
+
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    let mut ctx = FlateCtx::new();
+    compress_with(&mut ctx, data, MODE_AUTO)
 }

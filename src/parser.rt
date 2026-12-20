@@ -73,10 +73,12 @@ fn map_e2(b1: u8, b2: u8) -> u8 {
         if b2 == 0x9D { return 0x94; }
         if b2 == 0xA2 { return 0x95; }
         if b2 == 0xA6 { return 0x85; }
+        if b2 == 0xAF { return 0xA0; } // U+202F NNBSP -> WinAnsi NBSP
         if b2 == 0xB0 { return 0x89; }
     }
     if b1 == 0x82 && b2 == 0xAC { return 0x80; }
     if b1 == 0x84 && b2 == 0xA2 { return 0x99; }
+    if b1 == 0x88 && b2 == 0x92 { return b'-'; } // U+2212 minus sign
     b'?'
 }
 
@@ -85,7 +87,7 @@ fn utf8_len(c: u8) -> usize {
 }
 
 /// Transcode one UTF-8 sequence at s[i]; returns bytes consumed.
-fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
+pub fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     let c = s[i];
     let n = utf8_len(c);
     if i + n > s.len() {
@@ -105,13 +107,32 @@ fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     n
 }
 
+/// Transcode a UTF-8 byte slice into WinAnsi.
+pub fn utf8_to_winansi(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] >= 0x80 {
+            i += transcode(s, i, &mut out);
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn escape_byte(c: u8) -> u8 {
     if c == b'n' { b'\n' } else if c == b't' { b' ' } else { c }
 }
 
+fn is_pipe_cmd(kw: &[u8]) -> bool {
+    kw == b"table" || kw == b"row" || kw == b"subtotal" || kw == b"total"
+}
+
 /// Reads a quoted string starting after the opening quote.
-/// Returns (value, index after closing quote) or None if unterminated.
-fn read_quoted(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+/// When preserve_pipe_esc is true, keeps \\ and \| intact for util::split_cells.
+fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool) -> Option<(Vec<u8>, usize)> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = start;
     while i < s.len() {
@@ -120,7 +141,13 @@ fn read_quoted(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
             return Some((out, i + 1));
         }
         if c == b'\\' && i + 1 < s.len() {
-            out.push(escape_byte(s[i + 1]));
+            let nx = s[i + 1];
+            if preserve_pipe_esc && (nx == b'|' || nx == b'\\') {
+                out.push(b'\\');
+                out.push(nx);
+            } else {
+                out.push(escape_byte(nx));
+            }
             i += 2;
         } else if c >= 0x80 {
             i += transcode(s, i, &mut out);
@@ -150,7 +177,8 @@ fn tokenize(s: &[u8], line: u32) -> Result<Cmd, &'static [u8]> {
         if c == b' ' || c == b'\t' {
             i += 1;
         } else if c == b'"' {
-            match read_quoted(s, i + 1) {
+            let keep_pipe = is_pipe_cmd(cmd.kw.as_slice());
+            match read_quoted(s, i + 1, keep_pipe) {
                 Some((v, next)) => {
                     cmd.args.push(v);
                     cmd.quoted.push(true);

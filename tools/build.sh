@@ -18,7 +18,8 @@ global $RATTLE/library/global/src/lib.rt
 alloc $RATTLE/library/alloc/src/lib.rt global
 bump $RATTLE/library/bump/src/lib.rt
 os $ROOT/sys/src/lib.rt
-ratpress $ROOT/src/main.rt alloc bump os
+hybrid $ROOT/sys/src/hybrid.rt bump
+ratpress $ROOT/src/main.rt alloc bump os hybrid
 END
 
 forget() {
@@ -37,6 +38,7 @@ forget() {
 
 if [ "${FORGET_OS:-0}" = "1" ]; then
   forget os
+  forget hybrid
 fi
 forget smoke
 forget folio

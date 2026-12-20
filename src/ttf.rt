@@ -12,6 +12,7 @@ pub struct TtfFont {
     pub ascent: i32,
     pub descent: i32,
     pub widths: [u16; 224],
+    pub gids: [u16; 224],
 }
 
 fn u16_be(b: &[u8], o: usize) -> u16 {
@@ -84,26 +85,30 @@ fn cmap_lookup(data: &[u8], fmt4: usize, fmt4_end: usize, cp: u16) -> u16 {
     let start_off = end_off + seg_count * 2 + 2;
     let delta_off = start_off + seg_count * 2;
     let range_off = delta_off + seg_count * 2;
-    let mut i: usize = 0;
-    while i < seg_count {
-        let end_c = u16_be(data, end_off + i * 2);
-        if cp <= end_c {
-            let start_c = u16_be(data, start_off + i * 2);
-            if cp < start_c { return 0; }
-            let delta = i16_be(data, delta_off + i * 2) as i32;
-            let ro = u16_be(data, range_off + i * 2) as usize;
-            if ro == 0 {
-                return ((cp as i32 + delta) & 0xFFFF) as u16;
-            }
-            let addr = range_off + i * 2 + ro + (cp - start_c) as usize * 2;
-            if addr + 2 > fmt4_end { return 0; }
-            let g = u16_be(data, addr);
-            if g == 0 { return 0; }
-            return ((g as i32 + delta) & 0xFFFF) as u16;
+    let mut lo: usize = 0;
+    let mut hi: usize = seg_count;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if cp <= u16_be(data, end_off + mid * 2) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
-        i += 1;
     }
-    0
+    if lo >= seg_count { return 0; }
+    let i = lo;
+    let start_c = u16_be(data, start_off + i * 2);
+    if cp < start_c { return 0; }
+    let delta = i16_be(data, delta_off + i * 2) as i32;
+    let ro = u16_be(data, range_off + i * 2) as usize;
+    if ro == 0 {
+        return ((cp as i32 + delta) & 0xFFFF) as u16;
+    }
+    let addr = range_off + i * 2 + ro + (cp - start_c) as usize * 2;
+    if addr + 2 > fmt4_end { return 0; }
+    let g = u16_be(data, addr);
+    if g == 0 { return 0; }
+    ((g as i32 + delta) & 0xFFFF) as u16
 }
 
 fn winansi_to_unicode(c: u8) -> u16 {
@@ -133,7 +138,7 @@ fn read_bytes(path: &[u8]) -> Option<Vec<u8>> {
     p.push(0);
     let fd = os::open_read_cstr(p.as_slice());
     if fd < 0 { return None; }
-    let mut data: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::with_capacity(40960);
     let mut buf: [u8; 16384] = [0; 16384];
     let mut ok = true;
     loop {
@@ -179,10 +184,12 @@ pub fn load(path: &[u8], name: &[u8]) -> Option<TtfFont> {
     let ascent = scale_pdf(i16_be(data.as_slice(), hhea + 4) as i32, upm);
     let descent = scale_pdf(i16_be(data.as_slice(), hhea + 6) as i32, upm);
     let mut widths: [u16; 224] = [500; 224];
+    let mut gids: [u16; 224] = [0; 224];
     let mut c: usize = 32;
     while c <= 255 {
         let cp = winansi_to_unicode(c as u8);
         let gid = cmap_lookup(data.as_slice(), fmt4, fmt4_end, cp);
+        gids[c - 32] = gid;
         let aw = read_advance(data.as_slice(), hmtx, n_hm, gid) as i32;
         widths[c - 32] = scale_pdf(aw, upm) as u16;
         c += 1;
@@ -195,6 +202,7 @@ pub fn load(path: &[u8], name: &[u8]) -> Option<TtfFont> {
         ascent: ascent,
         descent: descent,
         widths: widths,
+        gids: gids,
     })
 }
 
@@ -409,7 +417,16 @@ fn loca_range(data: &[u8], loca_off: usize, loca_len: usize, glyf_len: usize, sh
     if s <= e && e <= glyf_len { Some((s, e)) } else { None }
 }
 
-fn collect_composite_gids(data: &[u8], g_start: usize, g_end: usize, num_orig_glyphs: u16, out: &mut Vec<u16>) {
+fn bitset_insert(bits: &mut Vec<u32>, gid: u16, out: &mut Vec<u16>) {
+    let idx = (gid as usize) >> 5;
+    let mask: u32 = 1u32 << ((gid as usize) & 31);
+    if (bits[idx] & mask) == 0 {
+        bits[idx] |= mask;
+        out.push(gid);
+    }
+}
+
+fn collect_composite_gids(data: &[u8], g_start: usize, g_end: usize, num_orig_glyphs: u16, bits: &mut Vec<u32>, out: &mut Vec<u16>) {
     if g_end < g_start + 10 { return; }
     if i16_be(data, g_start) >= 0 { return; }
     let mut pos = g_start + 10;
@@ -417,8 +434,8 @@ fn collect_composite_gids(data: &[u8], g_start: usize, g_end: usize, num_orig_gl
         let flags = u16_be(data, pos);
         let comp_gid = u16_be(data, pos + 2);
         pos += 4;
-        if comp_gid < num_orig_glyphs && !contains_u16(out, comp_gid) {
-            out.push(comp_gid);
+        if comp_gid < num_orig_glyphs {
+            bitset_insert(bits, comp_gid, out);
         }
         pos += if (flags & 0x0001) != 0 { 4 } else { 2 };
         if (flags & 0x0008) != 0 {
@@ -499,7 +516,7 @@ fn build_cmap(pairs: &Vec<(u16, u16)>) -> Vec<u8> {
     let range_shift = seg_x2 - search_range;
     let sub_len = (16 + seg_count * 8) as u16;
 
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(16384);
     // cmap header: version 0, 1 subtable (Platform 3, Encoding 1 -> offset 12)
     push_u16_be(&mut out, 0);
     push_u16_be(&mut out, 1);
@@ -609,20 +626,18 @@ pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
     let (head_off, head_len) = find_table(data, b"head")?;
     let (hhea_off, hhea_len) = find_table(data, b"hhea")?;
     let (maxp_off, maxp_len) = find_table(data, b"maxp")?;
-    let (cmap_off, cmap_len) = find_table(data, b"cmap")?;
     let (hmtx_off, hmtx_len) = find_table(data, b"hmtx")?;
     let (loca_off, loca_len) = find_table(data, b"loca")?;
     let (glyf_off, glyf_len) = find_table(data, b"glyf")?;
     if head_len < 54 || hhea_len < 36 || maxp_len < 6 { return None; }
 
-    let (fmt4, fmt4_end) = find_cmap_fmt4(data, cmap_off, cmap_len)?;
     let num_orig_glyphs = u16_be(data, maxp_off + 4);
     let orig_n_hm = u16_be(data, hhea_off + 34) as usize;
     let short_loca = i16_be(data, head_off + 50) == 0;
     if num_orig_glyphs == 0 || orig_n_hm == 0 || hmtx_len < orig_n_hm * 4 { return None; }
 
     // 1. Collect used WinAnsi bytes (always ensure at least space 0x20)
-    let mut used_chars: Vec<u8> = Vec::new();
+    let mut used_chars: Vec<u8> = Vec::with_capacity(128);
     let mut seen: [bool; 256] = [false; 256];
     for &c in used_winansi.iter() {
         if c >= 32 && !seen[c as usize] {
@@ -634,17 +649,17 @@ pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
         used_chars.push(b' ');
     }
 
-    // 2. Map used characters to original GIDs, always keeping GID 0 (.notdef)
-    let mut used_gids: Vec<u16> = Vec::new();
-    used_gids.push(0);
-    let mut cp_to_old: Vec<(u16, u16)> = Vec::new();
+    // 2. Map used characters to original GIDs using cached f.gids + O(1) bitset
+    let bit_words = ((num_orig_glyphs as usize) + 31) >> 5;
+    let mut gid_bits: Vec<u32> = Vec::zeroed(bit_words);
+    let mut used_gids: Vec<u16> = Vec::with_capacity(used_chars.len() + 16);
+    bitset_insert(&mut gid_bits, 0, &mut used_gids);
+    let mut cp_to_old: Vec<(u16, u16)> = Vec::with_capacity(used_chars.len());
     for &c in used_chars.iter() {
         let cp = winansi_to_unicode(c);
-        let gid = cmap_lookup(data, fmt4, fmt4_end, cp);
+        let gid = f.gids[(c - 32) as usize];
         if gid < num_orig_glyphs {
-            if !contains_u16(&used_gids, gid) {
-                used_gids.push(gid);
-            }
+            bitset_insert(&mut gid_bits, gid, &mut used_gids);
             if gid != 0 {
                 cp_to_old.push((cp, gid));
             }
@@ -657,7 +672,7 @@ pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
         let gid = used_gids[wi];
         if let Some((gs, ge)) = loca_range(data, loca_off, loca_len, glyf_len, short_loca, gid) {
             if ge > gs {
-                collect_composite_gids(data, glyf_off + gs, glyf_off + ge, num_orig_glyphs, &mut used_gids);
+                collect_composite_gids(data, glyf_off + gs, glyf_off + ge, num_orig_glyphs, &mut gid_bits, &mut used_gids);
             }
         }
         wi += 1;
@@ -667,7 +682,7 @@ pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
     if new_num_glyphs > 65535 { return None; }
 
     // 4. Build new glyf & loca tables (rewriting composite component GIDs)
-    let mut new_glyf: Vec<u8> = Vec::new();
+    let mut new_glyf: Vec<u8> = Vec::with_capacity(new_num_glyphs * 96);
     let mut offsets: Vec<usize> = Vec::new();
     let mut gi: usize = 0;
     while gi < new_num_glyphs {
@@ -701,7 +716,7 @@ pub fn subset(f: &TtfFont, used_winansi: &[u8]) -> Option<SubsetTtf> {
     }
 
     // 5. Build new hmtx, hhea, maxp, head
-    let mut new_hmtx: Vec<u8> = Vec::new();
+    let mut new_hmtx: Vec<u8> = Vec::with_capacity(new_num_glyphs * 4);
     gi = 0;
     while gi < new_num_glyphs {
         let old_gid = used_gids[gi] as usize;
