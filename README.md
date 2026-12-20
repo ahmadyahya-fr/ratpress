@@ -33,6 +33,20 @@ If you build from source with `./tools/build.sh`, the binary is placed at `./bin
 
 `ratpress lint` is accepted as an alias for `ratpress check`, and `-o <out.pdf>` is accepted as an optional alias for the positional output path in `ratpress render`.
 
+## Docker (macOS / Windows / Linux)
+
+ratpress ships as a static Linux x86_64 binary. On macOS (Intel or Apple Silicon) and Windows, run it in a tiny `FROM scratch` container (~3.7 MB). The image downloads the `v1.5.0` release zip and checks its SHA-256, so you don't need the Rattle compiler.
+
+```bash
+git clone https://github.com/RNGLILO02/ratpress && cd ratpress
+docker build --platform linux/amd64 -t ratpress:1.5.0 .
+docker run --rm --platform linux/amd64 -v "$PWD:/work" ratpress:1.5.0 \
+  render examples/invoice_template.ratpress --data examples/atelier_solis.json \
+  --embed-font sans --verify-totals -o /work/out.pdf
+```
+
+`--platform linux/amd64` is needed on Apple Silicon (Docker Desktop runs it through Rosetta/QEMU). On Windows PowerShell, use `-v "${PWD}:/work"`.
+
 ## Why ratpress
 
 - **Standalone Static-PIE Binary:** Single Linux x86_64 executable (~1.7 MiB) with zero shared-library dependencies (verify with `ldd ./ratpress` / `readelf -d ./ratpress`), no browser, and no runtime dependencies.
