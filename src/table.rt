@@ -1,5 +1,6 @@
 // Tables: auto column widths, wrapped cells, header fill, zebra rows,
-// numeric right-alignment and header repetition across doc page breaks.
+// numeric right-alignment, '>' header hint, subtotal/total summary rows,
+// and header repetition across doc page breaks.
 use alloc::vec::Vec;
 use crate::layout;
 use crate::layout::{sz, L};
@@ -25,6 +26,23 @@ fn cells_of(c: &Cmd, ncol: usize) -> Vec<Vec<u8>> {
     v
 }
 
+fn header_cells(c: &Cmd, ncol: usize) -> (Vec<Vec<u8>>, Vec<bool>) {
+    let raw = cells_of(c, ncol);
+    let mut clean: Vec<Vec<u8>> = Vec::new();
+    let mut forced: Vec<bool> = Vec::new();
+    for cell in raw.iter() {
+        let s = cell.as_slice();
+        if s.len() > 0 && s[0] == b'>' {
+            clean.push(util::to_vec(util::trim(&s[1..])));
+            forced.push(true);
+        } else {
+            clean.push(util::to_vec(s));
+            forced.push(false);
+        }
+    }
+    (clean, forced)
+}
+
 fn is_d(c: u8) -> bool {
     c >= b'0' && c <= b'9'
 }
@@ -40,17 +58,17 @@ fn looks_numeric(s: &[u8]) -> bool {
     lead && s.len() > 1 && (is_d(s[1]) || s[1] == b'$' || s[1] == 0x80)
 }
 
-fn nat_width(t_fs: i32, pad: i32, s: &[u8], font: u8) -> i32 {
-    metrics::text_w(s, font, t_fs, 0) + 2 * pad + 100
+fn nat_width(l: &L, t_fs: i32, pad: i32, s: &[u8], font: u8) -> i32 {
+    layout::text_w_l(l, s, font, t_fs, 0) + 2 * pad + 100
 }
 
-fn measure(cmds: &Vec<Cmd>, i: usize, j: usize, ncol: usize, fs: i32, pad: i32, t: &mut Tbl) -> Vec<i32> {
+fn measure(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>, forced: &Vec<bool>, fs: i32, pad: i32, t: &mut Tbl) -> Vec<i32> {
+    let ncol = head.len();
     let mut nat: Vec<i32> = Vec::new();
-    let head = cells_of(&cmds[i], ncol);
     let mut c: usize = 0;
     while c < ncol {
-        nat.push(nat_width(fs, pad, head[c].as_slice(), metrics::BOLD));
-        t.numeric.push(c > 0);
+        nat.push(nat_width(l, fs, pad, head[c].as_slice(), metrics::BOLD));
+        t.numeric.push(forced[c] || c > 0);
         c += 1;
     }
     let mut k = i + 1;
@@ -58,8 +76,8 @@ fn measure(cmds: &Vec<Cmd>, i: usize, j: usize, ncol: usize, fs: i32, pad: i32, 
         let row = cells_of(&cmds[k], ncol);
         c = 0;
         while c < ncol {
-            nat[c] = util::max_i(nat[c], nat_width(fs, pad, row[c].as_slice(), metrics::REG));
-            if !looks_numeric(row[c].as_slice()) { t.numeric[c] = false; }
+            nat[c] = util::max_i(nat[c], nat_width(l, fs, pad, row[c].as_slice(), metrics::REG));
+            if !forced[c] && !looks_numeric(row[c].as_slice()) { t.numeric[c] = false; }
             c += 1;
         }
         k += 1;
@@ -69,20 +87,28 @@ fn measure(cmds: &Vec<Cmd>, i: usize, j: usize, ncol: usize, fs: i32, pad: i32, 
 
 fn distribute(nat: &Vec<i32>, total: i32) -> Vec<i32> {
     let n = nat.len() as i32;
-    let lo = total / (2 * n);
-    let hi = total * 60 / 100;
+    if n <= 0 {
+        return Vec::new();
+    }
+    let safe_total = util::max_i(total, n * 100);
+    let lo = util::max_i(safe_total / (2 * n), 1);
+    let hi = util::max_i(safe_total * 60 / 100, lo);
     let mut sum: i64 = 0;
     let mut cl: Vec<i32> = Vec::new();
     for &w in nat.iter() {
-        let v = util::min_i(util::max_i(w, lo), util::max_i(hi, lo));
+        let v = util::min_i(util::max_i(w, lo), hi);
         cl.push(v);
         sum += v as i64;
+    }
+    if sum <= 0 {
+        sum = 1;
     }
     let mut out: Vec<i32> = Vec::new();
     let mut used: i32 = 0;
     let mut c: usize = 0;
     while c < cl.len() {
-        let w = if c + 1 == cl.len() { total - used } else { (cl[c] as i64 * total as i64 / sum) as i32 };
+        let raw = if c + 1 == cl.len() { safe_total - used } else { (cl[c] as i64 * safe_total as i64 / sum) as i32 };
+        let w = util::max_i(raw, 1);
         out.push(w);
         used += w;
         c += 1;
@@ -90,19 +116,24 @@ fn distribute(nat: &Vec<i32>, total: i32) -> Vec<i32> {
     out
 }
 
-fn row_h(t: &Tbl, cells: &Vec<Vec<u8>>, font: u8) -> i32 {
+fn row_h(l: &L, t: &Tbl, cells: &Vec<Vec<u8>>, font: u8) -> i32 {
     let mut lines: i32 = 1;
     let mut c: usize = 0;
     while c < t.widths.len() {
-        let n = metrics::wrap(cells[c].as_slice(), font, t.fs, t.widths[c] - 2 * t.pad).len() as i32;
+        let cw = util::max_i(t.widths[c] - 2 * t.pad, 100);
+        let n = metrics::wrap_checked_opt(cells[c].as_slice(), font, t.fs, cw, layout::font_widths(l, font)).0.len() as i32;
         lines = util::max_i(lines, n);
         c += 1;
     }
     lines * t.lh + 2 * t.pad
 }
 
-fn draw_cell(l: &mut L, t: &Tbl, s: &[u8], x: i32, y: i32, w: i32, font: u8, color: u32, right: bool) {
-    let lines = metrics::wrap(s, font, t.fs, w - 2 * t.pad);
+fn draw_cell(l: &mut L, t: &Tbl, s: &[u8], x: i32, y: i32, w: i32, font: u8, color: u32, right: bool, line: u32) {
+    let cw = util::max_i(w - 2 * t.pad, 100);
+    let (lines, truncated) = metrics::wrap_checked_opt(s, font, t.fs, cw, layout::font_widths(l, font));
+    if truncated {
+        layout::warn_wrap(l, line);
+    }
     let mut k: i32 = 0;
     for &(a, b) in lines.iter() {
         let base = y + t.pad + k * t.lh + layout::base_off(t.lh, t.fs);
@@ -116,11 +147,10 @@ fn draw_cell(l: &mut L, t: &Tbl, s: &[u8], x: i32, y: i32, w: i32, font: u8, col
     }
 }
 
-/// Draws one row at l.y and advances. Returns nothing; records an element.
 fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, line: u32) {
     let th = l.th;
     let font = if header { metrics::BOLD } else { metrics::REG };
-    let h = row_h(t, cells, font);
+    let h = row_h(l, t, cells, font);
     let (x0, y, cw) = (l.x0, l.y, l.cw);
     let fill = if header { th.accent } else if alt { th.card } else { layout::cur_bg(l) };
     if header || alt {
@@ -130,7 +160,7 @@ fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, l
     let mut x = x0;
     let mut c: usize = 0;
     while c < t.widths.len() {
-        draw_cell(l, t, cells[c].as_slice(), x, y, t.widths[c], font, color, t.numeric[c]);
+        draw_cell(l, t, cells[c].as_slice(), x, y, t.widths[c], font, color, t.numeric[c], line);
         x += t.widths[c];
         c += 1;
     }
@@ -140,15 +170,131 @@ fn draw_row(l: &mut L, t: &Tbl, cells: &Vec<Vec<u8>>, header: bool, alt: bool, l
     l.y = y + h;
 }
 
-fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>) {
+fn parse_money(s: &[u8]) -> Option<(i64, u8, bool)> {
+    let mut cur: u8 = 0;
+    let mut neg = false;
+    let mut clean: Vec<u8> = Vec::new();
+    let mut has_dec = false;
+    for &c in s.iter() {
+        let is_cur = c == b'$' || c == 0x80 || c == 0xA3;
+        let is_neg = c == b'-' || c == 0x96;
+        if c == b' ' || c == b',' {
+            continue;
+        } else if is_cur && clean.len() == 0 && cur == 0 {
+            cur = c;
+        } else if is_neg && clean.len() == 0 && !neg {
+            neg = true;
+        } else if is_d(c) {
+            clean.push(c);
+        } else if c == b'.' && !has_dec {
+            has_dec = true;
+            clean.push(c);
+        } else {
+            return None;
+        }
+    }
+    let v = util::parse_dec(clean.as_slice(), 2)?;
+    Some((if neg { 0 - v } else { v }, cur, has_dec))
+}
+
+fn format_money(cents: i64, cur: u8, has_dec: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut a = cents;
+    if a < 0 { out.push(b'-'); a = 0 - a; }
+    if cur != 0 { out.push(cur); }
+    let mut whole: Vec<u8> = Vec::new();
+    util::push_uint(&mut whole, (a / 100) as u64);
+    let n = whole.len();
+    let mut i: usize = 0;
+    while i < n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(b','); }
+        out.push(whole[i]);
+        i += 1;
+    }
+    if has_dec {
+        let frac = (a % 100) as u64;
+        out.push(b'.');
+        out.push(b'0' + (frac / 10) as u8);
+        out.push(b'0' + (frac % 10) as u8);
+    }
+    out
+}
+
+fn draw_summary_row(l: &mut L, t: &Tbl, label: &[u8], amt: &[u8], is_total: bool, line: u32) {
+    let th = l.th;
+    let fs = if is_total { t.fs + 100 } else { t.fs };
+    let lh = fs * 135 / 100;
+    let h = lh + 2 * t.pad;
+    layout::need(l, h);
+    let (x0, y, cw) = (l.x0, l.y, l.cw);
+    let (fill, fg, rule_c) = if is_total {
+        match theme::tone_colors(th, b"accent") {
+            Some(c) => c,
+            None => (th.card, th.fg, th.accent),
+        }
+    } else {
+        (layout::cur_bg(l), th.fg, th.border)
+    };
+    if is_total {
+        layout::emit(l, model::rect(x0, y, cw, h, fill, model::NONE));
+        layout::emit(l, model::line(x0, y, cw, 0, rule_c, 125));
+    }
+    let last_w = if t.widths.len() > 0 { t.widths[t.widths.len() - 1] } else { cw / 3 };
+    let amt_w = util::max_i(last_w, layout::text_w_l(l, amt, metrics::BOLD, fs, 0) + 2 * t.pad);
+    let base = y + t.pad + layout::base_off(lh, fs);
+    let lab_c = if is_total { fg } else { th.muted };
+    let lab_f = if is_total { metrics::BOLD } else { metrics::REG };
+    let mut lop = model::text(x0 + cw - amt_w - t.pad, base, lab_f, fs, lab_c, label);
+    lop.align = model::AL_RIGHT;
+    layout::emit(l, lop);
+    let mut aop = model::text(x0 + cw - t.pad, base, metrics::BOLD, fs, fg, amt);
+    aop.align = model::AL_RIGHT;
+    layout::emit(l, aop);
+    layout::emit(l, model::line(x0, y + h, cw, 0, if is_total { rule_c } else { th.border }, if is_total { 100 } else { 50 }));
+    layout::add_elem(l, line, model::K_ROW, x0, y, cw, h, fg, fill, fs);
+    l.y = y + h;
+}
+
+fn summary_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, mut k: usize, sum: i64, cur: u8, has_dec: bool) -> usize {
+    while k < cmds.len() {
+        let kw = cmds[k].kw.as_slice();
+        if kw != b"subtotal" && kw != b"total" { break; }
+        let is_total = kw == b"total";
+        let a0 = cmds[k].arg(0);
+        if a0 == b"auto" {
+            let lab: &[u8] = if cmds[k].arg(1).len() > 0 { cmds[k].arg(1) } else if is_total { &b"Total"[..] } else { &b"Subtotal"[..] };
+            let amt = format_money(sum, cur, has_dec);
+            draw_summary_row(l, t, lab, amt.as_slice(), is_total, cmds[k].line);
+        } else {
+            let parts = util::split_cells(a0);
+            let lab = if parts.len() > 0 { parts[0].as_slice() } else { b"" };
+            let amt = if parts.len() > 1 { parts[1].as_slice() } else { b"" };
+            draw_summary_row(l, t, lab, amt, is_total, cmds[k].line);
+        }
+        k += 1;
+    }
+    k
+}
+
+fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec<Vec<u8>>) -> (i64, u8, bool) {
     let ncol = t.widths.len();
+    let mut sum: i64 = 0;
+    let mut cur: u8 = 0;
+    let mut has_dec = false;
     let mut k = i + 1;
     while k < j {
         let cells = cells_of(&cmds[k], ncol);
         if cells.len() > ncol {
             layout::syntax(l, cmds[k].line, b"row has more cells than the table header");
         }
-        let h = row_h(t, &cells, metrics::REG);
+        if ncol > 0 {
+            if let Some((v, c, d)) = parse_money(cells[ncol - 1].as_slice()) {
+                sum += v;
+                if c != 0 { cur = c; }
+                if d { has_dec = true; }
+            }
+        }
+        let h = row_h(l, t, &cells, metrics::REG);
         if !l.deck && !l.in_cols && l.y + h > layout::bottom(l) && l.y > layout::page_top(l) {
             layout::new_page(l, false);
             draw_row(l, t, head, true, false, cmds[i].line);
@@ -156,12 +302,14 @@ fn body_rows(l: &mut L, t: &Tbl, cmds: &Vec<Cmd>, i: usize, j: usize, head: &Vec
         draw_row(l, t, &cells, false, (k - i) % 2 == 0, cmds[k].line);
         k += 1;
     }
+    (sum, cur, has_dec)
 }
 
 pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     let j = layout::run_end(cmds, i + 1, b"row");
-    let head = util::split_cells(cmds[i].arg(0));
-    let ncol = if head.len() == 0 { 1 } else { head.len() };
+    let raw_head = util::split_cells(cmds[i].arg(0));
+    let ncol = if raw_head.len() == 0 { 1 } else { raw_head.len() };
+    let (head_full, forced) = header_cells(&cmds[i], ncol);
     let fs = sz(l, 950, 1300);
     let pad = sz(l, 600, 800);
     let mut t = Tbl { widths: Vec::new(), numeric: Vec::new(), fs: fs, lh: fs * 135 / 100, pad: pad };
@@ -169,14 +317,14 @@ pub fn table(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     if l.y > layout::page_top(l) && !(l.in_cols && l.y == l.col_top) {
         l.y += sz(l, 600, 800);
     }
-    let nat = measure(cmds, i, j, ncol, fs, pad, &mut t);
+    let nat = measure(l, cmds, i, j, &head_full, &forced, fs, pad, &mut t);
     t.widths = distribute(&nat, l.cw);
-    let head_full = cells_of(&cmds[i], ncol);
-    let first_h = row_h(&t, &head_full, metrics::BOLD) + if j > i + 1 { row_h(&t, &cells_of(&cmds[i + 1], ncol), metrics::REG) } else { 0 };
+    let first_h = row_h(l, &t, &head_full, metrics::BOLD) + if j > i + 1 { row_h(l, &t, &cells_of(&cmds[i + 1], ncol), metrics::REG) } else { 0 };
     layout::need(l, first_h);
     layout::mark_col(l);
     draw_row(l, &t, &head_full, true, false, cmds[i].line);
-    body_rows(l, &t, cmds, i, j, &head_full);
+    let (sum, cur, has_dec) = body_rows(l, &t, cmds, i, j, &head_full);
+    let end = summary_rows(l, &t, cmds, j, sum, cur, has_dec);
     l.y += sz(l, 1400, 1600);
-    j
+    end
 }

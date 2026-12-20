@@ -104,6 +104,8 @@ pub const K_ROW: u8 = 10;
 pub const K_CALLOUT: u8 = 11;
 pub const K_DIVIDER: u8 = 12;
 pub const K_BOX: u8 = 13;
+pub const K_BADGE: u8 = 14;
+pub const K_KV: u8 = 15;
 
 pub fn kind_name(k: u8) -> &'static [u8] {
     if k == K_KICKER { return b"kicker"; }
@@ -118,6 +120,8 @@ pub fn kind_name(k: u8) -> &'static [u8] {
     if k == K_ROW { return b"row"; }
     if k == K_CALLOUT { return b"callout"; }
     if k == K_DIVIDER { return b"divider"; }
+    if k == K_BADGE { return b"badge"; }
+    if k == K_KV { return b"kv"; }
     b"box"
 }
 
@@ -143,6 +147,7 @@ pub const I_OVERLAP: u8 = 2;
 pub const I_MARGIN: u8 = 3;
 pub const I_CONTRAST: u8 = 4;
 pub const I_ORPHAN: u8 = 5;
+pub const I_WRAP_TRUNCATED: u8 = 6;
 
 pub struct Issue {
     pub err: bool,
@@ -167,5 +172,6 @@ pub fn issue_name(k: u8) -> &'static [u8] {
     if k == I_OVERLAP { return b"overlap"; }
     if k == I_MARGIN { return b"margin"; }
     if k == I_CONTRAST { return b"contrast"; }
+    if k == I_WRAP_TRUNCATED { return b"wrap_truncated"; }
     b"orphan"
 }

@@ -8,6 +8,8 @@ use crate::parser::Cmd;
 use crate::table;
 use crate::theme;
 use crate::theme::Theme;
+use crate::ttf;
+use crate::ttf::TtfFont;
 use crate::util;
 
 pub struct L {
@@ -31,6 +33,9 @@ pub struct L {
     pub col_max: i32,
     pub header: Vec<Vec<u8>>,
     pub footer: Vec<Vec<u8>>,
+    pub cur_line: u32,
+    pub font_reg: Option<TtfFont>,
+    pub font_bold: Option<TtfFont>,
 }
 
 pub fn new_state() -> L {
@@ -38,7 +43,8 @@ pub fn new_state() -> L {
         deck: false, pw: 59500, ph: 84200, m: 5400, margin_set: false, th: theme::light(),
         pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
-        col_top: 0, col_max: 0, header: Vec::new(), footer: Vec::new(),
+        col_top: 0, col_max: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
+        font_reg: None, font_bold: None,
     }
 }
 
@@ -79,13 +85,13 @@ pub fn new_page(l: &mut L, cover: bool) {
     l.pages.push(pg);
     l.y = top;
     l.x0 = l.m;
-    l.cw = l.pw - 2 * l.m;
+    l.cw = util::max_i(l.pw - 2 * l.m, 1000);
     l.in_cols = false;
     if cover {
         let bar = sz(l, 1200, 1600);
         emit(l, model::rect(0, 0, bar, l.ph, l.th.accent, model::NONE));
         l.x0 = l.m + bar;
-        l.cw = l.pw - 2 * l.m - bar;
+        l.cw = util::max_i(l.pw - 2 * l.m - bar, 1000);
     } else if l.deck {
         emit(l, model::rect(0, 0, l.pw, 400, l.th.accent, model::NONE));
     }
@@ -128,9 +134,38 @@ pub fn base_off(lh: i32, size: i32) -> i32 {
     (lh + size * 70 / 100) / 2
 }
 
+pub fn warn_wrap(l: &mut L, line: u32) {
+    let page = cur_page(l) + 1;
+    l.issues.push(model::issue(
+        false,
+        model::I_WRAP_TRUNCATED,
+        page,
+        line,
+        2001,
+        b"text exceeded 2001 wrapped lines and was truncated",
+    ));
+}
+
+pub fn font_widths<'a>(l: &'a L, font: u8) -> Option<&'a [u16; 224]> {
+    if font == metrics::REG {
+        if let Some(ref f) = l.font_reg { return Some(&f.widths); }
+    } else if font == metrics::BOLD {
+        if let Some(ref f) = l.font_bold { return Some(&f.widths); }
+        if let Some(ref f) = l.font_reg { return Some(&f.widths); }
+    }
+    None
+}
+
+pub fn text_w_l(l: &L, s: &[u8], font: u8, size: i32, tc: i32) -> i32 {
+    metrics::text_w_opt(s, font, size, tc, font_widths(l, font))
+}
+
 /// Emit wrapped lines at (x, y); returns (height, widest line).
 pub fn draw_lines(l: &mut L, s: &[u8], x: i32, y: i32, maxw: i32, font: u8, size: i32, lh: i32, color: u32) -> (i32, i32) {
-    let lines = metrics::wrap(s, font, size, maxw);
+    let (lines, truncated) = metrics::wrap_checked_opt(s, font, size, maxw, font_widths(l, font));
+    if truncated {
+        warn_wrap(l, l.cur_line);
+    }
     let mut k: i32 = 0;
     for &(a, b) in lines.iter() {
         if b > a {
@@ -138,11 +173,12 @@ pub fn draw_lines(l: &mut L, s: &[u8], x: i32, y: i32, maxw: i32, font: u8, size
         }
         k += 1;
     }
-    (k * lh, metrics::max_line_w(s, &lines, font, size))
+    let mw = metrics::max_line_w_opt(s, &lines, font, size, font_widths(l, font));
+    (k * lh, mw)
 }
 
-pub fn lines_h(s: &[u8], font: u8, size: i32, lh: i32, maxw: i32) -> i32 {
-    metrics::wrap(s, font, size, maxw).len() as i32 * lh
+pub fn lines_h_l(l: &L, s: &[u8], font: u8, size: i32, lh: i32, maxw: i32) -> i32 {
+    metrics::wrap_checked_opt(s, font, size, maxw, font_widths(l, font)).0.len() as i32 * lh
 }
 
 pub struct Style {
@@ -206,7 +242,7 @@ pub fn text_elem(l: &mut L, c: &Cmd, kind: u8) {
     if l.y > page_top(l) && !(l.in_cols && l.y == l.col_top) {
         l.y += st.before;
     }
-    let h = lines_h(s, st.font, st.size, st.lh, l.cw - indent);
+    let h = lines_h_l(l, s, st.font, st.size, st.lh, l.cw - indent);
     need(l, h + st.keep);
     mark_col(l);
     let x = l.x0 + indent;
@@ -232,7 +268,7 @@ fn draw_text_style(l: &mut L, s: &[u8], x: i32, y: i32, maxw: i32, st: &Style) -
     let mut op = model::text(x, y + base_off(st.lh, st.size), st.font, st.size, st.color, s);
     op.tc = st.tc;
     emit(l, op);
-    (st.lh, metrics::text_w(s, st.font, st.size, st.tc))
+    (st.lh, text_w_l(l, s, st.font, st.size, st.tc))
 }
 
 fn set_color(l: &mut L, c: &Cmd) {
@@ -295,6 +331,45 @@ fn set_margin(l: &mut L, c: &Cmd) {
     }
 }
 
+pub fn apply_embed_font(l: &mut L, spec: &[u8], bold_spec: &[u8]) -> bool {
+    if spec == b"sans" {
+        match ttf::load_sans_pair() {
+            Some((r, b)) => {
+                l.font_reg = Some(r);
+                l.font_bold = b;
+                return true;
+            }
+            None => return false,
+        }
+    }
+    match ttf::load(spec, b"FolioSans") {
+        Some(r) => {
+            if bold_spec.len() > 0 {
+                match ttf::load(bold_spec, b"FolioSans-Bold") {
+                    Some(b) => { l.font_reg = Some(r); l.font_bold = Some(b); true }
+                    None => false,
+                }
+            } else {
+                l.font_reg = Some(r);
+                l.font_bold = None;
+                true
+            }
+        }
+        None => false,
+    }
+}
+
+fn set_font(l: &mut L, c: &Cmd) {
+    let spec = c.arg(0);
+    if spec.len() == 0 {
+        syntax(l, c.line, b"font needs 'sans' or a .ttf file path");
+        return;
+    }
+    if !apply_embed_font(l, spec, c.arg(1)) {
+        syntax(l, c.line, b"cannot load TrueType font file");
+    }
+}
+
 fn set_band(l: &mut L, c: &Cmd) {
     let mut v: Vec<Vec<u8>> = Vec::new();
     v.push(util::to_vec(c.arg(0)));
@@ -311,6 +386,8 @@ fn setting(l: &mut L, c: &Cmd) -> bool {
         set_theme(l, c);
     } else if k == b"margin" {
         set_margin(l, c);
+    } else if k == b"font" {
+        set_font(l, c);
     } else if k == b"header" || k == b"footer" {
         set_band(l, c);
     } else if k == b"page" || k == b"slide" {
@@ -335,16 +412,25 @@ fn columns(l: &mut L, c: &Cmd) {
     let k = c.kw.as_slice();
     ensure_page(l);
     if k == b"columns" {
+        if l.in_cols {
+            syntax(l, c.line, b"nested `columns` is not allowed; close with `endcolumns` first");
+            return;
+        }
         let n = match util::parse_dec(c.arg(0), 0) { Some(v) if v >= 2 && v <= 4 => v as i32, _ => 2 };
         let full = l.cw;
         let g = sz(l, 2400, 3200);
+        let next_cw = (full - g * (n - 1)) / n;
+        if next_cw < 1000 {
+            syntax(l, c.line, b"columns width is too narrow for this page/margin");
+            return;
+        }
         l.in_cols = true;
         l.ncols = n;
         l.col_idx = 0;
         l.col_used = false;
         l.col_top = l.y;
         l.col_max = l.y;
-        l.cw = (full - g * (n - 1)) / n;
+        l.cw = next_cw;
         return;
     }
     if !l.in_cols {
@@ -381,16 +467,24 @@ fn element(l: &mut L, c: &Cmd) {
     else if k == b"divider" { blocks::divider(l, c); }
     else if k == b"spacer" { blocks::spacer(l, c); }
     else if k == b"row" { syntax(l, c.line, b"`row` must follow a `table` line"); }
+    else if k == b"subtotal" || k == b"total" { syntax(l, c.line, b"`subtotal`/`total` must follow a `table`"); }
 }
 
 fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     let c = &cmds[i];
+    l.cur_line = c.line;
     let k = c.kw.as_slice();
     if setting(l, c) {
         return i + 1;
     }
     if k == b"kpi" {
         return blocks::kpi_row(l, cmds, i);
+    }
+    if k == b"badge" {
+        return blocks::badge_row(l, cmds, i);
+    }
+    if k == b"kv" {
+        return blocks::kv_block(l, cmds, i);
     }
     if k == b"bar" {
         return blocks::bar_chart(l, cmds, i);
@@ -402,9 +496,12 @@ fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     i + 1
 }
 
-pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>) -> L {
+pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8]) -> L {
     let mut l = new_state();
     l.issues = parse_errs;
+    if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
+        syntax(&mut l, 0, b"cannot load --embed-font TrueType file");
+    }
     let mut i: usize = 0;
     while i < cmds.len() {
         i = step(&mut l, cmds, i);

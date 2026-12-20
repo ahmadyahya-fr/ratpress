@@ -17,6 +17,8 @@ mod layout;
 mod blocks;
 mod table;
 mod lint;
+mod json;
+mod ttf;
 mod pdf;
 mod spec;
 mod clock;
@@ -24,6 +26,8 @@ mod clock;
 use crate::layout::L;
 use crate::model::Issue;
 use crate::util::push;
+
+const EINTR: isize = -4;
 
 fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     let mut p = util::to_vec(path);
@@ -34,15 +38,23 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     }
     let mut data: Vec<u8> = Vec::new();
     let mut buf: [u8; 16384] = [0; 16384];
+    let mut ok = true;
     loop {
         let n = os::read_chunk(fd as u32, &mut buf);
-        if n <= 0 {
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            if n == EINTR {
+                continue;
+            }
+            ok = false;
             break;
         }
         data.extend_from_slice(&buf[..n as usize]);
     }
     os::close_fd(fd as u32);
-    Some(data)
+    if ok { Some(data) } else { None }
 }
 
 fn write_file(path: &[u8], data: &[u8]) -> bool {
@@ -53,8 +65,8 @@ fn write_file(path: &[u8], data: &[u8]) -> bool {
         return false;
     }
     let ok = os::write_all(fd as u32, data);
-    os::close_fd(fd as u32);
-    ok
+    let closed = os::close_fd(fd as u32) == 0;
+    ok && closed
 }
 
 fn json_issue(out: &mut Vec<u8>, is: &Issue) {
@@ -143,12 +155,26 @@ fn fail(msg: &[u8]) -> u8 {
     2
 }
 
+fn expand_data(src: &[u8], data_path: &[u8], errs: &mut Vec<Issue>) -> Result<Vec<u8>, &'static [u8]> {
+    if data_path.len() == 0 {
+        return Ok(util::to_vec(src));
+    }
+    let raw = match read_file(data_path) {
+        Some(b) => b,
+        None => return Err(b"cannot read --data JSON file"),
+    };
+    let val = match json::parse(raw.as_slice()) {
+        Some(v) => v,
+        None => return Err(b"invalid JSON in --data file"),
+    };
+    Ok(json::expand(src, &val, errs))
+}
+
 /// Parse, lay out and lint. Issues end up in l.issues.
-fn build(src: &[u8]) -> L {
+fn build(src: &[u8], embed_font: &[u8], mut errs: Vec<Issue>) -> L {
     let mut cmds: Vec<parser::Cmd> = Vec::new();
-    let mut errs: Vec<Issue> = Vec::new();
     parser::parse(src, &mut cmds, &mut errs);
-    let mut l = layout::run(&cmds, errs);
+    let mut l = layout::run(&cmds, errs, embed_font);
     let mut issues: Vec<Issue> = Vec::new();
     core::mem::swap(&mut issues, &mut l.issues);
     lint::lint(&l, &mut issues);
@@ -156,12 +182,17 @@ fn build(src: &[u8]) -> L {
     l
 }
 
-fn cmd_check(path: &[u8], t0: u64) -> u8 {
-    let src = match read_file(path) {
+fn cmd_check(path: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
+    let raw_src = match read_file(path) {
         Some(s) => s,
         None => return fail(b"cannot read input file"),
     };
-    let l = build(src.as_slice());
+    let mut tpl_errs: Vec<Issue> = Vec::new();
+    let src = match expand_data(raw_src.as_slice(), data_path, &mut tpl_errs) {
+        Ok(s) => s,
+        Err(msg) => return fail(msg),
+    };
+    let l = build(src.as_slice(), embed_font, tpl_errs);
     let nerr = count_errors(&l.issues);
     let mut out: Vec<u8> = Vec::new();
     json_head(&mut out, &l, nerr);
@@ -170,12 +201,17 @@ fn cmd_check(path: &[u8], t0: u64) -> u8 {
     if nerr == 0 { 0 } else { 1 }
 }
 
-fn cmd_render(path: &[u8], dest: &[u8], t0: u64) -> u8 {
-    let src = match read_file(path) {
+fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], t0: u64) -> u8 {
+    let raw_src = match read_file(path) {
         Some(s) => s,
         None => return fail(b"cannot read input file"),
     };
-    let l = build(src.as_slice());
+    let mut tpl_errs: Vec<Issue> = Vec::new();
+    let src = match expand_data(raw_src.as_slice(), data_path, &mut tpl_errs) {
+        Ok(s) => s,
+        Err(msg) => return fail(msg),
+    };
+    let l = build(src.as_slice(), embed_font, tpl_errs);
     let bytes = pdf::write(&l);
     if !write_file(dest, bytes.as_slice()) {
         return fail(b"cannot write output file");
@@ -193,8 +229,35 @@ fn cmd_render(path: &[u8], dest: &[u8], t0: u64) -> u8 {
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  folio spec\n  folio check <input.folio>\n  folio render <input.folio> <output.pdf>\n");
+    os::write_stderr(b"usage:\n  folio spec\n  folio check <in.folio> [--data <data.json>] [--embed-font <path|sans>]\n  folio render <in.folio> [--data <data.json>] [--embed-font <path|sans>] <out.pdf>\n");
     2
+}
+
+struct CliArgs {
+    pos: Vec<Vec<u8>>,
+    data_path: Vec<u8>,
+    embed_font: Vec<u8>,
+}
+
+fn parse_cli(argc: usize) -> Option<CliArgs> {
+    let mut res = CliArgs { pos: Vec::new(), data_path: Vec::new(), embed_font: Vec::new() };
+    let mut i: usize = 2;
+    while i < argc {
+        let a = os::argv_get(i);
+        if a == b"--embed-font" {
+            if i + 1 >= argc { return None; }
+            res.embed_font = util::to_vec(os::argv_get(i + 1));
+            i += 2;
+        } else if a == b"--data" {
+            if i + 1 >= argc { return None; }
+            res.data_path = util::to_vec(os::argv_get(i + 1));
+            i += 2;
+        } else {
+            res.pos.push(util::to_vec(a));
+            i += 1;
+        }
+    }
+    Some(res)
 }
 
 fn main() -> u8 {
@@ -208,11 +271,15 @@ fn main() -> u8 {
         os::write_stdout(spec::spec_text().as_slice());
         return 0;
     }
-    if cmd == b"check" && argc >= 3 {
-        return cmd_check(os::argv_get(2), t0);
+    let args = match parse_cli(argc) {
+        Some(a) => a,
+        None => return usage(),
+    };
+    if cmd == b"check" && args.pos.len() >= 1 {
+        return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), t0);
     }
-    if cmd == b"render" && argc >= 4 {
-        return cmd_render(os::argv_get(2), os::argv_get(3), t0);
+    if cmd == b"render" && args.pos.len() >= 2 {
+        return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), t0);
     }
     usage()
 }

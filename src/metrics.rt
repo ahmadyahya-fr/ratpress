@@ -67,22 +67,37 @@ pub fn glyph_width(c: u8, font: u8) -> u32 {
     high_width(c, bold)
 }
 
-pub fn text_units(s: &[u8], font: u8) -> i64 {
+pub fn glyph_w_opt(c: u8, font: u8, custom: Option<&[u16; 224]>) -> u32 {
+    if let Some(w) = custom {
+        return if c >= 32 { w[(c - 32) as usize] as u32 } else { 0 };
+    }
+    glyph_width(c, font)
+}
+
+pub fn text_units_opt(s: &[u8], font: u8, custom: Option<&[u16; 224]>) -> i64 {
     let mut sum: i64 = 0;
     for &c in s.iter() {
-        sum += glyph_width(c, font) as i64;
+        sum += glyph_w_opt(c, font, custom) as i64;
     }
     sum
 }
 
+pub fn text_units(s: &[u8], font: u8) -> i64 {
+    text_units_opt(s, font, None)
+}
+
 /// Width in centi-points for a font size in centi-points, plus char spacing.
-pub fn text_w(s: &[u8], font: u8, size: i32, tc: i32) -> i32 {
-    let w = text_units(s, font) * size as i64 / 1000 + tc as i64 * s.len() as i64;
+pub fn text_w_opt(s: &[u8], font: u8, size: i32, tc: i32, custom: Option<&[u16; 224]>) -> i32 {
+    let w = text_units_opt(s, font, custom) * size as i64 / 1000 + tc as i64 * s.len() as i64;
     w as i32
 }
 
-fn fits(s: &[u8], font: u8, size: i32, maxw: i32) -> bool {
-    text_units(s, font) * (size as i64) <= (maxw as i64) * 1000
+pub fn text_w(s: &[u8], font: u8, size: i32, tc: i32) -> i32 {
+    text_w_opt(s, font, size, tc, None)
+}
+
+fn fits_opt(s: &[u8], font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> bool {
+    text_units_opt(s, font, custom) * (size as i64) <= (maxw as i64) * 1000
 }
 
 fn word_end(s: &[u8], i: usize) -> usize {
@@ -102,16 +117,16 @@ fn skip_spaces(s: &[u8], i: usize) -> usize {
 }
 
 /// Break an over-long word at the last character that still fits.
-fn char_break(s: &[u8], a: usize, font: u8, size: i32, maxw: i32) -> usize {
+fn char_break(s: &[u8], a: usize, font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> usize {
     let mut m = a + 1;
-    while m < s.len() && fits(&s[a..m + 1], font, size, maxw) {
+    while m < s.len() && fits_opt(&s[a..m + 1], font, size, maxw, custom) {
         m += 1;
     }
     m
 }
 
 /// Returns (line_start, line_end, next_start).
-fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32) -> (usize, usize, usize) {
+fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> (usize, usize, usize) {
     let a = skip_spaces(s, start);
     let mut fit_end = a;
     let mut j = a;
@@ -123,11 +138,11 @@ fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32) -> (usize, 
             return (a, fit_end, j + 1);
         }
         let k = word_end(s, j);
-        if fits(&s[a..k], font, size, maxw) {
+        if fits_opt(&s[a..k], font, size, maxw, custom) {
             fit_end = k;
             j = skip_spaces(s, k);
         } else if fit_end == a {
-            let m = char_break(s, a, font, size, maxw);
+            let m = char_break(s, a, font, size, maxw, custom);
             return (a, m, m);
         } else {
             return (a, fit_end, j);
@@ -135,26 +150,40 @@ fn next_line(s: &[u8], start: usize, font: u8, size: i32, maxw: i32) -> (usize, 
     }
 }
 
-/// Greedy word wrap. Always returns at least one (possibly empty) line.
-pub fn wrap(s: &[u8], font: u8, size: i32, maxw: i32) -> Vec<(usize, usize)> {
+/// Greedy word wrap returning (lines, truncated). Always returns at least one line.
+pub fn wrap_checked_opt(s: &[u8], font: u8, size: i32, maxw: i32, custom: Option<&[u16; 224]>) -> (Vec<(usize, usize)>, bool) {
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut i: usize = 0;
+    let mut truncated = false;
+    let mw = if maxw < 100 { 100 } else { maxw };
     loop {
-        let (a, b, next) = next_line(s, i, font, size, maxw);
+        let (a, b, next) = next_line(s, i, font, size, mw, custom);
         out.push((a, b));
-        if next >= s.len() || out.len() > 2000 {
+        if next >= s.len() {
+            break;
+        }
+        if out.len() > 2000 {
+            truncated = true;
             break;
         }
         i = next;
     }
-    out
+    (out, truncated)
+}
+
+pub fn wrap_checked(s: &[u8], font: u8, size: i32, maxw: i32) -> (Vec<(usize, usize)>, bool) {
+    wrap_checked_opt(s, font, size, maxw, None)
+}
+
+pub fn wrap(s: &[u8], font: u8, size: i32, maxw: i32) -> Vec<(usize, usize)> {
+    wrap_checked_opt(s, font, size, maxw, None).0
 }
 
 /// Widest wrapped line, in centi-points.
-pub fn max_line_w(s: &[u8], lines: &Vec<(usize, usize)>, font: u8, size: i32) -> i32 {
+pub fn max_line_w_opt(s: &[u8], lines: &Vec<(usize, usize)>, font: u8, size: i32, custom: Option<&[u16; 224]>) -> i32 {
     let mut w: i32 = 0;
     for &(a, b) in lines.iter() {
-        let lw = text_w(&s[a..b], font, size, 0);
+        let lw = text_w_opt(&s[a..b], font, size, 0, custom);
         if lw > w {
             w = lw;
         }

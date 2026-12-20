@@ -118,6 +118,80 @@ done
 check "deck text extracts (fonts + escaping)" \
   "pdftotext $OUT/pitch_deck.pdf - | grep -q 'Northwind AI' && pdftotext $OUT/financial_report.pdf - | grep -q '€248.6M'"
 
+echo "== Stage 1: Codex hardening"
+cat > "$TMP/nested_cols.folio" <<'EOF'
+doc A4
+theme light
+columns 2
+p "Outer col 1"
+columns 2
+table "A|B"
+row "1|2"
+endcolumns
+EOF
+"$FOLIO" check "$TMP/nested_cols.folio" > "$TMP/nested_cols.json"; rc=$?
+check "nested columns: exit 1 (syntax error, no crash)" "[ $rc -eq 1 ]" "$(cat "$TMP/nested_cols.json")"
+check "nested columns: reports syntax error on line 5"   "[ "$(json_get $TMP/nested_cols.json 'any(e["type"]=="syntax" and e["line"]==5 for e in j["errors"])')" = True ]" "$(cat "$TMP/nested_cols.json")"
+
+python3 -c 'print("doc A4\ntheme light\np \"" + ("x\\n" * 2050) + "\"")' > "$TMP/wrap_trunc.folio"
+"$FOLIO" check "$TMP/wrap_trunc.folio" > "$TMP/wrap_trunc.json"; rc=$?
+check "wrap truncation: emits wrap_truncated warning"   "[ "$(json_get $TMP/wrap_trunc.json 'any(w["type"]=="wrap_truncated" for w in j["warnings"])')" = True ]" "$(cat "$TMP/wrap_trunc.json")"
+
+echo "== Stage 2: Visual upgrades (opt-in)"
+cat > "$TMP/v11_visual.folio" <<'EOF'
+doc A4
+theme light
+kicker "COMMERCIAL INVOICE"
+h1 "Atelier Solis"
+badge "UNPAID" danger
+badge "NET 30" neutral
+kv "Invoice No." "AS-2026-0418"
+kv "Issue Date" "Dec 20, 2026"
+kv "Due Date" "Jan 19, 2027"
+kpi "Subtotal HT" "€11,400" "Excl. VAT"
+kpi "VAT (20%)" "€2,280" "FR Standard"
+kpi "Total Due" "€13,680" "Due Jan 19" highlight
+kpi "Status" "UNPAID" "Net 30" danger
+table "Description|>Qty|>Unit Price|>Line Total"
+row "Brand Identity System|1|€6,000.00|€6,000.00"
+row "Web Design & Templates|1|€3,600.00|€3,600.00"
+row "Print Production Specs|1|€1,800.00|€1,800.00"
+subtotal auto "Subtotal (HT)"
+subtotal "VAT (20%)|€2,280.00"
+total "Total Due (TTC)|€13,680.00"
+EOF
+"$FOLIO" check "$TMP/v11_visual.folio" > "$TMP/v11_visual.json"; rc=$?
+check "v1.1 visual features: check exit 0, no errors/warnings"   "[ $rc -eq 0 ] && [ "$(json_get $TMP/v11_visual.json 'j["ok"] and not j["errors"] and not j["warnings"]')" = True ]" "$(cat "$TMP/v11_visual.json")"
+"$FOLIO" render "$TMP/v11_visual.folio" "$TMP/v11_base14.pdf" > "$TMP/v11_b14.json"; rc=$?
+check "v1.1 visual (Base-14): render exit 0, single page, <12KB"   "[ $rc -eq 0 ] && [ "$(stat -c %s $TMP/v11_base14.pdf)" -lt 12000 ]" "$(cat "$TMP/v11_b14.json")"
+check "v1.1 visual (Base-14): auto-sum Subtotal €11,400.00 extracted"   "pdftotext $TMP/v11_base14.pdf - | grep -q '€11,400.00' && pdftotext $TMP/v11_base14.pdf - | grep -q 'UNPAID'"
+
+"$FOLIO" render "$TMP/v11_visual.folio" --embed-font sans "$TMP/v11_embed.pdf" > "$TMP/v11_emb.json"; rc=$?
+check "v1.1 visual (embedded TTF): render exit 0" "[ $rc -eq 0 ]" "$(cat "$TMP/v11_emb.json")"
+check "v1.1 visual (embedded TTF): pdffonts confirms TrueType emb=yes"   "pdffonts $TMP/v11_embed.pdf | grep -q 'TrueType.*yes'" "$(pdffonts $TMP/v11_embed.pdf)"
+pdftoppm -png -r 150 "$TMP/v11_embed.pdf" "$TMP/v11_emb_page" 2> "$TMP/v11_emb_ppm.err"; rrc=$?
+check "v1.1 visual (embedded TTF): pdftoppm rasterizes cleanly"   "[ $rrc -eq 0 ] && [ ! -s $TMP/v11_emb_ppm.err ] && [ -f $TMP/v11_emb_page-1.png ]" "$(cat "$TMP/v11_emb_ppm.err")"
+check "v1.1 visual (embedded TTF): pdftotext extracts € and UNPAID"   "pdftotext $TMP/v11_embed.pdf - | grep -q '€13,680' && pdftotext $TMP/v11_embed.pdf - | grep -q 'UNPAID'"
+
+echo "== Stage 3: JSON template compilation (--data)"
+"$FOLIO" check "$EX/invoice_template.folio" --data "$EX/atelier_solis.json" > "$TMP/tpl_check.json"; rc=$?
+check "invoice_template + atelier_solis.json: check exit 0, clean"   "[ $rc -eq 0 ] && [ "$(json_get $TMP/tpl_check.json 'j["ok"] and not j["errors"] and not j["warnings"]')" = True ]" "$(cat "$TMP/tpl_check.json")"
+
+"$FOLIO" render "$EX/invoice_template.folio" --data "$EX/atelier_solis.json" "$TMP/atelier_b14.pdf" > "$TMP/tpl_b14.json"; rc=$?
+check "invoice_template (Base-14): render exit 0, 1 page"   "[ $rc -eq 0 ] && [ "$(json_get $TMP/tpl_b14.json 'j["pages"]')" = 1 ]" "$(cat "$TMP/tpl_b14.json")"
+check "invoice_template (Base-14): extracts Atelier Solis, €13,680.00, AS-2026-0418"   "pdftotext $TMP/atelier_b14.pdf - | grep -q 'Atelier Solis Studio' && pdftotext $TMP/atelier_b14.pdf - | grep -q '€13,680.00' && pdftotext $TMP/atelier_b14.pdf - | grep -q 'AS-2026-0418'"
+
+"$FOLIO" render "$EX/invoice_template.folio" --data "$EX/atelier_solis.json" --embed-font sans "$TMP/atelier_emb.pdf" > "$TMP/tpl_emb.json"; rc=$?
+check "invoice_template (embedded TTF): render exit 0, pdffonts emb=yes"   "[ $rc -eq 0 ] && pdffonts $TMP/atelier_emb.pdf | grep -q 'TrueType.*yes'" "$(cat "$TMP/tpl_emb.json")"
+
+echo '{"issuer":{"name":"Test"}}' > "$TMP/incomplete.json"
+"$FOLIO" check "$EX/invoice_template.folio" --data "$TMP/incomplete.json" > "$TMP/tpl_miss.json"; rc=$?
+check "template missing keys: exit 1 with syntax error"   "[ $rc -eq 1 ] && [ "$(json_get $TMP/tpl_miss.json 'any("missing template key" in e["message"] for e in j["errors"])')" = True ]" "$(cat "$TMP/tpl_miss.json")"
+
+echo '{bad json' > "$TMP/bad.json"
+"$FOLIO" check "$EX/invoice_template.folio" --data "$TMP/bad.json" > "$TMP/tpl_badj.json"; rc=$?
+check "invalid --data JSON: exit 2 with io error" "[ $rc -eq 2 ]" "$(cat "$TMP/tpl_badj.json")"
+
 echo "== binary"
 size=$(stat -c %s "$FOLIO")
 check "bin/folio size $((size / 1024)) KiB (< 8 MiB)" "[ $size -lt 8388608 ]"

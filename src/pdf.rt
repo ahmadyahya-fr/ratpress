@@ -5,6 +5,8 @@ use crate::layout::{sz, L};
 use crate::metrics;
 use crate::model;
 use crate::model::{Op, Page};
+use crate::ttf;
+use crate::ttf::TtfFont;
 use crate::util;
 use crate::util::push;
 
@@ -110,11 +112,21 @@ fn subst(s: &[u8], page: usize, pages: usize) -> Vec<u8> {
     util::replace(t.as_slice(), b"{page}", a.as_slice())
 }
 
-fn text_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
+fn font_text_w(l: &L, s: &[u8], font: u8, size: i32, tc: i32) -> i32 {
+    if font == metrics::REG {
+        if let Some(ref f) = l.font_reg { return ttf::text_w(f, s, size, tc); }
+    } else if font == metrics::BOLD {
+        if let Some(ref f) = l.font_bold { return ttf::text_w(f, s, size, tc); }
+        if let Some(ref f) = l.font_reg { return ttf::text_w(f, s, size, tc); }
+    }
+    metrics::text_w(s, font, size, tc)
+}
+
+fn text_op(out: &mut Vec<u8>, l: &L, pg: &Page, o: &Op, page: usize, pages: usize) {
     let s = if o.subst { subst(o.text.as_slice(), page, pages) } else { util::to_vec(o.text.as_slice()) };
     let mut x = o.x;
     if o.align == model::AL_RIGHT {
-        x -= metrics::text_w(s.as_slice(), o.font, o.size, o.tc);
+        x -= font_text_w(l, s.as_slice(), o.font, o.size, o.tc);
     }
     color(out, o.fill, b"rg");
     push(out, b"BT /F");
@@ -137,7 +149,7 @@ fn text_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
     push(out, b" ET\n");
 }
 
-fn draw_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
+fn draw_op(out: &mut Vec<u8>, l: &L, pg: &Page, o: &Op, page: usize, pages: usize) {
     if o.kind == model::OP_RECT {
         rect_op(out, pg, o);
     } else if o.kind == model::OP_LINE {
@@ -145,7 +157,7 @@ fn draw_op(out: &mut Vec<u8>, pg: &Page, o: &Op, page: usize, pages: usize) {
     } else if o.kind == model::OP_DOT {
         dot_op(out, pg, o);
     } else {
-        text_op(out, pg, o, page, pages);
+        text_op(out, l, pg, o, page, pages);
     }
 }
 
@@ -195,11 +207,11 @@ fn content(l: &L, idx: usize) -> Vec<u8> {
     num(&mut out, pg.h);
     push(&mut out, b"re f\n");
     for o in pg.ops.iter() {
-        draw_op(&mut out, pg, o, idx + 1, l.pages.len());
+        draw_op(&mut out, l, pg, o, idx + 1, l.pages.len());
     }
     let bands = band_ops(l, pg);
     for o in bands.iter() {
-        draw_op(&mut out, pg, o, idx + 1, l.pages.len());
+        draw_op(&mut out, l, pg, o, idx + 1, l.pages.len());
     }
     out
 }
@@ -217,7 +229,60 @@ fn font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, name: &[u8]) {
     push(out, b" /Encoding /WinAnsiEncoding >>\nendobj\n");
 }
 
-fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, npages: usize) {
+fn ttf_font_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, f: &TtfFont, desc_id: usize) {
+    obj_start(out, offs, id);
+    push(out, b"<< /Type /Font /Subtype /TrueType /BaseFont /");
+    push(out, f.name.as_slice());
+    push(out, b" /FirstChar 32 /LastChar 255 /Encoding /WinAnsiEncoding /FontDescriptor ");
+    util::push_uint(out, desc_id as u64);
+    push(out, b" 0 R /Widths [");
+    let mut i: usize = 0;
+    while i < 224 {
+        if i > 0 { out.push(b' '); }
+        util::push_uint(out, f.widths[i] as u64);
+        i += 1;
+    }
+    push(out, b"] >>\nendobj\n");
+}
+
+fn ttf_desc_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, desc_id: usize, f: &TtfFont) {
+    obj_start(out, offs, desc_id);
+    push(out, b"<< /Type /FontDescriptor /FontName /");
+    push(out, f.name.as_slice());
+    push(out, b" /Flags 32 /FontBBox [");
+    util::push_int(out, f.bbox[0] as i64); out.push(b' ');
+    util::push_int(out, f.bbox[1] as i64); out.push(b' ');
+    util::push_int(out, f.bbox[2] as i64); out.push(b' ');
+    util::push_int(out, f.bbox[3] as i64);
+    push(out, b"] /ItalicAngle 0 /Ascent ");
+    util::push_int(out, f.ascent as i64);
+    push(out, b" /Descent ");
+    util::push_int(out, f.descent as i64);
+    push(out, b" /CapHeight ");
+    util::push_int(out, f.ascent as i64);
+    push(out, b" /StemV 80 /FontFile2 ");
+    util::push_uint(out, (desc_id + 1) as u64);
+    push(out, b" 0 R >>\nendobj\n");
+    obj_start(out, offs, desc_id + 1);
+    push(out, b"<< /Length ");
+    util::push_uint(out, f.data.len() as u64);
+    push(out, b" /Length1 ");
+    util::push_uint(out, f.data.len() as u64);
+    push(out, b" >>\nstream\n");
+    push(out, f.data.as_slice());
+    push(out, b"\nendstream\nendobj\n");
+}
+
+fn first_page_id(l: &L) -> usize {
+    let mut id: usize = 7;
+    if l.font_reg.is_some() { id += 2; }
+    if l.font_bold.is_some() { id += 2; }
+    id
+}
+
+fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L) {
+    let npages = l.pages.len();
+    let fp = first_page_id(l);
     push(out, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
     obj_start(out, offs, 1);
     push(out, b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -227,29 +292,45 @@ fn header_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, npages: usize) {
     push(out, b" /Kids [");
     let mut i: usize = 0;
     while i < npages {
-        util::push_uint(out, (7 + 2 * i) as u64);
+        util::push_uint(out, (fp + 2 * i) as u64);
         push(out, b" 0 R ");
         i += 1;
     }
     push(out, b"] >>\nendobj\n");
-    font_obj(out, offs, 3, b"Helvetica");
-    font_obj(out, offs, 4, b"Helvetica-Bold");
+    let bold_desc: usize = if l.font_reg.is_some() { 9 } else { 7 };
+    match l.font_reg {
+        Some(ref f) => ttf_font_obj(out, offs, 3, f, 7),
+        None => font_obj(out, offs, 3, b"Helvetica"),
+    }
+    match l.font_bold {
+        Some(ref f) => ttf_font_obj(out, offs, 4, f, bold_desc),
+        None => match l.font_reg {
+            Some(ref f) => ttf_font_obj(out, offs, 4, f, 7),
+            None => font_obj(out, offs, 4, b"Helvetica-Bold"),
+        },
+    }
     font_obj(out, offs, 5, b"Courier");
     obj_start(out, offs, 6);
-    push(out, b"<< /Producer (folio v1 - pure Rattle) /Creator (folio) >>\nendobj\n");
+    push(out, b"<< /Producer (folio v1.1 - pure Rattle) /Creator (folio) >>\nendobj\n");
+    if let Some(ref f) = l.font_reg {
+        ttf_desc_objs(out, offs, 7, f);
+    }
+    if let Some(ref f) = l.font_bold {
+        ttf_desc_objs(out, offs, bold_desc, f);
+    }
 }
 
-fn page_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L, i: usize) {
+fn page_objs(out: &mut Vec<u8>, offs: &mut Vec<usize>, l: &L, i: usize, fp: usize) {
     let pg = &l.pages[i];
     let body = content(l, i);
-    obj_start(out, offs, 7 + 2 * i);
+    obj_start(out, offs, fp + 2 * i);
     push(out, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ");
     num(out, pg.w);
     num(out, pg.h);
     push(out, b"] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents ");
-    util::push_uint(out, (8 + 2 * i) as u64);
+    util::push_uint(out, (fp + 2 * i + 1) as u64);
     push(out, b" 0 R >>\nendobj\n");
-    obj_start(out, offs, 8 + 2 * i);
+    obj_start(out, offs, fp + 2 * i + 1);
     push(out, b"<< /Length ");
     util::push_uint(out, body.len() as u64);
     push(out, b" >>\nstream\n");
@@ -287,10 +368,11 @@ fn xref(out: &mut Vec<u8>, offs: &Vec<usize>) {
 pub fn write(l: &L) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut offs: Vec<usize> = Vec::new();
-    header_objs(&mut out, &mut offs, l.pages.len());
+    let fp = first_page_id(l);
+    header_objs(&mut out, &mut offs, l);
     let mut i: usize = 0;
     while i < l.pages.len() {
-        page_objs(&mut out, &mut offs, l, i);
+        page_objs(&mut out, &mut offs, l, i, fp);
         i += 1;
     }
     xref(&mut out, &offs);

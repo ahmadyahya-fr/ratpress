@@ -1,0 +1,46 @@
+doc A4
+theme light
+accent #14213D
+margin 44
+footer "{{issuer.name}} · {{issuer.legal}}" "Invoice {{invoice.number}} · Page {page}/{pages}"
+
+kicker "COMMERCIAL INVOICE"
+h1 "{{issuer.name}}"
+badge "{{invoice.status}}" {{invoice.status_tone}}
+badge "{{invoice.terms}}" neutral
+
+columns 2
+h3 "Bill To"
+kv "Client" "{{client.name}}"
+kv "Attention" "{{client.contact}}"
+kv "Address" "{{client.address}}"
+kv "VAT / SIRET" "{{client.tax_id}}"
+col
+h3 "Invoice Details"
+kv "Invoice No." "{{invoice.number}}"
+kv "Issue Date" "{{invoice.issue_date}}"
+kv "Due Date" "{{invoice.due_date}}"
+kv "PO Reference" "{{invoice.po_ref}}"
+endcolumns
+
+kpi "Subtotal (HT)" "{{totals.ht}}" "Excl. VAT"
+kpi "VAT ({{totals.vat_rate}})" "{{totals.vat}}" "Standard FR rate"
+kpi "Total Due (TTC)" "{{totals.ttc}}" "Due {{invoice.due_date}}" highlight
+kpi "Status" "{{invoice.status}}" "{{invoice.terms}}" {{invoice.status_tone}}
+
+h3 "Itemized Services"
+table "Description|>Qty|>Unit Price|>Line Total"
+{{#each items}}
+row "{{description}}|{{qty}}|{{unit_price}}|{{total}}"
+{{/each}}
+subtotal auto "Subtotal (HT)"
+subtotal "VAT ({{totals.vat_rate}})|{{totals.vat}}"
+total "Total Due (TTC)|{{totals.ttc}}"
+
+h3 "Payment Instructions"
+kv "Bank" "{{payment.bank}}"
+kv "IBAN" "{{payment.iban}}"
+kv "BIC / SWIFT" "{{payment.bic}}"
+kv "Transfer Ref." "{{payment.reference}}"
+
+callout "Payment Terms & Notes" "{{payment.note}}"

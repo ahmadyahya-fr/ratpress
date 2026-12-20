@@ -80,3 +80,28 @@ pub fn ratio_x100(a: u32, b: u32) -> i64 {
 pub fn on_color(bg: u32) -> u32 {
     if ratio_x100(0xFFFFFF, bg) >= ratio_x100(0x0F172A, bg) { 0xFFFFFF } else { 0x0F172A }
 }
+
+pub fn is_light(th: Theme) -> bool {
+    luminance(th.bg) > 500000
+}
+
+/// Semantic (bg, fg, border) triple with WCAG AA contrast on both light and dark themes.
+pub fn tone_colors(th: Theme, tone: &[u8]) -> Option<(u32, u32, u32)> {
+    let light = is_light(th);
+    if tone == b"accent" || tone == b"highlight" {
+        return Some(if light { (0xEFF6FF, 0x1E40AF, th.accent) } else { (0x172554, 0x93C5FD, th.accent) });
+    }
+    if tone == b"danger" {
+        return Some(if light { (0xFEF2F2, 0x991B1B, 0xDC2626) } else { (0x3B161A, 0xFCA5A5, 0xEF4444) });
+    }
+    if tone == b"success" {
+        return Some(if light { (0xF0FDF4, 0x166534, 0x16A34A) } else { (0x122D1E, 0x86EFAC, 0x22C55E) });
+    }
+    if tone == b"warn" {
+        return Some(if light { (0xFFFBEB, 0x92400E, 0xD97706) } else { (0x33240D, 0xFCD34D, 0xF59E0B) });
+    }
+    if tone == b"neutral" || tone.len() == 0 {
+        return Some((th.card, th.fg, th.border));
+    }
+    None
+}

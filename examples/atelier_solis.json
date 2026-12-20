@@ -1,0 +1,54 @@
+{
+  "issuer": {
+    "name": "Atelier Solis Studio",
+    "legal": "SAS · 24 Rue des Archives, 75004 Paris"
+  },
+  "client": {
+    "name": "Maison Verneuil SAS",
+    "contact": "Claire Moreau, Head of Brand",
+    "address": "18 Avenue Montaigne, 75008 Paris",
+    "tax_id": "FR42 891234567"
+  },
+  "invoice": {
+    "number": "AS-2026-0418",
+    "issue_date": "Dec 20, 2026",
+    "due_date": "Jan 19, 2027",
+    "terms": "NET 30",
+    "po_ref": "MV-PO-2026-119",
+    "status": "UNPAID",
+    "status_tone": "danger"
+  },
+  "totals": {
+    "ht": "€11,400.00",
+    "vat_rate": "20%",
+    "vat": "€2,280.00",
+    "ttc": "€13,680.00"
+  },
+  "items": [
+    {
+      "description": "Brand Identity System & Visual Guidelines",
+      "qty": "1",
+      "unit_price": "€6,000.00",
+      "total": "€6,000.00"
+    },
+    {
+      "description": "Responsive Web Design & Component Templates",
+      "qty": "1",
+      "unit_price": "€3,600.00",
+      "total": "€3,600.00"
+    },
+    {
+      "description": "Print Packaging & Production Specifications",
+      "qty": "1",
+      "unit_price": "€1,800.00",
+      "total": "€1,800.00"
+    }
+  ],
+  "payment": {
+    "bank": "Banque Populaire Rives de Paris",
+    "iban": "FR76 1020 7000 2404 0198 7654 321",
+    "bic": "CCBPFRPPMTG",
+    "reference": "AS-2026-0418",
+    "note": "Payment due within 30 days by SEPA wire transfer quoting reference AS-2026-0418. Late payment interest applies at 3x legal rate plus €40 statutory recovery indemnity (Art. L441-10 C. com.)."
+  }
+}

@@ -48,11 +48,12 @@ impl Cmd {
 }
 
 fn known(kw: &[u8]) -> bool {
-    let words: [&[u8]; 34] = [
+    let words: [&[u8]; 39] = [
         b"doc", b"deck", b"theme", b"bg", b"fg", b"accent", b"muted", b"card", b"border",
         b"margin", b"header", b"footer", b"page", b"slide", b"kicker", b"h1", b"h2", b"h3",
         b"p", b"bullet", b"kpi", b"bar", b"table", b"row", b"callout", b"columns", b"col",
         b"endcolumns", b"divider", b"spacer", b"box", b"text", b"title", b"subtitle",
+        b"badge", b"kv", b"subtotal", b"total", b"font",
     ];
     for w in words.iter() {
         if *w == kw {

@@ -1,0 +1,232 @@
+// Lean TrueType (.ttf) parser for opt-in PDF /FontFile2 embedding.
+use alloc::vec::Vec;
+use crate::util;
+
+const EINTR: isize = -4;
+
+pub struct TtfFont {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    pub upm: i32,
+    pub bbox: [i32; 4],
+    pub ascent: i32,
+    pub descent: i32,
+    pub widths: [u16; 224],
+}
+
+fn u16_be(b: &[u8], o: usize) -> u16 {
+    if o + 2 > b.len() { return 0; }
+    ((b[o] as u16) << 8) | (b[o + 1] as u16)
+}
+
+fn i16_be(b: &[u8], o: usize) -> i16 {
+    u16_be(b, o) as i16
+}
+
+fn u32_be(b: &[u8], o: usize) -> u32 {
+    if o + 4 > b.len() { return 0; }
+    ((b[o] as u32) << 24) | ((b[o + 1] as u32) << 16) | ((b[o + 2] as u32) << 8) | (b[o + 3] as u32)
+}
+
+fn find_table(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+    if data.len() < 12 { return None; }
+    let n = u16_be(data, 4) as usize;
+    let mut i: usize = 0;
+    while i < n {
+        let off = 12 + i * 16;
+        if off + 16 > data.len() { break; }
+        if data[off] == tag[0] && data[off + 1] == tag[1] && data[off + 2] == tag[2] && data[off + 3] == tag[3] {
+            let toff = u32_be(data, off + 8) as usize;
+            let tlen = u32_be(data, off + 12) as usize;
+            if toff <= data.len() && tlen <= data.len() - toff {
+                return Some((toff, tlen));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_cmap_fmt4(data: &[u8], cmap_off: usize, cmap_len: usize) -> Option<(usize, usize)> {
+    if cmap_len < 4 { return None; }
+    let cmap_end = cmap_off + cmap_len;
+    let nsub = u16_be(data, cmap_off + 2) as usize;
+    let mut fallback: Option<(usize, usize)> = None;
+    let mut i: usize = 0;
+    while i < nsub {
+        let rec = cmap_off + 4 + i * 8;
+        if rec + 8 > cmap_end { break; }
+        let pid = u16_be(data, rec);
+        let eid = u16_be(data, rec + 2);
+        let soff = u32_be(data, rec + 4) as usize;
+        if soff < cmap_len && cmap_len - soff >= 14 {
+            let sub = cmap_off + soff;
+            if u16_be(data, sub) == 4 {
+                let slen = u16_be(data, sub + 2) as usize;
+                if slen >= 16 && slen <= cmap_end - sub {
+                    let seg_x2 = u16_be(data, sub + 6) as usize;
+                    if seg_x2 >= 2 && (seg_x2 & 1) == 0 && 16 + seg_x2 * 4 <= slen {
+                        if pid == 3 && eid == 1 { return Some((sub, sub + slen)); }
+                        if pid == 0 && fallback.is_none() { fallback = Some((sub, sub + slen)); }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    fallback
+}
+
+fn cmap_lookup(data: &[u8], fmt4: usize, fmt4_end: usize, cp: u16) -> u16 {
+    let seg_count = (u16_be(data, fmt4 + 6) / 2) as usize;
+    let end_off = fmt4 + 14;
+    let start_off = end_off + seg_count * 2 + 2;
+    let delta_off = start_off + seg_count * 2;
+    let range_off = delta_off + seg_count * 2;
+    let mut i: usize = 0;
+    while i < seg_count {
+        let end_c = u16_be(data, end_off + i * 2);
+        if cp <= end_c {
+            let start_c = u16_be(data, start_off + i * 2);
+            if cp < start_c { return 0; }
+            let delta = i16_be(data, delta_off + i * 2) as i32;
+            let ro = u16_be(data, range_off + i * 2) as usize;
+            if ro == 0 {
+                return ((cp as i32 + delta) & 0xFFFF) as u16;
+            }
+            let addr = range_off + i * 2 + ro + (cp - start_c) as usize * 2;
+            if addr + 2 > fmt4_end { return 0; }
+            let g = u16_be(data, addr);
+            if g == 0 { return 0; }
+            return ((g as i32 + delta) & 0xFFFF) as u16;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn winansi_to_unicode(c: u8) -> u16 {
+    if c < 0x80 || c >= 0xA0 { return c as u16; }
+    if c == 0x80 { return 0x20AC; }
+    if c == 0x85 { return 0x2026; }
+    if c == 0x89 { return 0x2030; }
+    if c == 0x91 { return 0x2018; }
+    if c == 0x92 { return 0x2019; }
+    if c == 0x93 { return 0x201C; }
+    if c == 0x94 { return 0x201D; }
+    if c == 0x95 { return 0x2022; }
+    if c == 0x96 { return 0x2013; }
+    if c == 0x97 { return 0x2014; }
+    if c == 0x99 { return 0x2122; }
+    0x0020
+}
+
+fn read_advance(data: &[u8], hmtx_off: usize, n_hmetrics: usize, gid: u16) -> u16 {
+    if n_hmetrics == 0 { return 500; }
+    let idx = if (gid as usize) < n_hmetrics { gid as usize } else { n_hmetrics - 1 };
+    u16_be(data, hmtx_off + idx * 4)
+}
+
+fn read_bytes(path: &[u8]) -> Option<Vec<u8>> {
+    let mut p = util::to_vec(path);
+    p.push(0);
+    let fd = os::open_read_cstr(p.as_slice());
+    if fd < 0 { return None; }
+    let mut data: Vec<u8> = Vec::new();
+    let mut buf: [u8; 16384] = [0; 16384];
+    let mut ok = true;
+    loop {
+        let n = os::read_chunk(fd as u32, &mut buf);
+        if n == 0 { break; }
+        if n < 0 {
+            if n == EINTR { continue; }
+            ok = false;
+            break;
+        }
+        data.extend_from_slice(&buf[..n as usize]);
+    }
+    os::close_fd(fd as u32);
+    if ok { Some(data) } else { None }
+}
+
+fn scale_pdf(v: i32, upm: i32) -> i32 {
+    if upm <= 0 { return v; }
+    (v as i64 * 1000 / upm as i64) as i32
+}
+
+pub fn load(path: &[u8], name: &[u8]) -> Option<TtfFont> {
+    let data = read_bytes(path)?;
+    if data.len() < 12 { return None; }
+    let sfnt = u32_be(data.as_slice(), 0);
+    if sfnt != 0x0001_0000 && sfnt != 0x7472_7565 { return None; }
+    if find_table(data.as_slice(), b"glyf").is_none() || find_table(data.as_slice(), b"loca").is_none() { return None; }
+    let (head, head_len) = find_table(data.as_slice(), b"head")?;
+    let (hhea, hhea_len) = find_table(data.as_slice(), b"hhea")?;
+    let (cmap, cmap_len) = find_table(data.as_slice(), b"cmap")?;
+    let (hmtx, hmtx_len) = find_table(data.as_slice(), b"hmtx")?;
+    if head_len < 54 || hhea_len < 36 { return None; }
+    let (fmt4, fmt4_end) = find_cmap_fmt4(data.as_slice(), cmap, cmap_len)?;
+    let upm = u16_be(data.as_slice(), head + 18) as i32;
+    let n_hm = u16_be(data.as_slice(), hhea + 34) as usize;
+    if upm <= 0 || n_hm == 0 || hmtx_len < n_hm * 4 { return None; }
+    let bbox = [
+        scale_pdf(i16_be(data.as_slice(), head + 36) as i32, upm),
+        scale_pdf(i16_be(data.as_slice(), head + 38) as i32, upm),
+        scale_pdf(i16_be(data.as_slice(), head + 40) as i32, upm),
+        scale_pdf(i16_be(data.as_slice(), head + 42) as i32, upm),
+    ];
+    let ascent = scale_pdf(i16_be(data.as_slice(), hhea + 4) as i32, upm);
+    let descent = scale_pdf(i16_be(data.as_slice(), hhea + 6) as i32, upm);
+    let mut widths: [u16; 224] = [500; 224];
+    let mut c: usize = 32;
+    while c <= 255 {
+        let cp = winansi_to_unicode(c as u8);
+        let gid = cmap_lookup(data.as_slice(), fmt4, fmt4_end, cp);
+        let aw = read_advance(data.as_slice(), hmtx, n_hm, gid) as i32;
+        widths[c - 32] = scale_pdf(aw, upm) as u16;
+        c += 1;
+    }
+    Some(TtfFont {
+        name: util::to_vec(name),
+        data: data,
+        upm: upm,
+        bbox: bbox,
+        ascent: ascent,
+        descent: descent,
+        widths: widths,
+    })
+}
+
+pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
+    let reg_paths: [&[u8]; 3] = [
+        b"/usr/share/fonts/truetype/sand-box/custom/Open Sauce Sans/OpenSauceSans-Regular.ttf",
+        b"/usr/share/fonts/truetype/sand-box/google/Lato/Lato-Regular.ttf",
+        b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    let bold_paths: [&[u8]; 3] = [
+        b"/usr/share/fonts/truetype/sand-box/custom/Open Sauce Sans/OpenSauceSans-Bold.ttf",
+        b"/usr/share/fonts/truetype/sand-box/google/Lato/Lato-Bold.ttf",
+        b"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ];
+    let mut i: usize = 0;
+    while i < 3 {
+        if let Some(reg) = load(reg_paths[i], b"FolioSans") {
+            let bold = load(bold_paths[i], b"FolioSans-Bold");
+            return Some((reg, bold));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn text_w(f: &TtfFont, s: &[u8], size: i32, tc: i32) -> i32 {
+    let mut sum: i64 = 0;
+    for &c in s.iter() {
+        if c >= 32 {
+            sum += f.widths[(c - 32) as usize] as i64;
+        }
+    }
+    let w = sum * size as i64 / 1000 + tc as i64 * s.len() as i64;
+    if w > 1_000_000_000 { 1_000_000_000 } else { w as i32 }
+}
