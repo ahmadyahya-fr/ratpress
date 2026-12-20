@@ -198,16 +198,74 @@ pub fn load(path: &[u8], name: &[u8]) -> Option<TtfFont> {
     })
 }
 
-pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
+fn join_path(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(a.len() + b.len() + 1);
+    out.extend_from_slice(a);
+    if out.len() > 0 && out[out.len() - 1] != b'/' {
+        out.push(b'/');
+    }
+    out.extend_from_slice(b);
+    out
+}
+
+fn exe_dir() -> Option<Vec<u8>> {
+    let arg0 = os::argv_get(0);
+    let len = arg0.len();
+    if len == 0 {
+        return None;
+    }
+    let mut slash: usize = len;
+    let mut i: usize = len;
+    while i > 0 {
+        i -= 1;
+        if arg0[i] == b'/' {
+            slash = i;
+            break;
+        }
+    }
+    if slash == len {
+        return None;
+    }
+    if slash == 0 {
+        return Some(util::to_vec(b"/"));
+    }
+    Some(util::to_vec(&arg0[..slash]))
+}
+
+fn load_pair_in_dir(dir: &[u8]) -> Option<(TtfFont, Option<TtfFont>)> {
+    let regs: [&[u8]; 3] = [
+        b"OpenSauceSans-Regular.ttf",
+        b"LiberationSans-Regular.ttf",
+        b"DejaVuSans.ttf",
+    ];
+    let bolds: [&[u8]; 3] = [
+        b"OpenSauceSans-Bold.ttf",
+        b"LiberationSans-Bold.ttf",
+        b"DejaVuSans-Bold.ttf",
+    ];
+    let mut i: usize = 0;
+    while i < 3 {
+        let rp = join_path(dir, regs[i]);
+        if let Some(reg) = load(rp.as_slice(), b"RatpressSans") {
+            let bp = join_path(dir, bolds[i]);
+            let bold = load(bp.as_slice(), b"RatpressSans-Bold");
+            return Some((reg, bold));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn load_system_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
     let reg_paths: [&[u8]; 3] = [
-        b"/usr/share/fonts/truetype/sand-box/custom/Open Sauce Sans/OpenSauceSans-Regular.ttf",
-        b"/usr/share/fonts/truetype/sand-box/google/Lato/Lato-Regular.ttf",
+        b"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        b"/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     ];
     let bold_paths: [&[u8]; 3] = [
-        b"/usr/share/fonts/truetype/sand-box/custom/Open Sauce Sans/OpenSauceSans-Bold.ttf",
-        b"/usr/share/fonts/truetype/sand-box/google/Lato/Lato-Bold.ttf",
+        b"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         b"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        b"/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
     ];
     let mut i: usize = 0;
     while i < 3 {
@@ -218,6 +276,25 @@ pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
         i += 1;
     }
     None
+}
+
+pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
+    if let Some(ed) = exe_dir() {
+        let d1 = join_path(ed.as_slice(), b"fonts");
+        if let Some(pair) = load_pair_in_dir(d1.as_slice()) {
+            return Some(pair);
+        }
+    }
+    if let Some(pair) = load_pair_in_dir(b"./fonts") {
+        return Some(pair);
+    }
+    if let Some(ed) = exe_dir() {
+        let d2 = join_path(ed.as_slice(), b"../fonts");
+        if let Some(pair) = load_pair_in_dir(d2.as_slice()) {
+            return Some(pair);
+        }
+    }
+    load_system_sans_pair()
 }
 
 pub fn text_w(f: &TtfFont, s: &[u8], size: i32, tc: i32) -> i32 {

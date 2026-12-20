@@ -447,17 +447,22 @@ def run_one_case(task):
         if expect_clean and rc_r != 0:
             return (cat, idx, "unexpected_fail", f"valid {cat} render rc={rc_r} errs={jr.get('errors')}", str(case_dir), None)
 
-        # 3. Validate PDF if produced (rc_r in (0, 1) produces PDF; rc_r == 2 is IO/JSON error before render)
+        # 3. Validate PDF on rc_r == 0; on non-zero exit, ensure NO PDF or .tmp file was written
         pdf_checked = False
         saved_pdf = None
-        if rc_r in (0, 1) or pdf_path.exists():
+        if rc_r == 0:
             ok_pdf, pdf_msg = validate_pdf(pdf_path)
             pdf_checked = True
             if not ok_pdf:
                 return (cat, idx, "corrupt_pdf", f"rc={rc_r}: {pdf_msg}", str(case_dir), None)
-            if keep_pdf and rc_r == 0:
+            if keep_pdf:
                 saved_pdf = str(Path(work_root) / f"sample_{cat}_{idx}.pdf")
                 shutil.copy2(pdf_path, saved_pdf)
+        else:
+            if pdf_path.exists():
+                return (cat, idx, "unexpected_pdf", f"rc={rc_r}: PDF written on non-zero exit", str(case_dir), None)
+        if list(case_dir.glob("*.ratpress.tmp.*")):
+            return (cat, idx, "leftover_tmp", f"rc={rc_r}: temp file left behind", str(case_dir), None)
 
         shutil.rmtree(case_dir, ignore_errors=True)
         return (cat, idx, "ok", f"rc_r={rc_r} pdf={pdf_checked}", None, saved_pdf)

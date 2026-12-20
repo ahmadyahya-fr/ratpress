@@ -369,7 +369,11 @@ fn set_font(l: &mut L, c: &Cmd) {
         return;
     }
     if !apply_embed_font(l, spec, c.arg(1)) {
-        syntax(l, c.line, b"cannot load TrueType font file");
+        if spec == b"sans" {
+            syntax(l, c.line, b"cannot find sans TrueType font; place OpenSauceSans-Regular.ttf in ./fonts/ beside ratpress, install system sans fonts, or pass --embed-font /path/to/font.ttf");
+        } else {
+            syntax(l, c.line, b"cannot load TrueType font file; check path passed to font");
+        }
     }
 }
 
@@ -532,7 +536,11 @@ pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_to
     l.issues = parse_errs;
     l.verify_totals = verify_totals;
     if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
-        syntax(&mut l, 0, b"cannot load --embed-font TrueType file");
+        if embed_font == b"sans" {
+            syntax(&mut l, 0, b"cannot find sans TrueType font; place OpenSauceSans-Regular.ttf in ./fonts/ beside ratpress, install system sans fonts, or pass --embed-font /path/to/font.ttf");
+        } else {
+            syntax(&mut l, 0, b"cannot load --embed-font TrueType file; check the path or place fonts in ./fonts/");
+        }
     }
     let mut i: usize = 0;
     while i < cmds.len() {

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Incremental pure-Rattle build of bin/ratpress via Anthropic's stage0.sh.
-# Keeps core, global, alloc, bump, and os cached in /workspace/rattle-lang/stage0-work
+# Keeps core, global, alloc, bump, and os cached in $WORK
 # so rebuilds of src/main.rt only recompile the ratpress crate.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RATTLE="/workspace/rattle-lang/rattle"
-ANTT="/workspace/rattle-lang/antt/target/release/antt"
+RATTLE="${RATTLE:-/workspace/rattle-lang/rattle}"
+ANTT="${ANTT:-/workspace/rattle-lang/antt/target/release/antt}"
 WORK="${WORK:-/workspace/rattle-lang/stage0-work}"
 ANTT_CACHE_DIR="${ANTT_CACHE_DIR:-/workspace/rattle-lang/antt-cache}"
 

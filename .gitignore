@@ -1,3 +1,4 @@
 smoke/
 bin/crates
 bench-renders/*.pdf
+__pycache__/

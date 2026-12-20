@@ -25,11 +25,18 @@ pub unsafe fn sys_close(fd: u32) -> isize;
 #[system_call = "clock_gettime"]
 pub unsafe fn sys_clock_gettime(clock_id: u32, tp: *mut u8) -> isize;
 
+#[system_call = "renameat2"]
+pub unsafe fn sys_renameat2(olddirfd: u32, oldpath: *const u8, newdirfd: u32, newpath: *const u8, flags: u32, old_len: usize, new_len: usize) -> isize;
+
+#[system_call = "unlinkat"]
+pub unsafe fn sys_unlinkat(dirfd: u32, path: *const u8, flags: u32, path_len: usize) -> isize;
+
 // Linux x86-64 constants
 pub const AT_FDCWD: u32 = 0xffff_ff9c;
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
 pub const O_NOCTTY: u32 = 256;
 pub const O_TRUNC: u32 = 512;
 
@@ -49,6 +56,39 @@ pub fn open_write_cstr(path_nul: &[u8]) -> isize {
             path_nul.len(),
         )
     }
+}
+
+/// Exclusively create a new NUL-terminated file for writing (0644). Returns fd >= 0 or negative errno.
+pub fn open_write_excl_cstr(path_nul: &[u8]) -> isize {
+    unsafe {
+        sys_openat(
+            AT_FDCWD,
+            path_nul.as_ptr(),
+            O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY,
+            0o644,
+            path_nul.len(),
+        )
+    }
+}
+
+/// Atomically rename a NUL-terminated path onto another NUL-terminated path.
+pub fn rename_cstr(old_nul: &[u8], new_nul: &[u8]) -> isize {
+    unsafe {
+        sys_renameat2(
+            AT_FDCWD,
+            old_nul.as_ptr(),
+            AT_FDCWD,
+            new_nul.as_ptr(),
+            0,
+            old_nul.len(),
+            new_nul.len(),
+        )
+    }
+}
+
+/// Remove a NUL-terminated path.
+pub fn unlink_cstr(path_nul: &[u8]) -> isize {
+    unsafe { sys_unlinkat(AT_FDCWD, path_nul.as_ptr(), 0, path_nul.len()) }
 }
 
 pub fn read_chunk(fd: u32, buf: &mut [u8]) -> isize {

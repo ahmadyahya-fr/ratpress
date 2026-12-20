@@ -5,7 +5,7 @@ description: Create polished PDF documents (A4/letter reports, invoices, briefs,
 
 # ratpress v1.2: agent-first PDF & slide deck engine
 
-`ratpress` turns a small line-based `.ratpress` file into a self-contained PDF 1.4. It is a standalone single binary (`bin/ratpress`, 100% pure Rattle, zero shared-library or browser/runtime dependencies). Default Base-14 Helvetica PDFs are ~8–10 KB and render in ~1.5–3 ms; opt-in TrueType font embedding (`font sans` / `--embed-font`) includes built-in pure-Rattle glyph subsetting + FlateDecode compression (~23–35 KB PDFs), and `--data` JSON templates + opt-in `--verify-totals` math checks support client-facing invoices and zero-AI-token recurring reports.
+`ratpress` turns a small line-based `.ratpress` file into a self-contained PDF 1.4. It is a standalone single Linux x86_64 binary (`./ratpress` in release archives or `./bin/ratpress` when built from source — 100% pure Rattle, zero shared-library or browser/runtime dependencies). Default Base-14 Helvetica PDFs are ~10 KB (~5 ms); opt-in TrueType font embedding (`font sans` / `--embed-font sans`) uses the bundled OFL Open Sauce Sans fonts in `./fonts/` with pure-Rattle glyph subsetting + FlateDecode compression (~23 KB PDFs). `ratpress render` writes atomically and never creates or overwrites a PDF when validation fails.
 
 ## Workflow
 

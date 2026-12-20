@@ -58,16 +58,46 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     if ok { Some(data) } else { None }
 }
 
-fn write_file(path: &[u8], data: &[u8]) -> bool {
-    let mut p = util::to_vec(path);
-    p.push(0);
-    let fd = os::open_write_cstr(p.as_slice());
+fn build_tmp_path(path: &[u8], pid: u64, seq: u64) -> Vec<u8> {
+    let mut tmp: Vec<u8> = Vec::with_capacity(path.len() + 36);
+    tmp.extend_from_slice(path);
+    push(&mut tmp, b".ratpress.tmp.");
+    util::push_uint(&mut tmp, pid);
+    tmp.push(b'.');
+    util::push_uint(&mut tmp, seq);
+    tmp.push(0);
+    tmp
+}
+
+fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+    let pid = clock::now_ns();
+    let mut attempt: u64 = 0;
+    let mut fd: isize = -1;
+    let mut tmp: Vec<u8> = Vec::new();
+    while attempt < 16 {
+        tmp = build_tmp_path(path, pid, attempt);
+        fd = os::open_write_excl_cstr(tmp.as_slice());
+        if fd >= 0 {
+            break;
+        }
+        attempt += 1;
+    }
     if fd < 0 {
         return false;
     }
     let ok = os::write_all(fd as u32, data);
     let closed = os::close_fd(fd as u32) == 0;
-    ok && closed
+    if !ok || !closed {
+        os::unlink_cstr(tmp.as_slice());
+        return false;
+    }
+    let mut dst = util::to_vec(path);
+    dst.push(0);
+    if os::rename_cstr(tmp.as_slice(), dst.as_slice()) < 0 {
+        os::unlink_cstr(tmp.as_slice());
+        return false;
+    }
+    true
 }
 
 fn json_issue(out: &mut Vec<u8>, is: &Issue) {
@@ -213,36 +243,44 @@ fn cmd_render(path: &[u8], dest: &[u8], data_path: &[u8], embed_font: &[u8], ver
         Err(msg) => return fail(msg),
     };
     let l = build(src.as_slice(), embed_font, verify_totals, tpl_errs);
+    let nerr = count_errors(&l.issues);
+    if nerr > 0 {
+        let mut out: Vec<u8> = Vec::new();
+        json_head(&mut out, &l, nerr);
+        json_tail(&mut out, &l.issues, t0);
+        os::write_stdout(out.as_slice());
+        return 1;
+    }
     let bytes = pdf::write(&l);
-    if !write_file(dest, bytes.as_slice()) {
+    if !write_file_atomic(dest, bytes.as_slice()) {
         return fail(b"cannot write output file");
     }
-    let nerr = count_errors(&l.issues);
     let mut out: Vec<u8> = Vec::new();
-    json_head(&mut out, &l, nerr);
+    json_head(&mut out, &l, 0);
     push(&mut out, b",\"output\":");
     util::push_json_str(&mut out, dest);
     push(&mut out, b",\"bytes\":");
     util::push_uint(&mut out, bytes.len() as u64);
     json_tail(&mut out, &l.issues, t0);
     os::write_stdout(out.as_slice());
-    if nerr == 0 { 0 } else { 1 }
+    0
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals] <out.pdf>\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals]\n  ratpress render <in.ratpress> [--data <data.json>] [--embed-font <path|sans>] [--verify-totals] (<out.pdf> | -o <out.pdf>)\n");
     2
 }
 
 struct CliArgs {
     pos: Vec<Vec<u8>>,
+    out_path: Vec<u8>,
     data_path: Vec<u8>,
     embed_font: Vec<u8>,
     verify_totals: bool,
 }
 
 fn parse_cli(argc: usize) -> Option<CliArgs> {
-    let mut res = CliArgs { pos: Vec::new(), data_path: Vec::new(), embed_font: Vec::new(), verify_totals: false };
+    let mut res = CliArgs { pos: Vec::new(), out_path: Vec::new(), data_path: Vec::new(), embed_font: Vec::new(), verify_totals: false };
     let mut i: usize = 2;
     while i < argc {
         let a = os::argv_get(i);
@@ -253,6 +291,10 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         } else if a == b"--data" {
             if i + 1 >= argc { return None; }
             res.data_path = util::to_vec(os::argv_get(i + 1));
+            i += 2;
+        } else if a == b"-o" || a == b"--output" {
+            if i + 1 >= argc { return None; }
+            res.out_path = util::to_vec(os::argv_get(i + 1));
             i += 2;
         } else if a == b"--verify-totals" {
             res.verify_totals = true;
@@ -283,8 +325,16 @@ fn main() -> u8 {
     if (cmd == b"check" || cmd == b"lint") && args.pos.len() >= 1 {
         return cmd_check(args.pos[0].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
     }
-    if cmd == b"render" && args.pos.len() >= 2 {
-        return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+    if cmd == b"render" && args.pos.len() >= 1 {
+        if args.out_path.len() > 0 {
+            if args.pos.len() != 1 {
+                return usage();
+            }
+            return cmd_render(args.pos[0].as_slice(), args.out_path.as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+        }
+        if args.pos.len() == 2 {
+            return cmd_render(args.pos[0].as_slice(), args.pos[1].as_slice(), args.data_path.as_slice(), args.embed_font.as_slice(), args.verify_totals, t0);
+        }
     }
     usage()
 }

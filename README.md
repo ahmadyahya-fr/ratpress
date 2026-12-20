@@ -1,35 +1,67 @@
 # ratpress v1.2
 
-An agent-first PDF & 16:9 slide deck engine written in **100% pure Rattle** (`core` + `alloc`, zero `std`, zero browser or runtime dependencies).
-
-Standalone single Linux x86_64 binary (~1.7 MiB, zero shared-library dependencies — static-PIE ELF with an empty dynamic section) that compiles declarative `.ratpress` documents and JSON-templated layouts into self-contained PDF 1.4 files in a few milliseconds, with built-in TrueType font subsetting + FlateDecode compression and a deterministic layout linter.
+**PDF generation built for AI agents.**
+One standalone Linux x86_64 binary. No browser. No JavaScript runtime. Zero shared-library dependencies. Compact declarative templates, built-in layout validation, atomic PDF output, and embedded TrueType font compression — written in **100% pure Rattle** (`core` + `alloc`, zero `std`).
 
 ## Quick Start
 
+### From the release ZIP
+
+Extract the archive and run `./ratpress` directly (bundled OFL sans fonts live in `./fonts/` right beside the binary):
+
 ```bash
-# Print the compact language reference (~830 tokens)
-./bin/ratpress spec
+# Print the compact language reference (~950 tokens)
+./ratpress spec
 
 # Lint a document or JSON template (outputs structured JSON, exit 0 if clean)
-./bin/ratpress check examples/invoice_template.ratpress --data examples/atelier_solis.json --verify-totals
+./ratpress check examples/invoice_template.ratpress --data examples/atelier_solis.json --verify-totals
 
-# Render Base-14 Helvetica PDF (~10 KB, ~1.5 ms)
-./bin/ratpress render examples/invoice_template.ratpress --data examples/atelier_solis.json invoice_base14.pdf
+# Render a Base-14 Helvetica PDF
+./ratpress render examples/invoice_template.ratpress --data examples/atelier_solis.json invoice_base14.pdf
 
-# Render with built-in subsetted & compressed TrueType fonts (~23 KB, ~15-20 ms)
+# Render with bundled subsetted & compressed TrueType fonts (Open Sauce Sans, OFL 1.1)
+./ratpress render examples/invoice_template.ratpress --data examples/atelier_solis.json --embed-font sans --verify-totals invoice_embed.pdf
+```
+
+### From source
+
+If you build from source with `./tools/build.sh`, the binary is placed at `./bin/ratpress`:
+
+```bash
 ./bin/ratpress render examples/invoice_template.ratpress --data examples/atelier_solis.json --embed-font sans --verify-totals invoice_embed.pdf
 ```
 
-`ratpress lint` is also accepted as an alias for `ratpress check`.
+`ratpress lint` is accepted as an alias for `ratpress check`, and `-o <out.pdf>` is accepted as an optional alias for the positional output path in `ratpress render`.
 
-## Features (v1.2)
+## Why ratpress
 
-- **Built-In Pure-Rattle TTF Font Subsetting & FlateDecode:** `font sans`, `font "/path/to/font.ttf"`, or `--embed-font <path|sans>` automatically strips unused glyphs (with full composite-glyph closure, GID remapping, Format 4 `cmap`, and `ABCDEF+` subset tag) and compresses `/FontFile2` with pure-Rattle zlib/FlateDecode — shrinking a 760 KB–1.48 MB system font down to **~23–35 KB** total PDF size.
+- **Standalone Static-PIE Binary:** Single Linux x86_64 executable (~1.7 MiB) with zero shared-library dependencies (verify with `ldd ./ratpress` / `readelf -d ./ratpress`), no browser, and no runtime dependencies.
+- **Atomic, Safe Output:** `ratpress render` runs all parsing, layout, font loading, and lint checks before writing. Output is written to a sibling temporary file and atomically renamed into place only on success — a failed render exits non-zero and never creates, truncates, or overwrites an existing valid PDF.
+- **Bundled OFL Fonts & Pure-Rattle Subsetting:** `font sans` or `--embed-font sans` automatically searches `<binary-dir>/fonts/`, `./fonts/`, `<binary-dir>/../fonts/`, and standard Linux system font directories, then strips unused glyphs (with full composite-glyph closure, GID remapping, Format 4 `cmap`, and `ABCDEF+` subset tag) and compresses `/FontFile2` with pure-Rattle FlateDecode. You can also pass any custom TTF via `--embed-font /path/to/font.ttf`.
 - **Document & Deck Modes:** Auto-paginating `doc A4` / `doc letter` and fixed-canvas `deck 16:9` slides (including `slide cover`).
-- **Polished Layout Components:** Headings (`kicker`, `h1`–`h3`), paragraphs, bullets, rounded status `badge` pills, aligned `kv` metadata grids, accent-aware highlighted `kpi` cards with subtle rounded corners and soft borders, horizontal `bar` charts, multi-column layouts (`columns 2..4`), `callout` cards, absolute `box` positioning, `divider`, and `spacer`.
-- **Smart Tables & Opt-In Financial Validation (`--verify-totals`):** Header fill, `>` right-alignment hints, numeric auto-alignment, zebra striping, wrapped cells, repeated headers across page breaks, and `subtotal` / `subtotal auto` / `total` summary rows. Pass `--verify-totals` on invoices to catch mismatched subtotals or totals as structured `math_mismatch` lint errors.
+- **Polished Layout Components:** Headings (`kicker`, `h1`–`h3`), paragraphs, bullets, rounded status `badge` pills, aligned `kv` metadata grids, accent-aware highlighted `kpi` cards, horizontal `bar` charts, multi-column layouts (`columns 2..4`), `callout` cards, absolute `box` positioning, `divider`, and `spacer`.
+- **Smart Tables & Opt-In Subtotal/Total Checks (`--verify-totals`):** Header fill, `>` right-alignment hints, numeric auto-alignment, zebra striping, wrapped cells, repeated headers across page breaks, and `subtotal` / `subtotal auto` / `total` summary rows. Pass `--verify-totals` to verify explicit `subtotal` and `total` rows against preceding line items and adjustments (full line-item `qty * unit_price` validation is planned for v1.3).
 - **Pure-Rattle JSON Templates (`--data`):** `{{key}}`, dotted paths (`{{client.name}}`), and repeating `{{#each items}}...{{/each}}` blocks with strict missing-key diagnostics.
-- **Deterministic Linter:** Detects `overflow`, `overlap`, `margin` (off-canvas), `contrast` (WCAG 2.1), `math_mismatch` (opt-in), `orphan`, `wrap_truncated`, and `syntax` issues as structured JSON with exact line numbers.
+- **Deterministic Linter:** Reports `overflow`, `overlap`, `margin`, `contrast` (WCAG 2.1), `math_mismatch` (opt-in), `orphan`, `wrap_truncated`, and `syntax` issues as structured JSON with exact line numbers.
+
+## Reproducible Benchmarks
+
+Run the zero-dependency benchmark script on your own Linux machine:
+
+```bash
+python3 tools/bench.py --runs 15
+# Optional: also compare against headless Chromium / WeasyPrint if installed
+python3 tools/bench.py --runs 15 --compare
+```
+
+Reference measurements on Linux x86_64 (15 timed runs + 1 warmup, `examples/invoice_template.ratpress` + `examples/atelier_solis.json`, warm page cache):
+
+| Mode | PDF Size | Median Wall Time | Peak RSS |
+|---|---:|---:|---:|
+| `ratpress` (Base-14 Helvetica) | ~10.4 KB | ~5 ms | ~12.6 MiB |
+| `ratpress` (`--embed-font sans`, Open Sauce Sans) | ~23.1 KB | ~25 ms | ~12.6 MiB |
+
+Performance and file-size ratios versus headless browser PDF engines depend on hardware, cold vs. warm startup, and document complexity; run `tools/bench.py --compare` on your target host to measure directly.
 
 ## Building & Testing
 
@@ -40,6 +72,11 @@ Standalone single Linux x86_64 binary (~1.7 MiB, zero shared-library dependencie
 # Run unit & integration test suite
 ./tools/test.sh
 
-# Run multi-threaded randomized fuzzer (3,600+ cases)
+# Run multi-threaded randomized fuzzer (3,600 cases)
 python3 tools/fuzz_ratpress.py
 ```
+
+## License
+
+- `ratpress` engine and tools: **MIT License** (see [`LICENSE`](LICENSE)).
+- Bundled `fonts/OpenSauceSans-Regular.ttf` and `fonts/OpenSauceSans-Bold.ttf`: **SIL Open Font License 1.1** (see [`fonts/OFL.txt`](fonts/OFL.txt)).

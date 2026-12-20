@@ -93,13 +93,13 @@ check "long doc: pdfinfo page count matches" \
 
 echo "== ratpress render + PDF validation"
 rm -f "$OUT"/*.png
-for f in pitch_deck financial_report bad_layout; do
+rm -f "$OUT/bad_layout.pdf"
+for f in pitch_deck financial_report; do
   t0=$(date +%s%N)
   "$RATPRESS" render "$EX/$f.ratpress" "$OUT/$f.pdf" > "$TMP/r_$f.json"; rc=$?
   t1=$(date +%s%N)
   ms=$(( (t1 - t0) / 1000000 ))
-  want=0; [ "$f" = bad_layout ] && want=1
-  check "$f: render exit $want" "[ $rc -eq $want ]" "$(cat "$TMP/r_$f.json")"
+  check "$f: render exit 0" "[ $rc -eq 0 ]" "$(cat "$TMP/r_$f.json")"
   bytes=$(json_get "$TMP/r_$f.json" 'j["bytes"]')
   check "$f: reported bytes ($bytes) = file size" "[ \"$bytes\" = \"\$(stat -c %s $OUT/$f.pdf)\" ]"
   head -c 8 "$OUT/$f.pdf" > "$TMP/magic"
@@ -115,6 +115,8 @@ for f in pitch_deck financial_report bad_layout; do
   check "$f: render wall time ${ms}ms (< 1000ms)" "[ $ms -lt 1000 ]"
   printf '       %s bytes, engine time_ms=%s\n' "$bytes" "$(json_get "$TMP/r_$f.json" 'j["time_ms"]')"
 done
+"$RATPRESS" render "$EX/bad_layout.ratpress" "$OUT/bad_layout.pdf" > "$TMP/r_bad_layout.json"; rc=$?
+check "bad_layout: render exit 1 and does NOT create output PDF" "[ $rc -eq 1 ] && [ ! -e $OUT/bad_layout.pdf ]" "$(cat "$TMP/r_bad_layout.json")"
 check "deck text extracts (fonts + escaping)" \
   "pdftotext $OUT/pitch_deck.pdf - | grep -q 'Northwind AI' && pdftotext $OUT/financial_report.pdf - | grep -q '€248.6M'"
 
@@ -473,6 +475,45 @@ echo "== binary"
 size=$(stat -c %s "$RATPRESS")
 check "bin/ratpress size $((size / 1024)) KiB (< 8 MiB)" "[ $size -lt 8388608 ]"
 check "no std in src/ (pure Rattle core+alloc)" "! grep -rn 'std::' $ROOT/src"
+
+
+
+
+echo "== v1.2-rc pre-launch hardening (atomic writes + bundled fonts + -o flag)"
+# 6.1 Failed render when target does NOT exist creates neither PDF nor .tmp
+mkdir -p "$TMP/atomic_new"
+"$RATPRESS" render "$EX/bad_layout.ratpress" "$TMP/atomic_new/out.pdf" > "$TMP/at_bad.json"; rc=$?
+check "atomic: failed render (bad_layout) exits 1, no PDF or .tmp created"   "[ $rc -eq 1 ] && [ ! -e $TMP/atomic_new/out.pdf ] && [ -z "$(ls -A $TMP/atomic_new)" ]"
+
+"$RATPRESS" render "$EX/invoice_template.ratpress" --data "$TMP/bogus_total.json" --verify-totals "$TMP/atomic_new/math.pdf" > "$TMP/at_math.json"; rc=$?
+check "atomic: failed render (--verify-totals) exits 1, no PDF or .tmp created"   "[ $rc -eq 1 ] && [ ! -e $TMP/atomic_new/math.pdf ] && [ -z "$(ls -A $TMP/atomic_new)" ]"
+
+"$RATPRESS" render "$EX/invoice_template.ratpress" --data "$EX/atelier_solis.json" --embed-font /nonexistent/font.ttf "$TMP/atomic_new/font.pdf" > "$TMP/at_font.json"; rc=$?
+check "atomic: failed render (missing font) exits 1, no PDF or .tmp created"   "[ $rc -eq 1 ] && [ ! -e $TMP/atomic_new/font.pdf ] && [ -z "$(ls -A $TMP/atomic_new)" ]"
+
+# 6.2 Existing valid PDF is untouched byte-for-byte on failed render, no .tmp left behind
+mkdir -p "$TMP/atomic_keep"
+printf 'EXISTING-VALID-PDF-SENTINEL-BYTES-1234567890' > "$TMP/atomic_keep/keep.pdf"
+sha_before=$(sha256sum "$TMP/atomic_keep/keep.pdf" | awk '{print $1}')
+"$RATPRESS" render "$EX/bad_layout.ratpress" "$TMP/atomic_keep/keep.pdf" > "$TMP/at_keep1.json"; rc1=$?
+"$RATPRESS" render "$EX/invoice_template.ratpress" --data "$TMP/bogus_total.json" --verify-totals "$TMP/atomic_keep/keep.pdf" > "$TMP/at_keep2.json"; rc2=$?
+"$RATPRESS" render "$EX/invoice_template.ratpress" --data "$EX/atelier_solis.json" --embed-font /nonexistent/font.ttf "$TMP/atomic_keep/keep.pdf" > "$TMP/at_keep3.json"; rc3=$?
+sha_after=$(sha256sum "$TMP/atomic_keep/keep.pdf" | awk '{print $1}')
+tmp_left=$(ls "$TMP/atomic_keep"/*.tmp* 2>/dev/null | wc -l)
+check "atomic: existing PDF preserved byte-for-byte across 3 failure modes, 0 .tmp left"   "[ $rc1 -eq 1 ] && [ $rc2 -eq 1 ] && [ $rc3 -eq 1 ] && [ "$sha_before" = "$sha_after" ] && [ $tmp_left -eq 0 ]"
+
+# 6.3 Optional -o flag works and leaves 0 .tmp files
+"$RATPRESS" render "$EX/invoice_template.ratpress" --data "$EX/atelier_solis.json" -o "$TMP/atomic_new/via_o.pdf" > "$TMP/at_o.json"; rc=$?
+tmp_left_o=$(ls "$TMP/atomic_new"/*.tmp* 2>/dev/null | wc -l)
+check "render -o flag: exit 0, valid PDF, 0 .tmp files left"   "[ $rc -eq 0 ] && pdfinfo $TMP/atomic_new/via_o.pdf >/dev/null 2>&1 && [ $tmp_left_o -eq 0 ]"
+
+# 6.4 Bundled ./fonts/ discovery works from standalone extracted directory even when CWD is /tmp
+mkdir -p "$TMP/standalone/fonts"
+cp "$RATPRESS" "$TMP/standalone/ratpress"
+cp "$ROOT/fonts/OpenSauceSans-Regular.ttf" "$ROOT/fonts/OpenSauceSans-Bold.ttf" "$TMP/standalone/fonts/"
+(cd /tmp && "$TMP/standalone/ratpress" render "$EX/invoice_template.ratpress" --data "$EX/atelier_solis.json" --embed-font sans --verify-totals "$TMP/standalone/out.pdf") > "$TMP/standalone/res.json"; rc=$?
+st_sz=$(stat -c %s "$TMP/standalone/out.pdf" 2>/dev/null || echo 0)
+check "bundled fonts: standalone <exe_dir>/fonts/ works from CWD=/tmp (<25KB subsetted OpenSauceSans)"   "[ $rc -eq 0 ] && [ $st_sz -gt 15000 ] && [ $st_sz -lt 25000 ] && pdffonts $TMP/standalone/out.pdf | grep -q 'TrueType.*yes'" "$(cat "$TMP/standalone/res.json")"
 
 echo
 echo "passed: $PASS  failed: $FAIL"
