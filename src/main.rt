@@ -189,9 +189,25 @@ fn json_issue(out: &mut Vec<u8>, is: &Issue) {
         util::push_int(out, is.val);
         push(out, b",\"required_x100\":");
         util::push_int(out, is.req);
+    } else if is.kind == model::I_CHAR {
+        push(out, b",\"field\":");
+        util::push_json_utf8(out, is.field.as_slice());
+        let cp = is.val as u32;
+        if cp >= util::BAD_UTF8 {
+            push(out, b",\"byte\":\"");
+            util::push_hex_byte(out, (cp & 0xFF) as u8);
+        } else {
+            push(out, b",\"codepoint\":\"");
+            util::push_codepoint(out, cp);
+        }
+        push(out, b"\"");
     }
     push(out, b",\"message\":");
-    util::push_json_str(out, is.msg.as_slice());
+    if is.msg_utf8 {
+        util::push_json_utf8(out, is.msg.as_slice());
+    } else {
+        util::push_json_str(out, is.msg.as_slice());
+    }
     push(out, b"}");
 }
 
@@ -220,6 +236,15 @@ pub fn count_errors(issues: &Vec<Issue>) -> usize {
     n
 }
 
+/// `,"font":"<path as loaded>"`, or `"base14"` when no TrueType font is embedded.
+pub fn push_font_field(out: &mut Vec<u8>, l: &L) {
+    push(out, b",\"font\":");
+    match l.font_reg {
+        Some(ref f) => util::push_json_utf8(out, f.path.as_slice()),
+        None => push(out, b"\"base14\""),
+    }
+}
+
 fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
     push(out, b"{\"ok\":");
     if nerr == 0 { push(out, b"true"); } else { push(out, b"false"); }
@@ -229,6 +254,7 @@ fn json_head(out: &mut Vec<u8>, l: &L, nerr: usize) {
     util::push_uint(out, l.pages.len() as u64);
     push(out, b",\"elements\":");
     util::push_uint(out, l.elems.len() as u64);
+    push_font_field(out, l);
 }
 
 pub struct Prof {
@@ -306,10 +332,11 @@ pub fn build_from_cmds(
     compress_mode: u8,
     pre_reg: Option<TtfFont>,
     pre_bold: Option<TtfFont>,
+    sans: &Option<(TtfFont, Option<TtfFont>)>,
     prof: &mut Prof,
 ) -> L {
     let tl0 = if prof.enabled { clock::now_ns() } else { 0 };
-    let mut l = layout::run_opts(cmds, errs, embed_font, verify_totals, locale, compress_mode, pre_reg, pre_bold);
+    let mut l = layout::run_opts(cmds, errs, embed_font, verify_totals, locale, compress_mode, pre_reg, pre_bold, sans);
     let tl1 = if prof.enabled { clock::now_ns() } else { 0 };
     let mut issues: Vec<Issue> = Vec::new();
     core::mem::swap(&mut issues, &mut l.issues);
@@ -345,6 +372,13 @@ fn basename(p: &[u8]) -> &[u8] {
         }
     }
     p
+}
+
+fn is_printable_ascii(s: &[u8]) -> bool {
+    for &b in s.iter() {
+        if b < 0x20 || b >= 0x7F { return false; }
+    }
+    true
 }
 
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
@@ -572,6 +606,11 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
         }
         return Ok(());
     }
+    // Factur-X mandates a fixed attachment name; otherwise the basename goes into the PDF as is.
+    let name: &[u8] = if facturx { b"factur-x.xml" } else { basename(path) };
+    if !is_printable_ascii(name) {
+        return Err(b"attach_xml file name must contain only printable ASCII characters; rename the file");
+    }
     let data = match read_file_path_only(path) {
         Some(b) => b,
         None => return Err(b"cannot read attach_xml file"),
@@ -585,7 +624,7 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
         }
     }
     l.attach_xml = data;
-    l.attach_name = if facturx { util::to_vec(b"factur-x.xml") } else { util::to_vec(basename(path)) };
+    l.attach_name = util::to_vec(name);
     l.facturx = facturx;
     Ok(())
 }
@@ -694,12 +733,7 @@ fn push_facturx_mismatch(l: &mut L, elem: &[u8], got: &[u8], expect: i64) {
     push(&mut msg, b"Factur-X XML ");
     push(&mut msg, elem);
     push(&mut msg, b" (");
-    let mut k: usize = 0;
-    while k < got.len() && k < 40 {
-        let c = got[k];
-        msg.push(if c >= 0x20 && c < 0x7F { c } else { b'?' });
-        k += 1;
-    }
+    push_printable(&mut msg, got);
     push(&mut msg, b") does not match the invoice's visible Total TTC (");
     if expect < 0 { msg.push(b'-'); }
     let a = if expect < 0 { 0 - expect } else { expect };
@@ -870,12 +904,25 @@ fn xml_element_body<'a>(xml: &'a [u8], local: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
+/// Append up to ~60 bytes of a UTF-8 value to a WinAnsi diagnostic message. Characters that
+/// WinAnsi cannot carry are spelled out as <U+0141>, never replaced.
 fn push_printable(msg: &mut Vec<u8>, s: &[u8]) {
     let mut k: usize = 0;
     while k < s.len() && k < 60 {
-        let c = s[k];
-        msg.push(if c >= 0x20 && c < 0x7F { c } else { b'?' });
-        k += 1;
+        let (cp, n) = util::decode_utf8(s, k);
+        let byte = if cp < 0x20 || cp == 0x7F { None } else { parser::winansi_byte(cp) };
+        if let Some(b) = byte {
+            msg.push(b);
+        } else {
+            msg.push(b'<');
+            if cp >= util::BAD_UTF8 {
+                util::push_hex_byte(msg, (cp & 0xFF) as u8);
+            } else {
+                util::push_codepoint(msg, cp);
+            }
+            msg.push(b'>');
+        }
+        k += n;
     }
 }
 
@@ -1009,6 +1056,8 @@ struct CliArgs {
     attach_xml: Vec<u8>,
     facturx: bool,
     root_dir: Vec<u8>,
+    /// The built-in `sans` font, loaded before --root takes effect (None without --root).
+    sans: Option<(TtfFont, Option<TtfFont>)>,
 }
 
 fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
@@ -1059,7 +1108,7 @@ fn cmd_check(args: &CliArgs, path: &[u8], t0: u64) -> u8 {
         }
     }
 
-    let l = build_from_cmds(&cmds, errs, args.embed_font.as_slice(), verify, args.locale, args.compress_mode, None, None, &mut prof);
+    let l = build_from_cmds(&cmds, errs, args.embed_font.as_slice(), verify, args.locale, args.compress_mode, None, None, &args.sans, &mut prof);
     let nerr = count_errors(&l.issues);
     let mut out: Vec<u8> = Vec::new();
     json_head(&mut out, &l, nerr);
@@ -1126,7 +1175,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     } else {
         args.embed_font.as_slice()
     };
-    let mut l = build_from_cmds(&cmds, errs, effective_embed, verify, args.locale, args.compress_mode, None, None, &mut prof);
+    let mut l = build_from_cmds(&cmds, errs, effective_embed, verify, args.locale, args.compress_mode, None, None, &args.sans, &mut prof);
     if args.attach_xml.len() > 0 || args.facturx {
         if let Err(msg) = apply_attach_xml_checked(&mut l, args.attach_xml.as_slice(), args.facturx) {
             os::write_stderr(b"error: ");
@@ -1158,7 +1207,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let mut out: Vec<u8> = Vec::new();
     json_head(&mut out, &l, 0);
     push(&mut out, b",\"output\":");
-    util::push_json_str(&mut out, dest);
+    util::push_json_utf8(&mut out, dest);
     push(&mut out, b",\"bytes\":");
     util::push_uint(&mut out, bytes.len() as u64);
     json_tail(&mut out, &l.issues, t0, &prof);
@@ -1171,7 +1220,7 @@ fn emit_batch_err(id_opt: Option<&[u8]>, msg: &[u8]) {
     push(&mut out, b"{");
     if let Some(id) = id_opt {
         push(&mut out, b"\"id\":");
-        util::push_json_str(&mut out, id);
+        util::push_json_utf8(&mut out, id);
         push(&mut out, b",");
     }
     push(&mut out, b"\"ok\":false,\"errors\":[{\"type\":\"batch\",\"message\":");
@@ -1293,23 +1342,28 @@ fn process_batch_line(
             break;
         }
     }
-    let use_retained = !has_doc_font && req_embed == args.embed_font.as_slice() && ret_reg.is_some();
-    let pre_reg = if use_retained { ret_reg.take() } else { None };
-    let pre_bold = if use_retained { ret_bold.take() } else { None };
+    // A document `font` line replaces the default, so it gets a copy instead (reloading the
+    // default from disk would fail when it lives outside --root).
+    let wants_default = req_embed == args.embed_font.as_slice() && ret_reg.is_some();
+    let use_retained = wants_default && !has_doc_font;
+    let copy_retained = wants_default && has_doc_font;
+    let pre_reg = if use_retained { ret_reg.take() } else if copy_retained { ttf::copy_font(ret_reg) } else { None };
+    let pre_bold = if use_retained { ret_bold.take() } else if copy_retained { ttf::copy_font(ret_bold) } else { None };
 
     let mut prof = prof_new(false);
-    let mut l = build_from_cmds(&cmds, errs, req_embed, verify, req_locale, req_compress, pre_reg, pre_bold, &mut prof);
+    let mut l = build_from_cmds(&cmds, errs, req_embed, verify, req_locale, req_compress, pre_reg, pre_bold, &args.sans, &mut prof);
     let nerr = count_errors(&l.issues);
     if nerr > 0 {
         let mut out: Vec<u8> = Vec::with_capacity(256);
         push(&mut out, b"{");
         if let Some(id) = id_val {
             push(&mut out, b"\"id\":");
-            util::push_json_str(&mut out, id);
+            util::push_json_utf8(&mut out, id);
             push(&mut out, b",");
         }
         push(&mut out, b"\"ok\":false,\"pages\":");
         util::push_uint(&mut out, l.pages.len() as u64);
+        push_font_field(&mut out, &l);
         push(&mut out, b",\"errors\":");
         json_list(&mut out, &l.issues, true);
         push(&mut out, b",\"warnings\":");
@@ -1324,6 +1378,8 @@ fn process_batch_line(
     }
 
     let bytes = pdf::write_with_ctx(&l, flate_ctx);
+    let mut font_field: Vec<u8> = Vec::new();
+    push_font_field(&mut font_field, &l);
     if use_retained {
         *ret_reg = l.font_reg.take();
         *ret_bold = l.font_bold.take();
@@ -1336,11 +1392,12 @@ fn process_batch_line(
     push(&mut out, b"{");
     if let Some(id) = id_val {
         push(&mut out, b"\"id\":");
-        util::push_json_str(&mut out, id);
+        util::push_json_utf8(&mut out, id);
         push(&mut out, b",");
     }
     push(&mut out, b"\"ok\":true,\"pages\":");
     util::push_uint(&mut out, l.pages.len() as u64);
+    push(&mut out, font_field.as_slice());
     push(&mut out, b",\"bytes\":");
     util::push_uint(&mut out, bytes.len() as u64);
     push(&mut out, b",\"time_ms\":");
@@ -1361,7 +1418,7 @@ fn cmd_batch(args: &CliArgs) -> u8 {
     let mut ret_bold: Option<TtfFont> = None;
     if args.embed_font.len() > 0 {
         let mut tmp_l = layout::new_state();
-        if layout::apply_embed_font(&mut tmp_l, args.embed_font.as_slice(), b"") {
+        if layout::apply_embed_font(&mut tmp_l, args.embed_font.as_slice(), b"", &args.sans) {
             ret_reg = tmp_l.font_reg.take();
             ret_bold = tmp_l.font_bold.take();
         }
@@ -1426,7 +1483,7 @@ fn cmd_batch(args: &CliArgs) -> u8 {
 }
 
 fn usage() -> u8 {
-    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--root <dir>] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice|report|resume|letter|proposal) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--attach-xml <file>] [--facturx] [--root <dir>] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--root <dir>]\n  ratpress mcp [--embed-font <path|sans>] [--auto|--compact|--fast] [--root <dir>]\n");
+    os::write_stderr(b"usage:\n  ratpress spec\n  ratpress check <in.ratpress> [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--root <dir>] [--profile]\n  ratpress render (<in.ratpress> | --preset invoice|report|resume|letter|proposal) [--data <file|->] [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--attach-xml <file>] [--facturx] [--root <dir>] [--profile] (<out.pdf> | -o <out.pdf>)\n  ratpress batch [--embed-font <path|sans>] [--verify-totals] [--locale fr|en] [--auto|--compact|--fast] [--root <dir>]\n  ratpress mcp --root <dir> [--embed-font <path|sans>] [--auto|--compact|--fast]\n");
     2
 }
 
@@ -1444,6 +1501,7 @@ fn parse_cli(argc: usize) -> Option<CliArgs> {
         attach_xml: Vec::new(),
         facturx: false,
         root_dir: Vec::new(),
+        sans: None,
     };
     let mut i: usize = 2;
     while i < argc {
@@ -1516,15 +1574,19 @@ fn main() -> u8 {
         os::write_stdout(spec::spec_text().as_slice());
         return 0;
     }
-    let args = match parse_cli(argc) {
+    let mut args = match parse_cli(argc) {
         Some(a) => a,
         None => return usage(),
     };
+    if args.root_dir.len() > 0 {
+        // Font discovery reads host paths, so it must finish before the sandbox is active.
+        args.sans = ttf::load_sans_pair();
+    }
     if cmd == b"batch" {
         return cmd_batch(&args);
     }
-    if cmd == b"mcp" {
-        return mcp::run_mcp(args.embed_font.as_slice(), args.compress_mode, args.root_dir.as_slice());
+    if cmd == b"mcp" || cmd == b"--mcp" {
+        return mcp::run_mcp(args.embed_font.as_slice(), args.compress_mode, args.root_dir.as_slice(), &args.sans);
     }
     if args.root_dir.len() > 0 && !sandbox::set_root(args.root_dir.as_slice()) {
         return fail(b"invalid --root directory");

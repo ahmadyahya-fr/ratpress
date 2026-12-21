@@ -343,9 +343,12 @@ fn set_margin(l: &mut L, c: &Cmd) {
     }
 }
 
-pub fn apply_embed_font(l: &mut L, spec: &[u8], bold_spec: &[u8]) -> bool {
+/// Load `spec` as the document font. `sans` is the built-in font preloaded at startup, if any;
+/// without it, `sans` is searched for on disk, which only works while no --root is active.
+pub fn apply_embed_font(l: &mut L, spec: &[u8], bold_spec: &[u8], sans: &Option<(TtfFont, Option<TtfFont>)>) -> bool {
     if spec == b"sans" {
-        match ttf::load_sans_pair() {
+        let pair = if sans.is_some() { ttf::copy_pair(sans) } else { ttf::load_sans_pair() };
+        match pair {
             Some((r, b)) => {
                 l.font_reg = Some(r);
                 l.font_bold = b;
@@ -371,13 +374,13 @@ pub fn apply_embed_font(l: &mut L, spec: &[u8], bold_spec: &[u8]) -> bool {
     }
 }
 
-fn set_font(l: &mut L, c: &Cmd) {
+fn set_font(l: &mut L, c: &Cmd, sans: &Option<(TtfFont, Option<TtfFont>)>) {
     let spec = c.arg(0);
     if spec.len() == 0 {
         syntax(l, c.line, b"font needs 'sans' or a .ttf file path");
         return;
     }
-    if !apply_embed_font(l, spec, c.arg(1)) {
+    if !apply_embed_font(l, spec, c.arg(1), sans) {
         if spec == b"sans" {
             syntax(l, c.line, b"cannot find sans TrueType font; place OpenSauceSans-Regular.ttf in ./fonts/ beside ratpress, install system sans fonts, or pass --embed-font /path/to/font.ttf");
         } else {
@@ -394,7 +397,7 @@ fn set_band(l: &mut L, c: &Cmd) {
 }
 
 /// Settings and structure commands. Returns false if `c` is not one.
-fn setting(l: &mut L, c: &Cmd) -> bool {
+fn setting(l: &mut L, c: &Cmd, sans: &Option<(TtfFont, Option<TtfFont>)>) -> bool {
     let k = c.kw.as_slice();
     if k == b"doc" || k == b"deck" {
         set_format(l, c);
@@ -403,7 +406,7 @@ fn setting(l: &mut L, c: &Cmd) -> bool {
     } else if k == b"margin" {
         set_margin(l, c);
     } else if k == b"font" {
-        set_font(l, c);
+        set_font(l, c, sans);
     } else if k == b"header" || k == b"footer" {
         set_band(l, c);
     } else if k == b"page" || k == b"slide" {
@@ -516,11 +519,11 @@ fn element(l: &mut L, c: &Cmd) {
     else if k == b"subtotal" || k == b"total" { syntax(l, c.line, b"`subtotal`/`total` must follow a `table`"); }
 }
 
-fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
+fn step(l: &mut L, cmds: &Vec<Cmd>, i: usize, sans: &Option<(TtfFont, Option<TtfFont>)>) -> usize {
     let c = &cmds[i];
     l.cur_line = c.line;
     let k = c.kw.as_slice();
-    if setting(l, c) {
+    if setting(l, c, sans) {
         return i + 1;
     }
     if k == b"kpi" {
@@ -551,6 +554,7 @@ pub fn run_opts(
     compress_mode: u8,
     pre_reg: Option<TtfFont>,
     pre_bold: Option<TtfFont>,
+    sans: &Option<(TtfFont, Option<TtfFont>)>,
 ) -> L {
     let mut l = new_state();
     l.issues = parse_errs;
@@ -560,7 +564,7 @@ pub fn run_opts(
     if pre_reg.is_some() {
         l.font_reg = pre_reg;
         l.font_bold = pre_bold;
-    } else if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"") {
+    } else if embed_font.len() > 0 && !apply_embed_font(&mut l, embed_font, b"", sans) {
         if embed_font == b"sans" {
             syntax(&mut l, 0, b"cannot find sans TrueType font; place OpenSauceSans-Regular.ttf in ./fonts/ beside ratpress, install system sans fonts, or pass --embed-font /path/to/font.ttf");
         } else {
@@ -569,14 +573,14 @@ pub fn run_opts(
     }
     let mut i: usize = 0;
     while i < cmds.len() {
-        i = step(&mut l, cmds, i);
+        i = step(&mut l, cmds, i, sans);
     }
     ensure_page(&mut l);
     l
 }
 
 pub fn run(cmds: &Vec<Cmd>, parse_errs: Vec<Issue>, embed_font: &[u8], verify_totals: bool) -> L {
-    run_opts(cmds, parse_errs, embed_font, verify_totals, 0, 0, None, None)
+    run_opts(cmds, parse_errs, embed_font, verify_totals, 0, 0, None, None, &None)
 }
 
 /// Index just past a run of consecutive commands with keyword `kw`.

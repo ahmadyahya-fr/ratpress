@@ -445,7 +445,7 @@ def main():
         # 12. render_preset (invoice + Factur-X)
         json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "render_preset", "arguments": {"preset": "invoice", "data": inv_data, "output_path": str(mcp_pdf_inv), "attach_xml": str(xml_path), "facturx": True}}}),
     ]
-    r = run_cli(["mcp", "--embed-font", "sans"], stdin_data=("\n".join(mcp_reqs) + "\n").encode())
+    r = run_cli(["mcp", "--root", str(tmp), "--embed-font", "sans"], stdin_data=("\n".join(mcp_reqs) + "\n").encode())
     check(r.returncode == 0, "ratpress mcp exits cleanly on EOF", r.stderr.decode())
     lines = [l for l in r.stdout.decode().splitlines() if l.strip()]
     # 12 inputs minus 1 notification = 11 responses!
@@ -484,7 +484,7 @@ def main():
     print("== 7. 1,000-call MCP Arena Soak Test (RSS drift <= 64 KiB)")
     soak_pdf = tmp / "mcp_soak.pdf"
     proc = subprocess.Popen(
-        [BIN, "mcp", "--embed-font", "sans"],
+        [BIN, "mcp", "--root", str(tmp), "--embed-font", "sans"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -701,7 +701,7 @@ def main():
         json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "render_document", "arguments": {"source": 'doc a4\nh1 "X"\n', "output_path": str(tmp / "fx_m.pdf"), "facturx": True}}}),
         json.dumps({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "validate_document", "arguments": {"source": 'doc a4\nimage "-" 80\n'}}}),
     ]) + "\n"
-    r_mh = run_bin(["mcp"], stdin_data=mcp_hard.encode("utf-8"))
+    r_mh = run_bin(["mcp", "--root", str(tmp)], stdin_data=mcp_hard.encode("utf-8"))
     mh_lines = [l for l in r_mh.stdout.decode("utf-8").splitlines() if l.strip()]
     check(len(mh_lines) == 6, f"MCP hardening emitted 6 responses for 7 inputs (0 for bad notification), got {len(mh_lines)}")
     if len(mh_lines) == 6:

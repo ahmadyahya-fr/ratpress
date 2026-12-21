@@ -5,6 +5,8 @@ use crate::util;
 const EINTR: isize = -4;
 
 pub struct TtfFont {
+    /// File path the font was loaded from, as opened.
+    pub path: Vec<u8>,
     pub name: Vec<u8>,
     pub data: Vec<u8>,
     pub upm: i32,
@@ -182,15 +184,45 @@ fn scale_pdf(v: i32, upm: i32) -> i32 {
 
 pub fn load_trusted(path: &[u8], name: &[u8]) -> Option<TtfFont> {
     let data = read_bytes_trusted(path)?;
-    parse_ttf_bytes(data, name)
+    parse_ttf_bytes(data, path, name)
 }
 
 pub fn load(path: &[u8], name: &[u8]) -> Option<TtfFont> {
     let data = read_bytes(path)?;
-    parse_ttf_bytes(data, name)
+    parse_ttf_bytes(data, path, name)
 }
 
-fn parse_ttf_bytes(data: Vec<u8>, name: &[u8]) -> Option<TtfFont> {
+fn copy_loaded(f: &TtfFont) -> TtfFont {
+    TtfFont {
+        path: util::to_vec(f.path.as_slice()),
+        name: util::to_vec(f.name.as_slice()),
+        data: util::to_vec(f.data.as_slice()),
+        upm: f.upm,
+        bbox: f.bbox,
+        ascent: f.ascent,
+        descent: f.descent,
+        widths: f.widths,
+        gids: f.gids,
+    }
+}
+
+/// Copy of a font retained by the batch / MCP server, for a request that may replace it.
+pub fn copy_font(font: &Option<TtfFont>) -> Option<TtfFont> {
+    match font {
+        Some(f) => Some(copy_loaded(f)),
+        None => None,
+    }
+}
+
+/// Copy of the `sans` pair preloaded at startup, if there is one.
+pub fn copy_pair(pair: &Option<(TtfFont, Option<TtfFont>)>) -> Option<(TtfFont, Option<TtfFont>)> {
+    match pair {
+        Some((r, b)) => Some((copy_loaded(r), copy_font(b))),
+        None => None,
+    }
+}
+
+fn parse_ttf_bytes(data: Vec<u8>, path: &[u8], name: &[u8]) -> Option<TtfFont> {
     if data.len() < 12 { return None; }
     let sfnt = u32_be(data.as_slice(), 0);
     if sfnt != 0x0001_0000 && sfnt != 0x7472_7565 { return None; }
@@ -224,6 +256,7 @@ fn parse_ttf_bytes(data: Vec<u8>, name: &[u8]) -> Option<TtfFont> {
         c += 1;
     }
     Some(TtfFont {
+        path: util::to_vec(path),
         name: util::to_vec(name),
         data: data,
         upm: upm,
@@ -315,7 +348,12 @@ fn load_system_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
     None
 }
 
+/// Search the host for the built-in `sans` font. This opens fixed paths outside any --root and
+/// follows symlinks, so it refuses to run once the sandbox is active.
 pub fn load_sans_pair() -> Option<(TtfFont, Option<TtfFont>)> {
+    if crate::sandbox::is_active() {
+        return None;
+    }
     if let Some(ed) = exe_dir() {
         let d1 = join_path(ed.as_slice(), b"fonts");
         if let Some(pair) = load_pair_in_dir(d1.as_slice()) {

@@ -86,3 +86,6 @@ jobs:
 
       - name: Run v1.5 test suite (test_v15.py)
         run: python3 tools/test_v15.py
+
+      - name: Run v1.5.2 test suite (test_v152.py)
+        run: python3 tools/test_v152.py

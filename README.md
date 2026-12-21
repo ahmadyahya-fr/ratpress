@@ -42,12 +42,42 @@ ratpress ships as a static Linux x86_64 binary. On macOS (Intel or Apple Silicon
 ```bash
 git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress
 docker build --platform linux/amd64 -t ratpress:1.5.1 .
-docker run --rm --platform linux/amd64 -v "$PWD:/work" ratpress:1.5.1 \
+docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.1 \
   render examples/invoice_template.ratpress --data examples/atelier_solis.json \
   --embed-font sans --verify-totals -o /work/out.pdf
 ```
 
-`--platform linux/amd64` is needed on Apple Silicon (Docker Desktop runs it through Rosetta/QEMU). On Windows PowerShell, use `-v "${PWD}:/work"`.
+`--platform linux/amd64` is needed on Apple Silicon (Docker Desktop runs it through Rosetta/QEMU). On Windows PowerShell, use `-v "${PWD}:/work"` and drop the `--user` option.
+
+The container runs as the unprivileged user `65534:65534`, not root. `/work` (the working directory) and `/out` inside the image are writable by it, but a bind mount keeps the ownership of the host directory. On a Linux host, pass `--user "$(id -u):$(id -g)"` as above, or mount a directory writable by uid 65534; otherwise the render fails with `cannot write output file`.
+
+## MCP server
+
+```bash
+ratpress mcp --root /path/to/workdir --embed-font sans
+```
+
+> **Breaking change in v1.5.2: `--root <dir>` is required.** `ratpress mcp` (also accepted as `ratpress --mcp`) without `--root` now prints an error to stderr and exits with status 2 instead of starting with access to the whole filesystem.
+>
+> **Migration:** add `--root /path/to/workdir` to the command in your MCP client configuration. Every path a client names (`output_path`, `attach_xml`, images, fonts, including those inside preset `data`) must be inside that directory. Relative paths are resolved against it, and absolute paths outside it are refused. The bundled `sans` font and a font given with `--embed-font` on the server command line are loaded at startup and may live elsewhere; fonts are not searched for again after that.
+
+```json
+{"mcpServers": {"ratpress": {"command": "/path/to/ratpress", "args": ["mcp", "--root", "/path/to/workdir"]}}}
+```
+
+## Supported characters
+
+Text is rendered in Windows-1252: Western European letters (`François`, `é`, `à`, `ü`), `€`, `£`, dashes and curly quotes. Any other character, such as the `Ł` of `Łukasz`, is an `unsupported_char` error in every mode (`render`, `check`, presets, `batch`, MCP). The report has `"ok":false`, the CLI exits with status 1, and no PDF is written:
+
+```json
+{"type":"unsupported_char","line":0,"field":"client.name","codepoint":"U+0141","message":"unsupported character '\u0141' (U+0141) in 'client.name': only Windows-1252 characters can be rendered"}
+```
+
+`field` is the JSON path for preset data and the keyword (`p`, `h1`, `row`...) for `.ratpress` source, where `line` gives the line. Preset data is checked as a whole, including fields the preset does not print, except the top-level `logo`, `photo` and `qr`. Embedding a TrueType font does not extend the character set. Three characters have a fixed equivalent instead of an error: `→` becomes `->`, `−` (U+2212) becomes `-`, and the narrow no-break space becomes a no-break space.
+
+## Font reporting
+
+Reports for `render`, `check`, `batch` and the MCP tools carry a `font` field once the document has been laid out: the path of the regular TrueType file that was loaded (for example `"./fonts/OpenSauceSans-Regular.ttf"`), or `"base14"` when no font is embedded. Errors raised earlier, such as an unreadable input file, have no `font` field.
 
 ## Why ratpress
 
@@ -58,7 +88,7 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work" ratpress:1.5.1 \
 - **Polished Layout Components:** Headings (`kicker`, `h1`–`h3`), paragraphs, bullets, rounded status `badge` pills, aligned `kv` metadata grids, accent-aware highlighted `kpi` cards, horizontal `bar` charts, multi-column layouts (`columns 2..4`), `callout` cards, absolute `box` positioning, `divider`, and `spacer`.
 - **Smart Tables & Opt-In Subtotal/Total Checks (`--verify-totals`):** Header fill, `>` right-alignment hints, numeric auto-alignment, zebra striping, wrapped cells, repeated headers across page breaks, and `subtotal` / `subtotal auto` / `total` summary rows. Pass `--verify-totals` to verify explicit `subtotal` and `total` rows against preceding line items and adjustments The `invoice` preset always computes line totals (`qty * unit_price`), discounts, per-rate VAT and the Total TTC itself with a 0-cent tolerance.
 - **Pure-Rattle JSON Templates (`--data`):** `{{key}}`, dotted paths (`{{client.name}}`), and repeating `{{#each items}}...{{/each}}` blocks with strict missing-key diagnostics.
-- **Factur-X PDF/A-3b with Strict Cross-Validation:** `--attach-xml invoice.xml --facturx` embeds a UN/CEFACT CII XML as `factur-x.xml`. The XML must be a structurally valid `CrossIndustryInvoice`, and its `GrandTotalAmount` / `DuePayableAmount`, `ExchangedDocument/ID` and `InvoiceCurrencyCode` must agree with the invoice data — for `--preset invoice` and for custom templates rendered with `--data` (also through the MCP server). Any mismatch exits non-zero and writes no PDF.
+- **Factur-X PDF/A-3b with Strict Cross-Validation:** `--attach-xml invoice.xml --facturx` embeds a UN/CEFACT CII XML as `factur-x.xml`. The XML must be a structurally valid `CrossIndustryInvoice`, and its `GrandTotalAmount` / `DuePayableAmount`, `ExchangedDocument/ID` and `InvoiceCurrencyCode` must agree with the invoice data — for `--preset invoice` and for custom templates rendered with `--data` (also through the MCP server). Any mismatch exits non-zero and writes no PDF. Without `--facturx`, the XML is attached under its own file name, which must be printable ASCII.
 - **Deterministic Linter:** Reports `overflow`, `overlap`, `margin`, `contrast` (WCAG 2.1), `math_mismatch` (opt-in), `orphan`, `wrap_truncated`, and `syntax` issues as structured JSON with exact line numbers.
 
 ## Reproducible Benchmarks
@@ -87,6 +117,11 @@ Performance and file-size ratios versus headless browser PDF engines depend on h
 
 ## Release Notes
 
+- **v1.5.2 (unreleased)**
+  - **Breaking:** `ratpress mcp` refuses to start without `--root <dir>` (see [MCP server](#mcp-server) for the migration).
+  - **Breaking:** characters outside Windows-1252 are an `unsupported_char` error and no PDF is written. They used to be printed as `?`.
+  - JSON reports include the loaded `font`.
+  - The Docker image runs as `65534:65534`.
 - **v1.5.1 highlights** — Factur-X cross-validation now covers the invoice number (`ExchangedDocument/ID`) and currency (`InvoiceCurrencyCode`, with `€`/`$`/`£` mapped to `EUR`/`USD`/`GBP`) as well as the totals, and applies to custom templates rendered with `--data` (CLI and MCP), not only `--preset invoice`. Also: strict CII structure validation, 1-page invoice pagination, hardened PNG/JPEG decoding (fuzzed under `qpdf --check`), strict invoice math, a `NOTICE` file, and MCP `serverInfo.version` `1.5.1`.
 - [v1.5 — `--root` sandbox, `/ToUnicode` CMap & Factur-X PDF/A-3b, Palette PNG, Vector QR V1–V40, wide `kv` polish](docs/v1.5.md)
 - [v1.4 — General-purpose presets (`invoice`, `report`, `resume`, `letter`, `proposal`), JPEG/PNG images, vector QR, Factur-X PDF/A-3b, stdio MCP server](docs/v1.4.md)
@@ -101,6 +136,7 @@ Performance and file-size ratios versus headless browser PDF engines depend on h
 ./tools/test.sh
 python3 tools/test_v14.py
 python3 tools/test_v15.py
+python3 tools/test_v152.py
 
 # Run multi-threaded randomized fuzzer (3,600 cases)
 python3 tools/fuzz_ratpress.py

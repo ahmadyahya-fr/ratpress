@@ -29,7 +29,7 @@ WORDS = [
     "European", "Commercial", "Balance", "Settlement", "Performance", "Metric",
     "Breakdown", "Schedule", "Milestone", "Executive", "Briefing", "Analysis",
     "Crédit", "Résumé", "Café", "Naïve", "Über", "Español", "€1,250.00", "£420",
-    "100%", "Q4–2026", "v1.1", "—", "…", "©", "®", "™", "α/β", "12.5×",
+    "100%", "Q4–2026", "v1.1", "—", "…", "©", "®", "™", "ø/ß", "12.5×",
 ]
 
 

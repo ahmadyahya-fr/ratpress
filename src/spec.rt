@@ -5,7 +5,8 @@ use crate::util::push;
 fn part1(out: &mut Vec<u8>) {
     push(out, b"RATPRESS v1.2 - declarative PDF documents & 16:9 slide decks. One command per line.
 Strings use \"double quotes\" (escapes: \\\" \\\\ \\n). Lines starting with # are comments.
-Units are points (1pt = 1/72in). UTF-8 Latin-1 text, dashes, quotes, bullet and euro are supported.
+Units are points (1pt = 1/72in). Input is UTF-8; text must fit Windows-1252 (Western European letters,
+dashes, quotes, bullet, euro). Any other character is an unsupported_char error and no PDF is written.
 
 SETUP (put first)
   doc A4 | doc letter       portrait document, 595x842 / 612x792pt, auto page breaks

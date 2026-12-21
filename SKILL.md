@@ -66,22 +66,30 @@ Checks 3 and 4 run only when the value is present on both sides. Element names m
 
 Exit codes are `0` when there are no errors, `1` when there are lint, syntax, math or Factur-X cross-check errors, and `2` for usage or I/O failures (including an invalid Factur-X XML file). Size/speed modes: `--auto` (default), `--compact`, `--fast`.
 
+Reports include `font`: the path of the TrueType file that was loaded, or `"base14"`.
+
+## Characters
+
+Text must fit Windows-1252 (Western European letters, `€`, `£`, dashes, curly quotes). Anything else (`Łukasz`, `Černý`, Cyrillic, CJK, emoji) is an `unsupported_char` error with its `codepoint`, `field` and `line`, and no PDF is written. Embedding a font does not change this. Do not silently transliterate names: ask the user which spelling to use. QR payloads and file paths may contain any character.
+
 ## Sandbox (`--root <dir>`)
 
-`--root <dir>` (on `render`, `check`, `batch`, `mcp`) confines every path a document or request names — input, `--data`, images, `--attach-xml`, output — to that directory. Absolute paths outside it, `..`, symlinks, FIFOs and devices are refused. Always pass it when rendering untrusted input or running a server.
+`--root <dir>` (on `render`, `check`, `batch`, `mcp`) confines every path a document or request names — input, `--data`, images, `--attach-xml`, output — to that directory. Absolute paths outside it, `..`, symlinks, FIFOs and devices are refused. It is **required** for `mcp`; pass it as well whenever you render untrusted input.
 
 ## MCP server & batch mode
 
-`ratpress mcp [--root <dir>] [--embed-font sans]` is a stdio JSON-RPC 2.0 MCP server (`serverInfo.version` `1.5.1`) with four tools:
+`ratpress mcp --root <dir> [--embed-font sans]` is a stdio JSON-RPC 2.0 MCP server (`serverInfo.version` `1.5.1`) with four tools:
 
 | Tool | Purpose |
 |---|---|
 | `render_document` | `.ratpress` `source` (+ optional `data`) → PDF at `output_path`. |
 | `render_preset` | `preset` + `data` → PDF at `output_path`. |
-| `validate_document` | Dry-run lint of `source` or `preset` + `data`; writes nothing. |
+| `validate_document` | Dry-run lint of `source` or `preset` + `data`; writes nothing. `check_document` is accepted as an alias. |
 | `list_presets` | Preset catalog. |
 
-Render tools accept `embed_font`, `locale`, `verify_totals`, `mode`, `attach_xml` and `facturx`, and apply the same Factur-X checks as the CLI. `ratpress batch` reads one JSON request per line (`preset` + `data`, or `input` / `source`, plus `output`) and prints one JSON result per line.
+**Breaking change in v1.5.2:** `ratpress mcp` (or `ratpress --mcp`) without `--root <dir>` prints an error to stderr and exits 2. Migration: start it with `ratpress mcp --root /path/to/workdir`. All client paths must be inside that directory; relative paths are resolved against it.
+
+Render tools accept `embed_font`, `locale`, `verify_totals`, `mode`, `attach_xml` and `facturx`, and apply the same Factur-X checks as the CLI. Without `facturx`, the `attach_xml` file name must be printable ASCII. `ratpress batch` reads one JSON request per line (`preset` + `data`, or `input` / `source`, plus `output`) and prints one JSON result per line.
 
 ## Images & QR codes
 
@@ -91,7 +99,7 @@ Render tools accept `embed_font`, `locale`, `verify_totals`, `mode`, `attach_xml
 ## Install & run
 
 - **Linux x86_64:** unzip the release from `https://github.com/ahmadyahya-fr/ratpress/releases` and run `./ratpress`. Check it is static with `readelf -d ./ratpress` (no `NEEDED` entries).
-- **macOS / Windows / other:** `git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress && docker build --platform linux/amd64 -t ratpress:1.5.1 .`, then `docker run --rm --platform linux/amd64 -v "$PWD:/work" ratpress:1.5.1 render ... -o /work/out.pdf`.
+- **macOS / Windows / other:** `git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress && docker build --platform linux/amd64 -t ratpress:1.5.1 .`, then `docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.1 render ... -o /work/out.pdf`. The image runs as uid 65534 by default, so on Linux keep `--user` (or mount a directory that uid can write).
 
 ## Elements at a glance
 
@@ -138,4 +146,5 @@ ratpress render examples/invoice_template.ratpress --data examples/atelier_solis
 | `orphan` (warning) | Heading sits at page bottom with nothing below it. |
 | `wrap_truncated` (warning) | A single text block exceeded 2,001 wrapped lines. Split into paragraphs. |
 | `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. Also: invoice preset arithmetic errors, and a Factur-X XML total that differs from the invoice total. |
+| `unsupported_char` | A character outside Windows-1252, or input that is not valid UTF-8. Replace the character named by `codepoint` in `field` / at `line`. |
 | `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, unterminated quote, an unreadable or corrupt image, or a Factur-X invoice number / currency that differs from the invoice data. |

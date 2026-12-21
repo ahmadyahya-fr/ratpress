@@ -12,6 +12,7 @@ use crate::parser;
 use crate::pdf;
 use crate::presets;
 use crate::table;
+use crate::ttf;
 use crate::ttf::TtfFont;
 use crate::util;
 use crate::util::push;
@@ -19,40 +20,27 @@ use crate::util::push;
 const EINTR: isize = -4;
 const MAX_MCP_LINE: usize = 2 * 1024 * 1024;
 
-fn push_json_utf8(out: &mut Vec<u8>, s: &[u8]) {
-    let hex = b"0123456789abcdef";
-    out.push(b'"');
-    for &c in s.iter() {
-        if c == b'"' {
-            push(out, b"\\\"");
-        } else if c == b'\\' {
-            push(out, b"\\\\");
-        } else if c == b'\n' {
-            push(out, b"\\n");
-        } else if c == b'\r' {
-            push(out, b"\\r");
-        } else if c == b'\t' {
-            push(out, b"\\t");
-        } else if c < 0x20 {
-            push(out, b"\\u00");
-            out.push(hex[(c >> 4) as usize]);
-            out.push(hex[(c & 0xF) as usize]);
-        } else {
-            out.push(c);
-        }
+/// Ids are echoed back, so a string id must be valid Unicode: unpaired \u surrogates and
+/// malformed UTF-8 have no faithful JSON output.
+fn is_valid_unicode(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (cp, n) = util::decode_utf8(s, i);
+        if cp >= util::BAD_UTF8 || (cp >= 0xD800 && cp < 0xE000) { return false; }
+        i += n;
     }
-    out.push(b'"');
+    true
 }
 
 fn is_valid_rpc_id(v: &JVal) -> bool {
-    v.kind == json::J_STR || (v.kind == json::J_NUM && v.text.len() > 0) || v.kind == json::J_NULL
+    (v.kind == json::J_STR && is_valid_unicode(v.text.as_slice())) || (v.kind == json::J_NUM && v.text.len() > 0) || v.kind == json::J_NULL
 }
 
 fn push_id(out: &mut Vec<u8>, id_opt: Option<&JVal>) {
     match id_opt {
         Some(v) => {
             if v.kind == json::J_STR {
-                push_json_utf8(out, v.text.as_slice());
+                util::push_json_utf8(out, v.text.as_slice());
             } else if v.kind == json::J_NUM && v.text.len() > 0 {
                 push(out, v.text.as_slice());
             } else {
@@ -133,6 +121,7 @@ fn handle_tool_call(
     flate_ctx: &mut FlateCtx,
     ret_reg: &mut Option<TtfFont>,
     ret_bold: &mut Option<TtfFont>,
+    sans: &Option<(TtfFont, Option<TtfFont>)>,
 ) {
     let name = match opt_str(params, b"name") {
         Some(n) => n,
@@ -164,7 +153,8 @@ fn handle_tool_call(
 
     let is_render_doc = name == b"render_document";
     let is_render_preset = name == b"render_preset";
-    let is_validate = name == b"validate_document";
+    // check_document is accepted as an alias (it matches the CLI verb); tools/list names one tool.
+    let is_validate = name == b"validate_document" || name == b"check_document";
     if !is_render_doc && !is_render_preset && !is_validate {
         emit_rpc_error(id_opt, -32602, b"unknown tool name");
         return;
@@ -252,6 +242,10 @@ fn handle_tool_call(
         };
         let expanded = match json::obj_get(tool_args, b"data") {
             Some(dv) if dv.kind == json::J_OBJ => json::expand(src_raw, dv, &mut errs),
+            Some(dv) if dv.kind != json::J_NULL => {
+                emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"data must be a JSON object (file paths are not accepted)\"}", true);
+                return;
+            }
             _ => util::to_vec(src_raw),
         };
         parser::parse(expanded.as_slice(), &mut cmds, &mut errs);
@@ -264,12 +258,15 @@ fn handle_tool_call(
             break;
         }
     }
+    // A document `font` line replaces the default, so it gets a copy. Reloading the default from
+    // disk would fail when it lives outside --root.
+    let copy_retained = use_retained && has_doc_font;
     let use_retained = use_retained && !has_doc_font;
-    let pre_reg = if use_retained { ret_reg.take() } else { None };
-    let pre_bold = if use_retained { ret_bold.take() } else { None };
+    let pre_reg = if use_retained { ret_reg.take() } else if copy_retained { ttf::copy_font(ret_reg) } else { None };
+    let pre_bold = if use_retained { ret_bold.take() } else if copy_retained { ttf::copy_font(ret_bold) } else { None };
     let mut prof = crate::prof_new(false);
     let mut l = crate::build_from_cmds(
-        &cmds, errs, embed_slice, effective_verify, locale, mode, pre_reg, pre_bold, &mut prof,
+        &cmds, errs, embed_slice, effective_verify, locale, mode, pre_reg, pre_bold, sans, &mut prof,
     );
 
     if !is_validate {
@@ -302,7 +299,7 @@ fn handle_tool_call(
                 }
                 let mut err_buf: Vec<u8> = Vec::with_capacity(96);
                 push(&mut err_buf, b"{\"ok\":false,\"error\":");
-                push_json_utf8(&mut err_buf, msg);
+                util::push_json_utf8(&mut err_buf, msg);
                 push(&mut err_buf, b"}");
                 emit_tool_result(id_opt, err_buf.as_slice(), true);
                 return;
@@ -325,6 +322,7 @@ fn handle_tool_call(
         util::push_uint(&mut payload, l.pages.len() as u64);
         push(&mut payload, b",\"elements\":");
         util::push_uint(&mut payload, l.elems.len() as u64);
+        crate::push_font_field(&mut payload, &l);
         push(&mut payload, b",\"errors\":");
         crate::json_list(&mut payload, &l.issues, true);
         push(&mut payload, b",\"warnings\":");
@@ -339,6 +337,8 @@ fn handle_tool_call(
     }
 
     let bytes = pdf::write_with_ctx(&l, flate_ctx);
+    let mut font_field: Vec<u8> = Vec::new();
+    crate::push_font_field(&mut font_field, &l);
     if use_retained {
         *ret_reg = l.font_reg.take();
         *ret_bold = l.font_bold.take();
@@ -349,9 +349,10 @@ fn handle_tool_call(
     }
     let mut payload: Vec<u8> = Vec::with_capacity(256);
     push(&mut payload, b"{\"ok\":true,\"output\":");
-    util::push_json_str(&mut payload, out_path);
+    util::push_json_utf8(&mut payload, out_path);
     push(&mut payload, b",\"pages\":");
     util::push_uint(&mut payload, l.pages.len() as u64);
+    push(&mut payload, font_field.as_slice());
     push(&mut payload, b",\"bytes\":");
     util::push_uint(&mut payload, bytes.len() as u64);
     push(&mut payload, b",\"warnings\":");
@@ -367,6 +368,7 @@ fn process_mcp_line(
     flate_ctx: &mut FlateCtx,
     ret_reg: &mut Option<TtfFont>,
     ret_bold: &mut Option<TtfFont>,
+    sans: &Option<(TtfFont, Option<TtfFont>)>,
 ) {
     let req = match json::parse(line) {
         Some(v) => {
@@ -384,7 +386,7 @@ fn process_mcp_line(
     let id_opt = json::obj_get(&req, b"id");
     if let Some(idv) = id_opt {
         if !is_valid_rpc_id(idv) {
-            emit_rpc_error(None, -32600, b"Invalid Request: id must be string, number, or null");
+            emit_rpc_error(None, -32600, b"Invalid Request: id must be a valid Unicode string, number, or null");
             return;
         }
     }
@@ -422,7 +424,7 @@ fn process_mcp_line(
     if method == b"tools/call" {
         match json::obj_get(&req, b"params") {
             Some(p) if p.kind == json::J_OBJ => {
-                handle_tool_call(id_opt, p, default_embed, default_mode, flate_ctx, ret_reg, ret_bold);
+                handle_tool_call(id_opt, p, default_embed, default_mode, flate_ctx, ret_reg, ret_bold, sans);
             }
             _ => emit_rpc_error(id_opt, -32602, b"Invalid params: expected object"),
         }
@@ -432,7 +434,11 @@ fn process_mcp_line(
     emit_rpc_error(id_opt, -32601, b"Method not found");
 }
 
-pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8]) -> u8 {
+pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8], sans: &Option<(TtfFont, Option<TtfFont>)>) -> u8 {
+    if root_dir.len() == 0 {
+        os::write_stderr(b"error: MCP mode requires --root <dir> for filesystem sandboxing: every path a client names is confined to that directory.\nStart the server with: ratpress mcp --root /path/to/workdir\n");
+        return 2;
+    }
     if !hybrid::arena_init(16 * 1024 * 1024) {
         emit_rpc_error(None, -32000, b"cannot allocate MCP request arena");
         return 2;
@@ -444,11 +450,11 @@ pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8]) -> u8 {
     let mut ret_bold: Option<TtfFont> = None;
     let embed_init: &[u8] = if default_embed.len() > 0 { default_embed } else { b"sans" };
     let mut tmp_l = layout::new_state();
-    if layout::apply_embed_font(&mut tmp_l, embed_init, b"") {
+    if layout::apply_embed_font(&mut tmp_l, embed_init, b"", sans) {
         ret_reg = tmp_l.font_reg.take();
         ret_bold = tmp_l.font_bold.take();
     }
-    if root_dir.len() > 0 && !crate::sandbox::set_root(root_dir) {
+    if !crate::sandbox::set_root(root_dir) {
         os::write_stderr(b"error: invalid --root directory\n");
         return 1;
     }
@@ -477,7 +483,7 @@ pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8]) -> u8 {
                     let trimmed = util::trim(line_buf.as_slice());
                     if trimmed.len() > 0 {
                         hybrid::arena_enter();
-                        process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+                        process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold, sans);
                         hybrid::arena_exit();
                     }
                 }
@@ -500,7 +506,7 @@ pub fn run_mcp(default_embed: &[u8], default_mode: u8, root_dir: &[u8]) -> u8 {
         let trimmed = util::trim(line_buf.as_slice());
         if trimmed.len() > 0 {
             hybrid::arena_enter();
-            process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold);
+            process_mcp_line(trimmed, embed_init, default_mode, &mut flate_ctx, &mut ret_reg, &mut ret_bold, sans);
             hybrid::arena_exit();
         }
     }

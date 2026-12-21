@@ -147,6 +147,38 @@ pub fn is_valid_preset(name: &[u8]) -> bool {
         || name == b"letter" || name == b"proposal"
 }
 
+/// Check every string in preset data for characters that cannot be rendered, reporting its
+/// JSON path. The whole tree is scanned, so a field that steers the output without being
+/// printed (such as `currency`) cannot be misread silently either. The top-level `logo`,
+/// `photo` (file paths) and `qr` (UTF-8 payload) are not drawn as text and may hold anything.
+fn check_data(v: &JVal, path: &mut Vec<u8>, errs: &mut Vec<Issue>) {
+    if v.kind == json::J_STR {
+        parser::check_text(v.text.as_slice(), path.as_slice(), errs);
+        return;
+    }
+    let keep = path.len();
+    let mut i: usize = 0;
+    while i < v.arr.len() {
+        path.push(b'[');
+        util::push_uint(path, i as u64);
+        path.push(b']');
+        check_data(&v.arr[i], path, errs);
+        path.truncate(keep);
+        i += 1;
+    }
+    i = 0;
+    while i < v.keys.len() {
+        let k = v.keys[i].as_slice();
+        if keep > 0 || (k != b"logo" && k != b"photo" && k != b"qr") {
+            if keep > 0 { path.push(b'.'); }
+            util::push(path, k);
+            check_data(&v.vals[i], path, errs);
+            path.truncate(keep);
+        }
+        i += 1;
+    }
+}
+
 pub fn build(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>) -> Vec<Cmd> {
     let mut unused_total: Option<i64> = None;
     build_with_total(preset, root, locale, errs, &mut unused_total)
@@ -154,6 +186,8 @@ pub fn build(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>) -> V
 
 /// Like `build`, and for the invoice preset also reports the computed Total (TTC) in cents.
 pub fn build_with_total(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
+    let mut path: Vec<u8> = Vec::new();
+    check_data(root, &mut path, errs);
     if preset == b"invoice" {
         return invoice::build_cmds(root, locale, errs, total_out);
     }

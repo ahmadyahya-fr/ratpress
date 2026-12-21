@@ -185,6 +185,9 @@ pub const I_CONTRAST: u8 = 4;
 pub const I_ORPHAN: u8 = 5;
 pub const I_WRAP_TRUNCATED: u8 = 6;
 pub const I_MATH: u8 = 7;
+/// Character outside Windows-1252 (or invalid UTF-8). `val` is the util::decode_utf8 value,
+/// and `field` the keyword or JSON path.
+pub const I_CHAR: u8 = 8;
 
 pub struct Issue {
     pub err: bool,
@@ -195,12 +198,22 @@ pub struct Issue {
     pub val: i64,
     pub req: i64,
     pub msg: Vec<u8>,
+    /// `msg` is UTF-8 when set, WinAnsi otherwise.
+    pub msg_utf8: bool,
+    pub field: Vec<u8>,
 }
 
 pub fn issue(err: bool, kind: u8, page: usize, line: u32, val: i64, msg: &[u8]) -> Issue {
     let mut m = Vec::new();
     m.extend_from_slice(msg);
-    Issue { err: err, kind: kind, page: page, line: line, other: 0, val: val, req: 0, msg: m }
+    Issue { err: err, kind: kind, page: page, line: line, other: 0, val: val, req: 0, msg: m, msg_utf8: false, field: Vec::new() }
+}
+
+/// An `issue` whose message quotes UTF-8 input that WinAnsi may not be able to carry.
+pub fn issue_utf8(err: bool, kind: u8, page: usize, line: u32, val: i64, msg: &[u8]) -> Issue {
+    let mut is = issue(err, kind, page, line, val, msg);
+    is.msg_utf8 = true;
+    is
 }
 
 pub fn issue_name(k: u8) -> &'static [u8] {
@@ -211,5 +224,6 @@ pub fn issue_name(k: u8) -> &'static [u8] {
     if k == I_CONTRAST { return b"contrast"; }
     if k == I_WRAP_TRUNCATED { return b"wrap_truncated"; }
     if k == I_MATH { return b"math_mismatch"; }
+    if k == I_CHAR { return b"unsupported_char"; }
     b"orphan"
 }

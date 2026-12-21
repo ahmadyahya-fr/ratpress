@@ -1221,7 +1221,7 @@ try:
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "render_preset", "arguments": {
             "preset": "invoice", "data": study_inv, "locale": "en", "output_path": mcp_bad_pdf, "attach_xml": fx_bad_xml, "facturx": True}}},
     ]) + "\n").encode()
-    r_fm = run(["mcp", "--embed-font", "sans"], stdin_bytes=fx_mcp_in)
+    r_fm = run(["mcp", "--root", tmp, "--embed-font", "sans"], stdin_bytes=fx_mcp_in)
     fm = {json.loads(ln)["id"]: json.loads(ln) for ln in r_fm.stdout.decode().splitlines() if ln.strip()}
     check(fm.get(2, {}).get("result", {}).get("isError") is False and qpdf_ok(mcp_ok_pdf),
           "MCP render_preset invoice + matching Factur-X totals succeeds and passes qpdf --check")
@@ -1452,7 +1452,7 @@ try:
         mcp_call(8, "render_document", "tot", "m10_d_tot.pdf", source=ct_source_text),
         mcp_call(9, "render_document", "ok", "m10_d_after.pdf", source=ct_source_text),
     ]
-    r_m10 = run(["mcp", "--embed-font", "sans"], stdin_bytes=("\n".join(json.dumps(q) for q in mcp10) + "\n").encode())
+    r_m10 = run(["mcp", "--root", tmp, "--embed-font", "sans"], stdin_bytes=("\n".join(json.dumps(q) for q in mcp10) + "\n").encode())
     m10 = {json.loads(ln)["id"]: json.loads(ln) for ln in r_m10.stdout.decode().splitlines() if ln.strip()}
     check(m10.get(1, {}).get("result", {}).get("serverInfo", {}).get("version") == "1.5.1", "MCP initialize reports serverInfo.version == \"1.5.1\"")
 

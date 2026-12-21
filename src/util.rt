@@ -1,5 +1,6 @@
 // Byte-buffer helpers: number formatting, parsing, JSON escaping, checked financial math.
 use alloc::vec::Vec;
+use crate::ttf;
 
 pub fn push(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
@@ -232,19 +233,127 @@ pub fn push_json_str(out: &mut Vec<u8>, s: &[u8]) {
         } else if c < 32 || c == 127 {
             push(out, b"\\u00");
             push_hex2(out, c);
-        } else if c == 0x80 {
-            push(out, b"\\u20ac");
-        } else if c == 0x96 {
-            push(out, b"\\u2013");
-        } else if c == 0x97 {
-            push(out, b"\\u2014");
-        } else if c >= 128 && c < 160 {
-            out.push(b'?');
-        } else if c >= 160 {
-            push(out, b"\\u00");
-            push_hex2(out, c);
+        } else if c >= 128 {
+            let cp = ttf::winansi_to_unicode(c) as u32;
+            push_json_u16(out, if cp < 128 { REPLACEMENT } else { cp });
         } else {
             out.push(c);
+        }
+    }
+    out.push(b'"');
+}
+
+/// U+FFFD, used in JSON reports only, for bytes that have no character.
+const REPLACEMENT: u32 = 0xFFFD;
+
+/// Flag set on the value `decode_utf8` returns for a malformed byte (the byte is the low 8 bits).
+pub const BAD_UTF8: u32 = 0x8000_0000;
+
+/// Decode the UTF-8 sequence at s[i] into (code point, bytes consumed). A malformed, overlong
+/// or truncated sequence yields (BAD_UTF8 | byte, 1). Surrogates are returned as they are:
+/// they come from unpaired JSON \u escapes and callers report them by code point.
+pub fn decode_utf8(s: &[u8], i: usize) -> (u32, usize) {
+    let c = s[i] as u32;
+    if c < 0x80 {
+        return (c, 1);
+    }
+    let bad = (BAD_UTF8 | c, 1);
+    let n: usize = if c >= 0xF0 && c < 0xF5 { 4 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xC2 && c < 0xE0 { 2 } else { 0 };
+    if n == 0 || i + n > s.len() {
+        return bad;
+    }
+    let mut cp: u32 = if n == 4 { c & 0x07 } else if n == 3 { c & 0x0F } else { c & 0x1F };
+    let mut k: usize = 1;
+    while k < n {
+        let b = s[i + k] as u32;
+        if (b & 0xC0) != 0x80 {
+            return bad;
+        }
+        cp = (cp << 6) | (b & 0x3F);
+        k += 1;
+    }
+    if (n == 3 && cp < 0x800) || (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) {
+        return bad;
+    }
+    (cp, n)
+}
+
+/// "U+0141" style name of a code point (at least four upper-case hex digits).
+pub fn push_codepoint(out: &mut Vec<u8>, cp: u32) {
+    let digits = b"0123456789ABCDEF";
+    push(out, b"U+");
+    let mut shift: u32 = if cp > 0xFFFFF { 20 } else if cp > 0xFFFF { 16 } else { 12 };
+    loop {
+        out.push(digits[((cp >> shift) & 15) as usize]);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
+/// "0xE9" style name of a byte.
+pub fn push_hex_byte(out: &mut Vec<u8>, b: u8) {
+    let digits = b"0123456789ABCDEF";
+    push(out, b"0x");
+    out.push(digits[(b >> 4) as usize]);
+    out.push(digits[(b & 15) as usize]);
+}
+
+pub fn push_utf8(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+        return;
+    }
+    if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)) as u8);
+    } else {
+        if cp < 0x10000 {
+            out.push((0xE0 | (cp >> 12)) as u8);
+        } else {
+            out.push((0xF0 | (cp >> 18)) as u8);
+            out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        }
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+    }
+    out.push((0x80 | (cp & 0x3F)) as u8);
+}
+
+fn push_json_u16(out: &mut Vec<u8>, u: u32) {
+    push(out, b"\\u");
+    push_hex2(out, ((u >> 8) & 0xFF) as u8);
+    push_hex2(out, (u & 0xFF) as u8);
+}
+
+/// JSON string literal for UTF-8 input (paths, ids, diagnostics). The output is pure ASCII:
+/// every non-ASCII character is written as \uXXXX, with surrogate pairs above U+FFFF.
+pub fn push_json_utf8(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'"');
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+            out.push(c);
+            i += 1;
+        } else if c < 32 || c == 127 {
+            push_json_u16(out, c as u32);
+            i += 1;
+        } else if c < 128 {
+            out.push(c);
+            i += 1;
+        } else {
+            let (cp, n) = decode_utf8(s, i);
+            if cp >= BAD_UTF8 || (cp >= 0xD800 && cp < 0xE000) {
+                push_json_u16(out, REPLACEMENT);
+            } else if cp > 0xFFFF {
+                let v = cp - 0x10000;
+                push_json_u16(out, 0xD800 + (v >> 10));
+                push_json_u16(out, 0xDC00 + (v & 0x3FF));
+            } else {
+                push_json_u16(out, cp);
+            }
+            i += n;
         }
     }
     out.push(b'"');

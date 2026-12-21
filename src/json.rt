@@ -46,19 +46,6 @@ fn hex4(s: &[u8], i: usize) -> Option<u32> {
     Some(v)
 }
 
-fn push_utf8(out: &mut Vec<u8>, cp: u32) {
-    if cp < 0x80 {
-        out.push(cp as u8);
-    } else if cp < 0x800 {
-        out.push((0xC0 | (cp >> 6)) as u8);
-        out.push((0x80 | (cp & 0x3F)) as u8);
-    } else {
-        out.push((0xE0 | (cp >> 12)) as u8);
-        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
-        out.push((0x80 | (cp & 0x3F)) as u8);
-    }
-}
-
 fn parse_str(s: &[u8], mut i: usize) -> Option<(Vec<u8>, usize)> {
     if i >= s.len() || s[i] != b'"' { return None; }
     i += 1;
@@ -76,9 +63,17 @@ fn parse_str(s: &[u8], mut i: usize) -> Option<(Vec<u8>, usize)> {
             else if n == b'f' { out.push(0x0C); i += 2; }
             else if n == b'"' || n == b'\\' || n == b'/' { out.push(n); i += 2; }
             else if n == b'u' {
-                let cp = hex4(s, i + 2)?;
-                push_utf8(&mut out, cp);
+                let mut cp = hex4(s, i + 2)?;
                 i += 6;
+                // Combine a surrogate pair; an unpaired half is kept and reported later.
+                if cp >= 0xD800 && cp < 0xDC00 && i + 6 <= s.len() && s[i] == b'\\' && s[i + 1] == b'u' {
+                    let lo = hex4(s, i + 2)?;
+                    if lo >= 0xDC00 && lo < 0xE000 {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                util::push_utf8(&mut out, cp);
             } else { return None; }
         } else {
             out.push(c);
@@ -237,7 +232,7 @@ fn missing_err(errs: &mut Vec<Issue>, line: u32, key: &[u8]) {
     let mut m = util::to_vec(b"missing template key '");
     util::push(&mut m, key);
     util::push(&mut m, b"'");
-    errs.push(model::issue(true, model::I_SYNTAX, 0, line, 0, m.as_slice()));
+    errs.push(model::issue_utf8(true, model::I_SYNTAX, 0, line, 0, m.as_slice()));
 }
 
 fn find_tag_end(s: &[u8], mut i: usize) -> Option<usize> {

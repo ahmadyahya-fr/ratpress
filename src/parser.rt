@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use crate::model;
 use crate::model::Issue;
+use crate::ttf;
 use crate::util;
 
 pub struct Cmd {
@@ -63,85 +64,110 @@ fn known(kw: &[u8]) -> bool {
     false
 }
 
-fn map_e2(b1: u8, b2: u8) -> u8 {
-    if b1 == 0x80 {
-        if b2 == 0x93 { return 0x96; }
-        if b2 == 0x94 { return 0x97; }
-        if b2 == 0x98 { return 0x91; }
-        if b2 == 0x99 { return 0x92; }
-        if b2 == 0x9A { return 0x82; } // ‚
-        if b2 == 0x9C { return 0x93; }
-        if b2 == 0x9D { return 0x94; }
-        if b2 == 0x9E { return 0x84; } // „
-        if b2 == 0xA0 { return 0x86; } // †
-        if b2 == 0xA1 { return 0x87; } // ‡
-        if b2 == 0xA2 { return 0x95; }
-        if b2 == 0xA6 { return 0x85; }
-        if b2 == 0xAF { return 0xA0; } // U+202F NNBSP -> WinAnsi NBSP
-        if b2 == 0xB0 { return 0x89; }
-        if b2 == 0xB9 { return 0x8B; } // ‹
-        if b2 == 0xBA { return 0x9B; } // ›
+/// Windows-1252 byte for a Unicode code point, if it has one.
+pub fn winansi_byte(cp: u32) -> Option<u8> {
+    if cp < 0x80 || (cp >= 0xA0 && cp <= 0xFF) {
+        return Some(cp as u8);
     }
-    if b1 == 0x82 && b2 == 0xAC { return 0x80; }
-    if b1 == 0x84 && b2 == 0xA2 { return 0x99; }
-    if b1 == 0x88 && b2 == 0x92 { return b'-'; } // U+2212 minus sign
-    b'?'
+    let mut c: u8 = 0x80;
+    while c < 0xA0 {
+        if ttf::winansi_to_unicode(c) as u32 == cp {
+            return Some(c);
+        }
+        c += 1;
+    }
+    None
 }
 
-fn utf8_len(c: u8) -> usize {
-    if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
-}
+const MAX_BAD_PER_FIELD: usize = 8;
+const MAX_CHAR_ISSUES: usize = 100;
 
-/// Transcode one UTF-8 sequence at s[i]; returns bytes consumed.
-pub fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
-    let c = s[i];
-    let n = utf8_len(c);
-    if i + n > s.len() {
-        out.push(b'?');
-        return 1;
-    }
-    if n == 2 && (c == 0xC2 || c == 0xC3) {
-        let cp = ((c as u32 & 0x1F) << 6) | (s[i + 1] as u32 & 0x3F);
-        out.push(if cp >= 0xA0 { cp as u8 } else { b'?' });
-    } else if n == 2 && c == 0xC5 {
-        let b1 = s[i + 1];
-        if b1 == 0x92 { out.push(0x8C); }      // Œ U+0152
-        else if b1 == 0x93 { out.push(0x9C); } // œ U+0153
-        else if b1 == 0xA0 { out.push(0x8A); } // Š U+0160
-        else if b1 == 0xA1 { out.push(0x9A); } // š U+0161
-        else if b1 == 0xB8 { out.push(0x9F); } // Ÿ U+0178
-        else if b1 == 0xBD { out.push(0x8E); } // Ž U+017D
-        else if b1 == 0xBE { out.push(0x9E); } // ž U+017E
-        else { out.push(b'?'); }
-    } else if n == 2 && c == 0xC6 && s[i + 1] == 0x92 {
-        out.push(0x83); // ƒ U+0192
-    } else if n == 2 && c == 0xCB && s[i + 1] == 0x86 {
-        out.push(0x88); // ˆ U+02C6
-    } else if n == 2 && c == 0xCB && s[i + 1] == 0x9C {
-        out.push(0x98); // ˜ U+02DC
-    } else if n == 3 && c == 0xE2 && s[i + 1] == 0x86 && s[i + 2] == 0x92 {
+/// Transcode one UTF-8 sequence at s[i]; returns bytes consumed. A character without a
+/// Windows-1252 form is recorded in `bads`, which callers must turn into errors with
+/// `report_bad_chars`; the '?' placeholder never reaches a PDF because errors block output.
+fn transcode(s: &[u8], i: usize, out: &mut Vec<u8>, bads: &mut Vec<u32>) -> usize {
+    let (cp, n) = util::decode_utf8(s, i);
+    if let Some(b) = winansi_byte(cp) {
+        out.push(b);
+    } else if cp == 0x202F {
+        out.push(0xA0); // narrow no-break space -> NBSP
+    } else if cp == 0x2212 {
+        out.push(b'-'); // minus sign
+    } else if cp == 0x2192 {
         util::push(out, b"->");
-    } else if n == 3 && c == 0xE2 {
-        out.push(map_e2(s[i + 1], s[i + 2]));
     } else {
         out.push(b'?');
+        let mut seen = false;
+        for &b in bads.iter() {
+            if b == cp { seen = true; }
+        }
+        if !seen && bads.len() < MAX_BAD_PER_FIELD {
+            bads.push(cp);
+        }
     }
     n
 }
 
-/// Transcode a UTF-8 byte slice into WinAnsi.
-pub fn utf8_to_winansi(s: &[u8]) -> Vec<u8> {
+fn to_winansi(s: &[u8], bads: &mut Vec<u32>) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i: usize = 0;
     while i < s.len() {
         if s[i] >= 0x80 {
-            i += transcode(s, i, &mut out);
+            i += transcode(s, i, &mut out, bads);
         } else {
             out.push(s[i]);
             i += 1;
         }
     }
     out
+}
+
+/// Transcode UTF-8 into WinAnsi for text that `check_text` has already vetted (preset data).
+pub fn utf8_to_winansi(s: &[u8]) -> Vec<u8> {
+    let mut bads: Vec<u32> = Vec::new();
+    to_winansi(s, &mut bads)
+}
+
+/// Push one `unsupported_char` error per distinct character in `bads`.
+fn report_bad_chars(bads: &Vec<u32>, line: u32, field: &[u8], errs: &mut Vec<Issue>) {
+    for &cp in bads.iter() {
+        // Every parse-stage issue is an error, so past the cap the document already fails.
+        if errs.len() >= MAX_CHAR_ISSUES {
+            return;
+        }
+        let mut m: Vec<u8> = Vec::with_capacity(128);
+        if cp >= util::BAD_UTF8 {
+            util::push(&mut m, b"invalid UTF-8 byte ");
+            util::push_hex_byte(&mut m, (cp & 0xFF) as u8);
+        } else {
+            util::push(&mut m, b"unsupported character ");
+            if cp < 0xD800 || cp > 0xDFFF {
+                m.push(b'\'');
+                util::push_utf8(&mut m, cp);
+                util::push(&mut m, b"' ");
+            }
+            m.push(b'(');
+            util::push_codepoint(&mut m, cp);
+            m.push(b')');
+        }
+        util::push(&mut m, b" in '");
+        util::push(&mut m, field);
+        if cp >= util::BAD_UTF8 {
+            util::push(&mut m, b"': input text must be UTF-8");
+        } else {
+            util::push(&mut m, b"': only Windows-1252 characters can be rendered");
+        }
+        let mut is = model::issue_utf8(true, model::I_CHAR, 0, line, cp as i64, m.as_slice());
+        is.field = util::to_vec(field);
+        errs.push(is);
+    }
+}
+
+/// Report every character of a UTF-8 text field that cannot be rendered.
+pub fn check_text(s: &[u8], field: &[u8], errs: &mut Vec<Issue>) {
+    let mut bads: Vec<u32> = Vec::new();
+    to_winansi(s, &mut bads);
+    report_bad_chars(&bads, 0, field, errs);
 }
 
 fn escape_byte(c: u8) -> u8 {
@@ -152,13 +178,14 @@ fn is_pipe_cmd(kw: &[u8]) -> bool {
     kw == b"table" || kw == b"row" || kw == b"subtotal" || kw == b"total"
 }
 
-/// Reads a quoted string starting after the opening quote.
-/// When preserve_pipe_esc is true, keeps \\ and \| intact for util::split_cells.
+/// Commands whose arguments are file paths or QR payloads, not text to draw.
 fn is_raw_utf8_cmd(kw: &[u8]) -> bool {
-    kw == b"image" || kw == b"qr"
+    kw == b"image" || kw == b"qr" || kw == b"font"
 }
 
-fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool, raw_utf8: bool) -> Option<(Vec<u8>, usize)> {
+/// Reads a quoted string starting after the opening quote.
+/// When preserve_pipe_esc is true, keeps \\ and \| intact for util::split_cells.
+fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool, raw_utf8: bool, bads: &mut Vec<u32>) -> Option<(Vec<u8>, usize)> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = start;
     while i < s.len() {
@@ -168,6 +195,10 @@ fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool, raw_utf8: bool) 
         }
         if c == b'\\' && i + 1 < s.len() {
             let nx = s[i + 1];
+            if nx >= 0x80 {
+                i += 1; // drop the backslash, keep the multi-byte character whole
+                continue;
+            }
             if preserve_pipe_esc && (nx == b'|' || nx == b'\\') {
                 out.push(b'\\');
                 out.push(nx);
@@ -176,7 +207,7 @@ fn read_quoted(s: &[u8], start: usize, preserve_pipe_esc: bool, raw_utf8: bool) 
             }
             i += 2;
         } else if c >= 0x80 && !raw_utf8 {
-            i += transcode(s, i, &mut out);
+            i += transcode(s, i, &mut out, bads);
         } else {
             out.push(c);
             i += 1;
@@ -194,7 +225,7 @@ fn read_bare(s: &[u8], start: usize) -> (Vec<u8>, usize) {
 }
 
 /// Tokenizes one line into a Cmd (keyword lowercased by convention).
-fn tokenize(s: &[u8], line: u32) -> Result<Cmd, &'static [u8]> {
+fn tokenize(s: &[u8], line: u32, bads: &mut Vec<u32>) -> Result<Cmd, &'static [u8]> {
     let mut cmd = Cmd { line: line, kw: Vec::new(), args: Vec::new(), quoted: Vec::new() };
     let mut i: usize = 0;
     let mut first = true;
@@ -205,7 +236,7 @@ fn tokenize(s: &[u8], line: u32) -> Result<Cmd, &'static [u8]> {
         } else if c == b'"' {
             let keep_pipe = is_pipe_cmd(cmd.kw.as_slice());
             let raw_utf8 = is_raw_utf8_cmd(cmd.kw.as_slice());
-            match read_quoted(s, i + 1, keep_pipe, raw_utf8) {
+            match read_quoted(s, i + 1, keep_pipe, raw_utf8, bads) {
                 Some((v, next)) => {
                     cmd.args.push(v);
                     cmd.quoted.push(true);
@@ -219,7 +250,8 @@ fn tokenize(s: &[u8], line: u32) -> Result<Cmd, &'static [u8]> {
             if first {
                 cmd.kw = v;
             } else {
-                cmd.args.push(v);
+                let raw_utf8 = is_raw_utf8_cmd(cmd.kw.as_slice());
+                cmd.args.push(if raw_utf8 { v } else { to_winansi(v.as_slice(), bads) });
                 cmd.quoted.push(false);
             }
             first = false;
@@ -242,15 +274,17 @@ fn handle_line(raw: &[u8], no: u32, cmds: &mut Vec<Cmd>, errs: &mut Vec<Issue>) 
     if is_blank_or_comment(s) {
         return;
     }
-    match tokenize(s, no) {
+    let mut bads: Vec<u32> = Vec::new();
+    match tokenize(s, no, &mut bads) {
         Ok(cmd) => {
+            report_bad_chars(&bads, no, cmd.kw.as_slice(), errs);
             if known(cmd.kw.as_slice()) {
                 cmds.push(cmd);
             } else {
                 let mut m = util::to_vec(b"unknown keyword '");
                 util::push(&mut m, cmd.kw.as_slice());
                 util::push(&mut m, b"' (run `ratpress spec`)");
-                errs.push(model::issue(true, model::I_SYNTAX, 0, no, 0, m.as_slice()));
+                errs.push(model::issue_utf8(true, model::I_SYNTAX, 0, no, 0, m.as_slice()));
             }
         }
         Err(msg) => errs.push(model::issue(true, model::I_SYNTAX, 0, no, 0, msg)),
