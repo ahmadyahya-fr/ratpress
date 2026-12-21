@@ -1,4 +1,4 @@
-# ratpress v1.5.1
+# ratpress v1.5.2
 
 [![CI](https://github.com/ahmadyahya-fr/ratpress/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmadyahya-fr/ratpress/actions/workflows/ci.yml)
 
@@ -37,12 +37,12 @@ If you build from source with `./tools/build.sh`, the binary is placed at `./bin
 
 ## Docker (macOS / Windows / Linux)
 
-ratpress ships as a static Linux x86_64 binary. On macOS (Intel or Apple Silicon) and Windows, run it in a tiny `FROM scratch` container (~3.7 MB). The image downloads the `v1.5.1` release zip and checks its SHA-256, so you don't need the Rattle compiler.
+ratpress ships as a static Linux x86_64 binary. On macOS (Intel or Apple Silicon) and Windows, run it in a tiny `FROM scratch` container (~3.7 MB). The image downloads the `v1.5.2` release zip and checks its SHA-256, so you don't need the Rattle compiler.
 
 ```bash
 git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress
-docker build --platform linux/amd64 -t ratpress:1.5.1 .
-docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.1 \
+docker build --platform linux/amd64 -t ratpress:1.5.2 .
+docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.2 \
   render examples/invoice_template.ratpress --data examples/atelier_solis.json \
   --embed-font sans --verify-totals -o /work/out.pdf
 ```
@@ -117,7 +117,7 @@ Performance and file-size ratios versus headless browser PDF engines depend on h
 
 ## Release Notes
 
-- **v1.5.2 (unreleased)**
+- **v1.5.2**
   - **Breaking:** `ratpress mcp` refuses to start without `--root <dir>` (see [MCP server](#mcp-server) for the migration).
   - **Breaking:** characters outside Windows-1252 are an `unsupported_char` error and no PDF is written. They used to be printed as `?`.
   - JSON reports include the loaded `font`.

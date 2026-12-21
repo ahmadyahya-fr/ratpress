@@ -409,7 +409,7 @@ fn process_mcp_line(
     if method == b"initialize" {
         emit_rpc_result_raw(
             id_opt,
-            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.5.1\"}}",
+            b"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ratpress\",\"version\":\"1.5.2\"}}",
         );
         return;
     }
