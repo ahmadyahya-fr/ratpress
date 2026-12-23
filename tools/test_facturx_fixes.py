@@ -8,6 +8,7 @@
 6. The invoice preset prints the settlement of the XML (paid, rounding, amount due, status)
 7. The XML probes of the independent review (tools/fixtures/facturx-p0), CLI and MCP
 8. Namespace scoping, references, mandatory and single-occurrence fields
+9. Status spelling, displayed currency and number, wide amounts, XML declaration, characters, encoding
 """
 import json
 import os
@@ -336,6 +337,201 @@ def xml_rule_tests(tmp):
             check_refused(f"{via} {desc}", ok, msg, pdf, needle)
 
 
+def amount_inside_card(pdf, amount):
+    """Whether the raster of page 1 shows `amount` inside the dark card, with the card going on past its last digit."""
+    page = subprocess.run(["pdftotext", "-bbox", "-l", "1", pdf, "-"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
+    ppm = subprocess.run(["pdftoppm", "-r", "144", "-singlefile", pdf], stdout=subprocess.PIPE, check=True).stdout
+    head = re.match(rb"P6\s(\d+)\s(\d+)\s255\s", ppm)
+    width = int(head[1])
+
+    def navy(x_pt, y_pt):
+        at = head.end() + 3 * (int(y_pt * 2) * width + int(x_pt * 2))
+        return all(abs(a - b) < 6 for a, b in zip(ppm[at:at + 3], (0x14, 0x21, 0x3D)))
+
+    for m in re.finditer(r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', page):
+        x0, y0, x1, y1 = (float(v) for v in m.groups()[:4])
+        if m[5] == amount and navy(x0 - 1, (y0 + y1) / 2):
+            return all(navy(x1 + d, (y0 + y1) / 2) for d in (1, 3, 6, 9))
+    return False
+
+
+def review2_tests(tmp):
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    xmls = {n: read(os.path.join(FIXTURES, n + ".xml")).decode("utf-8") for n in ("simple", "prepaid", "control")}
+    simple, prepaid = xmls["simple"], xmls["prepaid"]
+    without = lambda key: {k: v for k, v in data.items() if k != key}
+    conflict = "conflicts with the Factur-X XML DuePayableAmount"
+
+    def table(cases):
+        """(description, XML, data, None and lines that must / must not be visible, or the error, extra arguments)."""
+        jobs = [(x if isinstance(x, bytes) else x.encode("utf-8"), d, preset, *extra) for _, x, d, preset, _, _, _, extra in cases]
+        for i, via, ok, msg, pdf in both(tmp, jobs):
+            desc, _, _, _, needle, shown, hidden, _ = cases[i]
+            if needle is not None:
+                check_refused(f"{via} {desc}", ok, msg, pdf, needle)
+                continue
+            lines = pdf_lines(pdf) if ok else []
+            text = "\n".join(lines)
+            check(ok and all(s in lines for s in shown) and not any(h in text for h in hidden) and attached_xml(pdf) == jobs[i][0],
+                  f"accepted: {via} {desc}", (msg, lines))
+
+    plain = ([], {})
+    good = lambda desc, x, d, shown=(), hidden=(), extra=plain, preset="invoice": (desc, x, d, preset, None, shown, hidden, extra)
+    bad = lambda desc, x, d, needle, preset="invoice": (desc, x, d, preset, needle, (), (), plain)
+
+    print("== 9a. Whitespace, case and punctuation do not hide a payment status")
+    cases = []
+    for name, pad in [("LF", "\n"), ("CR", "\r"), ("CRLF", "\r\n"), ("tab", "\t"), ("NBSP", "\u00a0"), ("narrow NBSP", "\u202f"),
+                      ("vertical tab", "\x0b"), ("form feed", "\x0c"), ("mixed", " \n\u00a0\t")]:
+        for where, wrap in [("after", "{0}" + pad), ("before", pad + "{0}")]:
+            cases.append(bad(f"{name} {where} PAID, 100.00 due", simple, {**data, "status": wrap.format("PAID")}, conflict))
+            cases.append(bad(f"{name} {where} unpaid, nothing due", prepaid, {**data, "invoice": {"status": wrap.format("unpaid")}}, conflict))
+    # No WinAnsi form: refused as every other unsupported character.
+    cases += [bad(f"U+{ord(c):04X} after PAID", simple, {**data, "status": "PAID" + c}, "unsupported") for c in "\u2003\u2028\u3000\u200b\ufeff\u0085"]
+    cases += [
+        bad("mixed case", simple, {**data, "status": "pAiD\n"}, conflict),
+        bad("inner line break", simple, {**data, "status": "Paid\n in\u00a0full"}, conflict),
+        bad("punctuation", simple, {**data, "status": "(PAID!)"}, conflict),
+        bad("soft hyphen", simple, {**data, "status": "PA\u00adID"}, conflict),
+        bad("blank invoice.status, then PAID", simple, {**data, "invoice": {"status": " "}, "status": "PAID"}, conflict),
+        good("padded PAID, nothing due", prepaid, {**data, "status": "\nPAID\u00a0"}, ["PAID NET 30"]),
+        good("padded UNPAID, 100.00 due", simple, {**data, "status": "UNPAID\n"}, ["UNPAID NET 30"]),
+    ]
+    for name, blank in [("empty", ""), ("space", " "), ("LF", "\n"), ("NBSP", "\u00a0"), ("mixed", "\t \r\n\u00a0")]:
+        cases.append(good(f"{name} status is absent, nothing due", prepaid, {**data, "status": blank}, ["PAID NET 30"]))
+        cases.append(good(f"{name} status is absent, 100.00 due", simple, {**data, "invoice": {"status": blank}}, ["UNPAID NET 30"]))
+    table(cases)
+
+    print("== 9b. The currency of the XML is displayed")
+    euro = ["\u20ac"]
+    symbols = lambda c: ["Total (TTC) " + c + "120.00", "Already Paid -" + c + "20.00", "Amount Due " + c + "100.00", f"Conseil 1 {c}100.00 {c}100.00"]
+    cases = []
+    for iso, mark in [("USD", "$"), ("GBP", "\u00a3"), ("CHF", "CHF "), ("CAD", "CAD "), ("JPY", "JPY ")]:
+        x = simple.replace("EUR", iso)
+        for cur in (iso, iso.capitalize(), iso.lower(), f" {iso}\t"):
+            cases.append(good(f"JSON {cur!r}, XML {iso}", x, {**data, "currency": cur}, symbols(mark), euro))
+        cases.append(good(f"no JSON currency, XML {iso}", x, without("currency"), symbols(mark), euro))
+        cases.append(good(f"JSON {iso}, XML {iso.lower()}", simple.replace(">EUR<", f">{iso.lower()}<"), {**data, "currency": iso}, symbols(mark), euro))
+    cad, usd = simple.replace("EUR", "CAD"), simple.replace("EUR", "USD")
+    price = lambda p, d=data: {**d, "items": [{**data["items"][0], "unit_price": p}]}
+    cases += [
+        good("JSON Eur, XML EUR", simple, {**data, "currency": "Eur"}, symbols("\u20ac")),
+        good("JSON $, XML USD", usd, {**data, "currency": "$"}, symbols("$"), euro),
+        good("CAD, French locale", cad, price("100,00", {**data, "currency": "CAD"}),
+             ["Total (TTC) 120,00 CAD", "Already Paid -20,00 CAD", "Amount Due 100,00 CAD"], euro, (["--locale", "fr"], {"locale": "fr"})),
+        good("CAD, nothing prepaid", xmls["control"].replace("EUR", "CAD"), {**data, "currency": "CAD"}, ["Total Due (TTC) CAD 120.00"], euro),
+        bad("JSON EUR, XML CAD", cad, data, "currency <InvoiceCurrencyCode> (CAD) does not match"),
+        bad("JSON CAD, XML USD", usd, {**data, "currency": "CAD"}, "currency <InvoiceCurrencyCode> (USD) does not match"),
+        bad("no JSON currency, prices in euros, XML USD", usd, price("\u20ac100.00", without("currency")), "mixed currency"),
+        bad("prices in dollars, XML CAD", cad, price("$100.00", without("currency")), "mixed currency"),
+        bad("XML currency that is not an ISO code", simple.replace(">EUR<", ">EURO<"), without("currency"), "(EURO) is not a three-letter ISO 4217 code"),
+        bad("XML currency symbol, custom document", simple.replace(">EUR<", ">\u20ac<"), None, "is not a three-letter ISO 4217 code", None),
+    ]
+    table(cases)
+
+    print("== 9c. The invoice number of the XML is displayed when the data has none")
+    shown = ["Client Test Client Invoice No. TEST-120"]
+    fallback = ["INV-0001"]
+    cases = [
+        good("no number", simple, without("number"), shown, fallback),
+        good("empty number", simple, {**data, "number": ""}, shown, fallback),
+        good("blank number", simple, {**data, "number": " "}, shown, fallback),
+        good("null invoice.number", simple, {**without("number"), "invoice": {"number": None}}, shown, fallback),
+        good("accented XML number", simple.replace("TEST-120", "\u00c9-120"), without("number"), ["Client Test Client Invoice No. \u00c9-120"], fallback),
+        good("credit note", simple, {**without("number"), "kind": "credit_note"}, ["Client Test Client Credit Note No. TEST-120"], fallback),
+        bad("XML number that cannot be printed", simple.replace("TEST-120", "\u0141-120"), without("number"), "unsupported character"),
+        bad("different number", simple, {**data, "number": "TEST-121"}, "invoice number <ExchangedDocument/ID> (TEST-120) does not match"),
+    ]
+    table(cases)
+    for i, via, ok, msg, pdf in both(tmp, [(simple.encode(), without("number"), "invoice", [], {})]):
+        check(ok and any("Invoice TEST-120 \u00b7 Page 1/1" in ln for ln in pdf_lines(pdf)), f"{via} footer shows the XML number", msg)
+
+    print("== 9d. Wide amounts stay inside their cards (raster)")
+    cents = lambda c: f"{c // 100}.{c % 100:02d}"
+    group = lambda c: f"{c // 100:,}.{c % 100:02d}"
+    cases, dues = [], []
+    for cur, net, paid in [("CHF", 1000000000, 2001), ("CHF", 1000000000, 0), ("CAD", 37500000000000000, 2001), ("CAD", 37500000000000000, 0), ("EUR", 10000, 2000)]:
+        vat, due = net // 5, net + net // 5 - paid
+        x = once(simple.replace("EUR", cur), ">120.00<", f">{cents(net + vat)}<")
+        x = once(once(x, ">20.00</ram:TotalPrepaidAmount>", f">{cents(paid)}</ram:TotalPrepaidAmount>"), ">100.00</ram:DuePayableAmount>", f">{cents(due)}</ram:DuePayableAmount>")
+        cases.append((x.encode(), price(cents(net), {**data, "currency": cur}), "invoice", [], {}))
+        dues.append(("\u20ac" if cur == "EUR" else "") + group(due))
+    for i, via, ok, msg, pdf in both(tmp, cases):
+        check(ok and "overflow" not in msg and amount_inside_card(pdf, dues[i]), f"{via} {dues[i]} is complete inside the dark card", msg)
+
+    print("== 9e. XML declaration, processing instructions, characters, encoding")
+    decl = '<?xml version="1.0" encoding="UTF-8"?>'
+    declared = lambda d: once(simple, decl, d)
+    malformed, version, encoding = "malformed XML declaration", "unsupported XML version", "unsupported encoding"
+    pi = "invalid processing instruction name"
+    name = "<ram:Name>Conseil</ram:Name>"
+    text = lambda t: once(simple, name, f"<ram:Name>{t}</ram:Name>")
+    raw = lambda b: once(simple.encode(), b"Conseil", b)
+    rows = [
+        ("no declaration", declared(""), None),
+        ("version only", declared("<?xml version='1.0'?>"), None),
+        ("lower-case encoding, standalone, spaces", declared("<?xml\n version = '1.0'\tencoding = \"utf-8\" standalone='yes' ?>"), None),
+        ("standalone without encoding", declared('<?xml version="1.0" standalone="no"?>'), None),
+        ("byte order mark", "\ufeff" + simple, None),
+        ("duplicate version", declared('<?xml version="1.0" version="1.0"?>'), malformed),
+        ("duplicate encoding", declared('<?xml version="1.0" encoding="UTF-8" encoding="UTF-8"?>'), malformed),
+        ("character reference as encoding", declared('<?xml version="1.0" encoding="&#x0;"?>'), malformed),
+        ("entity as encoding", declared('<?xml version="1.0" encoding="&bogus;"?>'), malformed),
+        ("encoding before version", declared('<?xml encoding="UTF-8" version="1.0"?>'), malformed),
+        ("standalone before encoding", declared('<?xml version="1.0" standalone="yes" encoding="UTF-8"?>'), malformed),
+        ("no version", declared('<?xml encoding="UTF-8"?>'), malformed),
+        ("empty declaration", declared("<?xml?>"), malformed),
+        ("unquoted version", declared("<?xml version=1.0?>"), malformed),
+        ("mismatched quotes", declared("<?xml version=\"1.0'?>"), malformed),
+        ("no space between fields", declared('<?xml version="1.0"encoding="UTF-8"?>'), malformed),
+        ("bad standalone", declared('<?xml version="1.0" standalone="maybe"?>'), malformed),
+        ("unknown field", declared('<?xml version="1.0" lang="fr"?>'), malformed),
+        ("empty encoding", declared('<?xml version="1.0" encoding=""?>'), malformed),
+        ("trailing text", declared('<?xml version="1.0" x?>'), malformed),
+        ("version 2.0", declared('<?xml version="2.0"?>'), version),
+        ("upper-case XML target", declared('<?XML version="1.0"?>'), pi),
+        *[(f"processing instruction <?{p}?>", once(simple, ">100.00</ram:DuePayableAmount>", f">1<?{p}?>00.00</ram:DuePayableAmount>"), pi)
+          for p in ("x!", "x/y z", "x:y", "x\u00d7", "x=1")],
+        ("illegal name start in a processing instruction", text("<?\u00d7 y?>"), pi),
+        ("processing instruction before the root", once(simple, decl, decl + "<?x!?>"), pi),
+        ("valid processing instructions", text("<?x?><?x-1.y z?><?\u00e9t\u00e9 ! ?><?xml-stylesheet a?>Conseil"), None),
+        ("illegal character in an element name", text("<ram:X\u00d7/>"), "character not allowed in an element or attribute name"),
+        ("illegal character in an attribute name", text("<ram:X a\u2014='1'/>"), "character not allowed in an element or attribute name"),
+        ("valid UTF-8 text, two to four bytes", text("\u00c9t\u00e9 \u20ac \u4e2d \U0001f600 \ufffd \ud7ff \ue000 \x7f"), None),
+        *[(f"invalid UTF-8 {b.hex()}", raw(b), "invalid UTF-8") for b in
+          (b"\xff", b"\x80", b"\xe9 ", b"\xc0\xaf", b"\xe2\x82", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xf8\x88\x80\x80\x80")],
+        ("invalid UTF-8 in a comment", once(simple.encode(), b"Conseil", b"Conseil<!-- \xff -->"), "invalid UTF-8"),
+        ("invalid UTF-8 after the root", simple.encode() + b"<!-- \xff -->", "invalid UTF-8"),
+        ("UTF-16 file", simple.encode("utf-16"), "invalid UTF-8"),
+        ("literal U+FFFE", text("\ufffe"), "character not allowed in XML"),
+        ("literal U+FFFF in an attribute", text("<ram:X a='\uffff'/>"), "character not allowed in XML"),
+        ("reference to U+FFFF", text("&#xFFFF;"), "invalid numeric character reference"),
+        ("NUL", text("\x00"), "control character"),
+        *[(f"declared {e}", declared(f'<?xml version="1.0" encoding="{e}"?>'), encoding) for e in ("ISO-8859-1", "windows-1252", "UTF-16", "US-ASCII")],
+        ("ISO-8859-1 file", declared('<?xml version="1.0" encoding="ISO-8859-1"?>').replace("Conseil", "\u00c9t\u00e9").encode("latin-1"), "invalid UTF-8"),
+    ]
+    cases = []
+    for desc, x, needle in rows:
+        for how, d, preset in [("invoice preset", data, "invoice"), ("custom document, no data", None, None)]:
+            cases.append(good(f"{desc} ({how})", x, d, preset=preset) if needle is None else bad(f"{desc} ({how})", x, d, needle, preset))
+    table(cases)
+    latin = declared('<?xml version="1.0" encoding="ISO-8859-1"?>').replace("TEST-120", "\u00c9-120")
+    table([bad("UTF-8 number in a file declared ISO-8859-1", latin, {**data, "number": "\u00c9-120"}, encoding),
+           good("the same declared UTF-8", simple.replace("TEST-120", "\u00c9-120"), {**data, "number": "\u00c9-120"}, ["Client Test Client Invoice No. \u00c9-120"])])
+
+    print("== 9f. MINIMUM, as documented")
+    minimum = once(simple, f">{EN}<", f">{PROFILES[0][0]}<")
+    paid = "    <ram:TotalPrepaidAmount>20.00</ram:TotalPrepaidAmount>\n"
+    table([good("MINIMUM with a prepaid amount that adds up", minimum, data, ["Amount Due \u20ac100.00"]),
+           bad("MINIMUM with an unexplained amount due", once(minimum, paid, ""), data, "MINIMUM profile has no prepaid")])
+
+    print("== 9g. Without --facturx nothing changes")
+    out = os.path.join(tmp, "plain.pdf")
+    for desc, d, want in [("Usd", {**data, "currency": "Usd"}, "Total Due (TTC) \u20ac120.00"), ("no number", without("number"), "Client Test Client Invoice No. INV-0001")]:
+        r = run(["render", "--preset", "invoice", "--data", write(os.path.join(tmp, "plain.json"), json.dumps(d)), out])
+        check(r.returncode == 0 and want in pdf_lines(out), f"plain invoice, {desc}: {want}", r.stdout)
+
+
 def main(tmp):
     src = write(os.path.join(tmp, "doc.ratpress"), DOC)
     data = write(os.path.join(tmp, "inv.json"), json.dumps(INVOICE))
@@ -657,6 +853,7 @@ if __name__ == "__main__":
         settlement_tests(work)
         probe_tests(work)
         xml_rule_tests(work)
+        review2_tests(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\nFactur-X fixes suite summary: passed={passed} failed={failed}")

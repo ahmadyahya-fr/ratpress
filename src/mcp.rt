@@ -256,7 +256,7 @@ fn handle_tool_call(
         if preset_name == b"invoice" {
             effective_verify = false;
         }
-        // Before layout: the invoice preset prints the settlement amounts of the Factur-X XML.
+        // Before layout: the invoice preset prints the number, currency and settlement of the Factur-X XML.
         if !is_validate {
             attachment = match load_tool_attachment(tool_args) {
                 Ok(a) => a,
@@ -266,7 +266,7 @@ fn handle_tool_call(
                 }
             };
         }
-        cmds = presets::build_with_total(preset_name, data_val, locale, crate::attachment_settlement(&attachment), &mut errs, &mut inv_total);
+        cmds = presets::build_with_total(preset_name, data_val, locale, crate::attachment_header(&attachment), &mut errs, &mut inv_total);
     } else {
         let src_raw = match opt_str(tool_args, b"source") {
             Some(s) => s,

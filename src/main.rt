@@ -400,6 +400,107 @@ fn is_xml_name_start(b: u8) -> bool {
     is_xml_name_char(b) && b != b'-' && b != b'.' && !(b >= b'0' && b <= b'9')
 }
 
+/// XML 1.0 `Char`.
+fn is_xml_char(cp: u32) -> bool {
+    cp == 0x9 || cp == 0xA || cp == 0xD || (cp >= 0x20 && cp < 0xD800) || (cp >= 0xE000 && cp <= 0x10FFFF && cp != 0xFFFE && cp != 0xFFFF)
+}
+
+/// Non-ASCII characters that may start a name (XML 1.0 `NameStartChar`).
+fn is_xml_name_start_cp(cp: u32) -> bool {
+    (cp >= 0xC0 && cp <= 0x2FF && cp != 0xD7 && cp != 0xF7)
+        || (cp >= 0x370 && cp <= 0x1FFF && cp != 0x37E)
+        || cp == 0x200C || cp == 0x200D
+        || (cp >= 0x2070 && cp <= 0x218F)
+        || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3001 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFDCF)
+        || (cp >= 0xFDF0 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0xEFFFF)
+}
+
+/// Whether `s` is a valid name without a colon (`NCName`).
+fn is_xml_ncname(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (cp, n) = util::decode_utf8(s, i);
+        let ok = if cp < 0x80 {
+            if i == 0 { is_xml_name_start(s[i]) } else { is_xml_name_char(s[i]) }
+        } else {
+            is_xml_name_start_cp(cp)
+                || (i > 0 && (cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) || cp == 0x203F || cp == 0x2040))
+        };
+        if !ok { return false; }
+        i += n;
+    }
+    s.len() > 0
+}
+
+/// The file must be UTF-8 text made of characters that XML 1.0 allows.
+fn check_xml_chars(xml: &[u8]) -> Result<(), &'static [u8]> {
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] >= 0x20 && xml[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let (cp, n) = util::decode_utf8(xml, i);
+        if cp >= util::BAD_UTF8 || (cp >= 0xD800 && cp < 0xE000) {
+            return Err(b"attach_xml is not well-formed XML: invalid UTF-8 (the file must be encoded in UTF-8)");
+        }
+        if !is_xml_char(cp) {
+            return Err(if cp < 0x20 { b"attach_xml is not well-formed XML: control character (the file must be UTF-8 text)" }
+                else { b"attach_xml is not well-formed XML: character not allowed in XML (U+FFFE or U+FFFF)" });
+        }
+        i += n;
+    }
+    Ok(())
+}
+
+/// Read `name = "value"` of the XML declaration, with the whitespace before it. None when it is
+/// not there. The value may only hold the characters of a version, encoding name or yes / no.
+fn xml_decl_field<'a>(s: &'a [u8], start: usize, name: &[u8]) -> Option<(&'a [u8], usize)> {
+    let mut i = start;
+    while i < s.len() && is_xml_ws(s[i]) { i += 1; }
+    if i == start || i + name.len() > s.len() || &s[i..i + name.len()] != name { return None; }
+    i += name.len();
+    while i < s.len() && is_xml_ws(s[i]) { i += 1; }
+    if i >= s.len() || s[i] != b'=' { return None; }
+    i += 1;
+    while i < s.len() && is_xml_ws(s[i]) { i += 1; }
+    if i >= s.len() || (s[i] != b'"' && s[i] != b'\'') { return None; }
+    let quote = s[i];
+    let value_start = i + 1;
+    i = value_start;
+    while i < s.len() && s[i] < 0x80 && is_xml_name_char(s[i]) { i += 1; }
+    if i == value_start || i >= s.len() || s[i] != quote { return None; }
+    Some((&s[value_start..i], i + 1))
+}
+
+/// Check what stands between `<?xml` and `?>`: version, then optionally encoding, then
+/// optionally standalone.
+fn check_xml_decl(s: &[u8]) -> Result<(), &'static [u8]> {
+    let bad: &'static [u8] = b"attach_xml is not well-formed XML: malformed XML declaration (expected <?xml version=\"1.0\" encoding=\"UTF-8\"?>)";
+    let (version, mut i) = match xml_decl_field(s, 0, b"version") {
+        Some(f) => f,
+        None => return Err(bad),
+    };
+    if version != b"1.0" {
+        return Err(b"attach_xml has an unsupported XML version: the XML declaration must say version=\"1.0\"");
+    }
+    if let Some((encoding, next)) = xml_decl_field(s, i, b"encoding") {
+        if !encoding.eq_ignore_ascii_case(b"UTF-8") {
+            return Err(b"attach_xml declares an unsupported encoding: the file must be encoded in UTF-8 and declare encoding=\"UTF-8\" (or none)");
+        }
+        i = next;
+    }
+    if let Some((standalone, next)) = xml_decl_field(s, i, b"standalone") {
+        if standalone != b"yes" && standalone != b"no" { return Err(bad); }
+        i = next;
+    }
+    while i < s.len() && is_xml_ws(s[i]) { i += 1; }
+    if i == s.len() { Ok(()) } else { Err(bad) }
+}
+
 fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     if needle.len() == 0 || start + needle.len() > hay.len() {
         return None;
@@ -415,7 +516,7 @@ fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
 }
 
 /// When the '<' at `i` opens a comment, CDATA section or processing instruction, return the
-/// index just past it. One that is unterminated, or a comment holding "--", is an error.
+/// index just past it. A malformed one is an error, and so is a malformed XML declaration.
 fn skip_xml_misc(xml: &[u8], i: usize) -> Result<Option<usize>, &'static [u8]> {
     let rest = &xml[i..];
     if rest.len() >= 4 && &rest[..4] == b"<!--" {
@@ -436,13 +537,21 @@ fn skip_xml_misc(xml: &[u8], i: usize) -> Result<Option<usize>, &'static [u8]> {
             return Err(b"attach_xml is not well-formed XML: processing instruction without a name");
         }
         let at_start = i == 0 || (i == 3 && xml[0] == 0xEF);
-        if !at_start && xml[i + 2..skip_xml_name(xml, i + 2)].eq_ignore_ascii_case(b"xml") {
+        let name_end = skip_xml_name(xml, i + 2);
+        let name = &xml[i + 2..name_end];
+        if !at_start && name.eq_ignore_ascii_case(b"xml") {
             return Err(b"attach_xml is not well-formed XML: XML declaration not at the start of the file");
         }
-        return match find_bytes(xml, b"?>", i + 2) {
-            Some(end) => Ok(Some(end + 2)),
-            None => Err(b"attach_xml is not well-formed XML: unterminated processing instruction"),
+        let end = match find_bytes(xml, b"?>", i + 2) {
+            Some(end) => end,
+            None => return Err(b"attach_xml is not well-formed XML: unterminated processing instruction"),
         };
+        if name == b"xml" {
+            check_xml_decl(&xml[name_end..end])?;
+        } else if !is_xml_ncname(name) || name.eq_ignore_ascii_case(b"xml") || (name_end != end && !is_xml_ws(xml[name_end])) {
+            return Err(b"attach_xml is not well-formed XML: invalid processing instruction name");
+        }
+        return Ok(Some(end + 2));
     }
     Ok(None)
 }
@@ -523,8 +632,7 @@ fn xml_reference(s: &[u8], i: usize) -> Result<(u32, usize), &'static [u8]> {
         cp = cp * (if hex { 16 } else { 10 }) + v;
         if cp > 0x10FFFF { return Err(bad); }
     }
-    let is_char = cp == 0x9 || cp == 0xA || cp == 0xD || (cp >= 0x20 && cp < 0xD800) || (cp >= 0xE000 && cp != 0xFFFE && cp != 0xFFFF);
-    if is_char { Ok((cp, end + 1)) } else { Err(bad) }
+    if is_xml_char(cp) { Ok((cp, end + 1)) } else { Err(bad) }
 }
 
 /// Append character data or an attribute value to `out` as UTF-8, references decoded.
@@ -644,13 +752,15 @@ struct XmlNs<'a> {
 fn split_xml_name<'a>(name: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), &'static [u8]> {
     let mut colon: usize = 0;
     while colon < name.len() && name[colon] != b':' { colon += 1; }
+    let bad_name: &'static [u8] = b"attach_xml is not well-formed XML: character not allowed in an element or attribute name";
     if colon == name.len() {
-        return Ok((&name[..0], name));
+        return if is_xml_ncname(name) { Ok((&name[..0], name)) } else { Err(bad_name) };
     }
     let local = &name[colon + 1..];
     if colon == 0 || local.len() == 0 || !is_xml_name_start(local[0]) || local.iter().any(|&c| c == b':') {
         return Err(b"attach_xml is not well-formed XML: invalid namespace prefix in a name");
     }
+    if !is_xml_ncname(&name[..colon]) || !is_xml_ncname(local) { return Err(bad_name); }
     Ok((&name[..colon], local))
 }
 
@@ -800,15 +910,12 @@ struct OpenElem<'a> {
     outer_scope: usize,
 }
 
-/// Check that the whole document is well-formed (every tag, comment, CDATA section and
+/// Check that the whole document is well-formed (UTF-8 text of allowed characters, every tag, comment, CDATA section and
 /// processing instruction complete, every end tag matching its start tag, unique attributes,
 /// defined references, declared namespace prefixes, a single root element) and that its elements
-/// are in the CII namespaces, and return the elements that the Factur-X checks read. The
-/// character encoding and the characters allowed in names are not checked.
+/// are in the CII namespaces, and return the elements that the Factur-X checks read.
 fn parse_facturx_xml<'a>(xml: &'a [u8]) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
-    if xml.iter().any(|&c| c < 0x20 && !is_xml_ws(c)) {
-        return Err(b"attach_xml is not well-formed XML: control character (the file must be UTF-8 text)");
-    }
+    check_xml_chars(xml)?;
     let bom = xml.len() >= 3 && xml[0] == 0xEF && xml[1] == 0xBB && xml[2] == 0xBF;
     let root_start = skip_xml_outside_root(xml, if bom { 3 } else { 0 })?;
     let mut found: Vec<XmlElem<'a>> = Vec::new();
@@ -1007,10 +1114,23 @@ fn load_cli_attachment(args: &CliArgs) -> Result<Option<Attachment>, u8> {
     }
 }
 
-/// Settlement amounts for the invoice preset to print, from a Factur-X attachment. None when the
-/// XML amounts are unusable or inconsistent: `facturx_cross_check_all` then reports why, so
-/// nothing is written.
-pub fn attachment_settlement(att: &Option<Attachment>) -> Option<invoice::Settlement> {
+/// The only text of a mandatory field, unless it is missing, repeated, empty or not plain text.
+fn single_text(found: &Vec<Option<Vec<u8>>>) -> Option<&[u8]> {
+    if found.len() != 1 { return None; }
+    match &found[0] {
+        Some(t) if t.len() > 0 => Some(t.as_slice()),
+        _ => None,
+    }
+}
+
+/// Shape of an ISO 4217 code, in any case.
+fn is_currency_code(s: &[u8]) -> bool {
+    s.len() == 3 && s.iter().all(|c| c.is_ascii_alphabetic())
+}
+
+/// What the invoice preset prints from a Factur-X attachment. None when the XML fields are
+/// unusable or inconsistent: `facturx_cross_check_all` then reports why, so nothing is written.
+pub fn attachment_header(att: &Option<Attachment>) -> Option<invoice::XmlHeader> {
     let fx = match att {
         Some(a) => match &a.fields {
             Some(f) => f,
@@ -1027,7 +1147,16 @@ pub fn attachment_settlement(att: &Option<Attachment>) -> Option<invoice::Settle
         _ => return None,
     };
     if gross - prepaid + rounding != due { return None; }
-    Some(invoice::Settlement { gross: gross, prepaid: prepaid, rounding: rounding, due: due })
+    let number = single_text(&fx.numbers)?;
+    let currency = single_text(&fx.currencies)?;
+    if !is_currency_code(currency) { return None; }
+    let mut iso: Vec<u8> = Vec::with_capacity(3);
+    for &c in currency.iter() { iso.push(c.to_ascii_uppercase()); }
+    Some(invoice::XmlHeader {
+        settlement: invoice::Settlement { gross: gross, prepaid: prepaid, rounding: rounding, due: due },
+        number: util::to_vec(number),
+        currency: iso,
+    })
 }
 
 fn trim_xml_ws(s: &[u8]) -> &[u8] {
@@ -1365,6 +1494,14 @@ fn facturx_cross_check_all(l: &mut L, fx: &FacturxFields, preset_total: Option<i
     facturx_check_totals(l, fx, expect);
     facturx_check_text(l, b"invoice number", b"ExchangedDocument/ID", &fx.numbers);
     facturx_check_text(l, b"currency", b"InvoiceCurrencyCode", &fx.currencies);
+    if let Some(code) = single_text(&fx.currencies) {
+        if !is_currency_code(code) {
+            let mut msg = util::to_vec(b"Factur-X XML currency <InvoiceCurrencyCode> (");
+            push_printable(&mut msg, code);
+            push(&mut msg, b") is not a three-letter ISO 4217 code");
+            l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg.as_slice()));
+        }
+    }
     if let Some(d) = compare {
         facturx_data_cross_check(l, fx, d);
     }
@@ -1485,12 +1622,12 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             Some(v) => v,
             None => return fail(b"invalid JSON in --data file"),
         };
-        // Before layout: the invoice preset prints the settlement amounts of the Factur-X XML.
+        // Before layout: the invoice preset prints the number, currency and settlement of the Factur-X XML.
         attachment = match load_cli_attachment(args) {
             Ok(a) => a,
             Err(code) => return code,
         };
-        cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, attachment_settlement(&attachment), &mut errs, &mut inv_total);
+        cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, attachment_header(&attachment), &mut errs, &mut inv_total);
         data_val = Some(val);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {

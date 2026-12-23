@@ -2,6 +2,7 @@
 // Computes authoritative line totals, discounts, and per-rate VAT using checked i64
 // arithmetic (half-away-from-zero, 0-cent tolerance) and feeds layout directly.
 use alloc::vec::Vec;
+use crate::blocks;
 use crate::json;
 use crate::json::JVal;
 use crate::model;
@@ -46,12 +47,14 @@ fn cmd2_qb(cmds: &mut Vec<Cmd>, kw: &[u8], a0: &[u8], a1: &[u8]) {
     cmds.push(c);
 }
 
-fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool) {
+/// `reflow` lets the strip break into rows of two cards when an amount is too wide for its card.
+fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool, reflow: bool) {
     let mut c = mk_cmd((cmds.len() + 1) as u32, b"kpi");
     push_arg(&mut c, label, true);
     push_arg(&mut c, val, true);
     push_arg(&mut c, sub, true);
-    if hi { push_arg(&mut c, b"highlight", false); }
+    if hi || reflow { push_arg(&mut c, if hi { b"highlight" } else { b"" }, false); }
+    if reflow { push_arg(&mut c, blocks::KPI_REFLOW, false); }
     cmds.push(c);
 }
 
@@ -97,6 +100,31 @@ fn parse_cur_code(s: &[u8]) -> u8 {
     if s == b"GBP" || s == b"gbp" { return table::CUR_GBP; }
     if s == b"CHF" || s == b"chf" { return table::CUR_CHF; }
     0
+}
+
+/// A currency without a symbol of its own here: amounts carry its ISO code. It never equals the
+/// currency `table::parse_money_ex` reads from an amount.
+const CUR_ISO: u8 = 1;
+
+/// Format an amount with two decimals; `iso` is printed when `cur` is CUR_ISO.
+fn money(cents: i64, cur: u8, iso: &[u8], fr_style: bool) -> Vec<u8> {
+    if cur != CUR_ISO {
+        return table::format_money_ex(cents, cur, true, fr_style);
+    }
+    let digits = table::format_money_ex(cents, table::CUR_NONE, true, fr_style);
+    let sign: usize = if cents < 0 { 1 } else { 0 };
+    let mut out: Vec<u8> = Vec::with_capacity(digits.len() + 4);
+    util::push(&mut out, &digits[..sign]);
+    if !fr_style {
+        util::push(&mut out, iso);
+        out.push(b' ');
+    }
+    util::push(&mut out, &digits[sign..]);
+    if fr_style {
+        out.push(b' ');
+        util::push(&mut out, iso);
+    }
+    out
 }
 
 fn err_math(errs: &mut Vec<Issue>, msg: &[u8]) {
@@ -157,6 +185,15 @@ pub struct Settlement {
     pub due: i64,
 }
 
+/// What the invoice preset prints from the header of an attached Factur-X XML.
+pub struct XmlHeader {
+    pub settlement: Settlement,
+    /// ExchangedDocument/ID as UTF-8, trimmed, not empty.
+    pub number: Vec<u8>,
+    /// InvoiceCurrencyCode: three upper-case letters.
+    pub currency: Vec<u8>,
+}
+
 impl Settlement {
     /// Nothing is left to pay, including when more than the invoice total was paid.
     fn is_settled(&self) -> bool {
@@ -173,14 +210,37 @@ const STATUS_OTHER: u8 = 0;
 const STATUS_PAID: u8 = 1;
 const STATUS_UNPAID: u8 = 2;
 
+/// Blank in WinAnsi text: ASCII whitespace and control characters, and the no-break space. The
+/// other Unicode spaces have no WinAnsi form, so `parser::check_text` has already refused them.
+fn is_blank(c: u8) -> bool {
+    c <= b' ' || c == 0x7F || c == 0xA0
+}
+
+fn trim_blank(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b: usize = s.len();
+    while a < b && is_blank(s[a]) { a += 1; }
+    while b > a && is_blank(s[b - 1]) { b -= 1; }
+    &s[a..b]
+}
+
 /// What an invoice status (WinAnsi) claims about payment, for the common English and French
-/// wordings. Anything else ("DRAFT", "SENT") makes no claim.
+/// wordings. Anything else ("DRAFT", "SENT") makes no claim. Only letters and digits count:
+/// case, whitespace and punctuation around or between the words do not change the claim.
 fn status_claim(status: &[u8]) -> u8 {
     let mut s: Vec<u8> = Vec::with_capacity(status.len());
-    for &c in util::trim(status).iter() {
-        s.push(if (c >= b'a' && c <= b'z') || (c >= 0xE0 && c != 0xF7 && c != 0xFF) { c - 32 }
-            else if c == b'-' || c == b'_' { b' ' }
-            else { c });
+    let mut gap = false;
+    for &c in status.iter() {
+        if c == 0xAD { continue; } // soft hyphen, invisible
+        let lower = (c >= b'a' && c <= b'z') || (c >= 0xE0 && c != 0xF7 && c != 0xFF);
+        let word = lower || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || (c >= 0xC0 && c != 0xD7 && c != 0xF7);
+        if !word {
+            gap = true;
+            continue;
+        }
+        if gap && s.len() > 0 { s.push(b' '); }
+        gap = false;
+        s.push(if lower { c - 32 } else { c });
     }
     let s = s.as_slice();
     if s == b"PAID" || s == b"FULLY PAID" || s == b"PAID IN FULL" || s == b"SETTLED"
@@ -220,12 +280,13 @@ fn check_status(status: &[u8], st: &Settlement, errs: &mut Vec<Issue>) {
 
 /// Build layout Cmds directly from a parsed invoice JSON object.
 ///
-/// `settlement` comes from the attached Factur-X XML, if any. It sets the default status, and
-/// the amount due is printed apart from the total when a prepayment or rounding separates them.
+/// `header` comes from the attached Factur-X XML, if any. The currency and invoice number shown
+/// are those of the XML, its settlement sets the default status, and the amount due is printed
+/// apart from the total when a prepayment or rounding separates them.
 ///
 /// `total_out` receives the authoritative Total (TTC) in cents once the arithmetic has been
 /// computed, so callers can cross-check it against an attached Factur-X XML.
-pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
+pub fn build_cmds(root: &JVal, cli_locale: u8, header: Option<XmlHeader>, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
     let mut cmds: Vec<Cmd> = Vec::with_capacity(64);
     if root.kind != json::J_OBJ {
         errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"invoice JSON root must be an object"));
@@ -248,6 +309,25 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
     // Currency
     let cur_s = str_at(root, b"currency");
     let mut cur = parse_cur_code(cur_s.as_slice());
+    let mut iso: Vec<u8> = Vec::new();
+    if let Some(h) = &header {
+        // A different currency in the data is reported by the Factur-X cross-check.
+        let agrees = match data_currency_iso(root) {
+            Some(c) => c.as_slice() == h.currency.as_slice(),
+            None => true,
+        };
+        if agrees {
+            cur = parse_cur_code(h.currency.as_slice());
+            if cur == 0 {
+                cur = CUR_ISO;
+                iso = util::to_vec(h.currency.as_slice());
+            }
+        }
+    }
+    let settlement: Option<Settlement> = match &header {
+        Some(h) => Some(h.settlement),
+        None => None,
+    };
 
     // Default VAT rate
     let vat_s = str_or(root, b"vat_rate", b"totals.vat_rate", b"");
@@ -290,7 +370,14 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
     let issuer_name = str_or(root, b"issuer.name", b"from", b"Issuer");
     let issuer_legal = str_at(root, b"issuer.legal");
     let inv_num_main = str_or(root, b"invoice.number", b"invoice_number", b"");
-    let inv_num = if inv_num_main.len() > 0 { inv_num_main } else { str_or(root, b"number", b"number", b"INV-0001") };
+    let mut inv_num = if inv_num_main.len() > 0 { inv_num_main } else { str_or(root, b"number", b"number", b"INV-0001") };
+    if let Some(h) = &header {
+        // A number in the data has to be the same, or the Factur-X cross-check reports it.
+        if data_invoice_number(root).is_none() {
+            parser::check_text(h.number.as_slice(), b"Factur-X XML ExchangedDocument/ID", errs);
+            inv_num = parser::utf8_to_winansi(h.number.as_slice());
+        }
+    }
     let inv_kind = str_or(root, b"invoice.kind", b"kind", b"invoice");
     let is_credit = inv_kind == b"credit_note" || inv_kind == b"avoir" || inv_kind == b"credit";
 
@@ -321,8 +408,18 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
         Some(st) => !is_credit && st.is_settled(),
         None => false,
     };
-    let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else if settled { b"PAID" } else { b"UNPAID" });
-    if let Some(st) = &settlement { check_status(status.as_slice(), st, errs); }
+    let def_status: &[u8] = if is_credit { b"CREDIT NOTE" } else if settled { b"PAID" } else { b"UNPAID" };
+    let mut status = str_or(root, b"invoice.status", b"status", def_status);
+    if let Some(st) = &settlement {
+        // A blank status counts as absent.
+        let nested = str_at(root, b"invoice.status");
+        let flat = str_at(root, b"status");
+        let mut shown = trim_blank(nested.as_slice());
+        if shown.len() == 0 { shown = trim_blank(flat.as_slice()); }
+        if shown.len() == 0 { shown = def_status; }
+        status = util::to_vec(shown);
+        check_status(status.as_slice(), st, errs);
+    }
     let shows_paid = settled && status_claim(status.as_slice()) == STATUS_PAID;
     let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else if shows_paid { b"success" } else { b"warn" });
     cmd2_qb(&mut cmds, b"badge", status.as_slice(), status_tone.as_slice());
@@ -522,9 +619,9 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
 
     *total_out = Some(total_ttc);
 
-    let s_ht = table::format_money_ex(net_ht, cur, true, fr_style);
-    let s_vat = table::format_money_ex(total_vat, cur, true, fr_style);
-    let s_ttc = table::format_money_ex(total_ttc, cur, true, fr_style);
+    let s_ht = money(net_ht, cur, iso.as_slice(), fr_style);
+    let s_vat = money(total_vat, cur, iso.as_slice(), fr_style);
+    let s_ttc = money(total_ttc, cur, iso.as_slice(), fr_style);
 
     let split: Option<Settlement> = match settlement {
         Some(st) if st.is_split() => Some(st),
@@ -544,22 +641,23 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
     }
     let mut due_sub = util::to_vec(b"Due ");
     util::push(&mut due_sub, due_date.as_slice());
-    cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"", false);
-    cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"", false);
+    let reflow = header.is_some();
+    cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"", false, reflow);
+    cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"", false, reflow);
     if let Some(st) = &split {
-        let s_due = table::format_money_ex(st.due, cur, true, fr_style);
-        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total (TTC)" }, s_ttc.as_slice(), b"", false);
-        cmd_kpi(&mut cmds, due_label, s_due.as_slice(), if st.is_settled() { b"" } else { due_sub.as_slice() }, true);
+        let s_due = money(st.due, cur, iso.as_slice(), fr_style);
+        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total (TTC)" }, s_ttc.as_slice(), b"", false, reflow);
+        cmd_kpi(&mut cmds, due_label, s_due.as_slice(), if st.is_settled() { b"" } else { due_sub.as_slice() }, true, reflow);
     } else {
-        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true);
+        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true, reflow);
     }
 
     // Itemized table
     cmd1(&mut cmds, b"h3", b"Itemized Services");
     cmd1(&mut cmds, b"table", b"Description|>Qty|>Unit Price|>Line Total");
     for (desc, qty_s, up_c, ln_c) in raw_rows.iter() {
-        let up_fmt = table::format_money_ex(*up_c, cur, true, fr_style);
-        let ln_fmt = table::format_money_ex(*ln_c, cur, true, fr_style);
+        let up_fmt = money(*up_c, cur, iso.as_slice(), fr_style);
+        let ln_fmt = money(*ln_c, cur, iso.as_slice(), fr_style);
         let mut row_s: Vec<u8> = Vec::with_capacity(desc.len() + 48);
         push_pipe_escaped(&mut row_s, desc.as_slice());
         row_s.push(b'|');
@@ -573,7 +671,7 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
 
     // Summary rows (kept together automatically by table.rt)
     let mut sub_s = util::to_vec(b"Subtotal (HT)|");
-    let raw_sub = table::format_money_ex(sum_ht, cur, true, fr_style);
+    let raw_sub = money(sum_ht, cur, iso.as_slice(), fr_style);
     util::push(&mut sub_s, raw_sub.as_slice());
     cmd1(&mut cmds, b"subtotal", sub_s.as_slice());
 
@@ -582,7 +680,7 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
         util::push(&mut ds, idisc_s.as_slice());
         if idisc_s.len() > 0 && idisc_s[idisc_s.len() - 1] != b'%' { ds.push(b'%'); }
         util::push(&mut ds, b")|");
-        let dfmt = table::format_money_ex(0 - inv_disc_cents, cur, true, fr_style);
+        let dfmt = money(0 - inv_disc_cents, cur, iso.as_slice(), fr_style);
         util::push(&mut ds, dfmt.as_slice());
         cmd1(&mut cmds, b"subtotal", ds.as_slice());
     }
@@ -592,7 +690,7 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
         let ps = format_bps(rbps, fr_style);
         util::push(&mut vs, ps.as_slice());
         util::push(&mut vs, b")|");
-        let vfmt = table::format_money_ex(vc, cur, true, fr_style);
+        let vfmt = money(vc, cur, iso.as_slice(), fr_style);
         util::push(&mut vs, vfmt.as_slice());
         cmd1(&mut cmds, b"subtotal", vs.as_slice());
     }
@@ -600,14 +698,14 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, e
     if let Some(st) = &split {
         cmd_sum(&mut cmds, b"subtotal", if is_credit { b"Credit Total (TTC)" } else { b"Total (TTC)" }, s_ttc.as_slice());
         if st.prepaid != 0 {
-            let s_paid = table::format_money_ex(0 - st.prepaid, cur, true, fr_style);
+            let s_paid = money(0 - st.prepaid, cur, iso.as_slice(), fr_style);
             cmd_sum(&mut cmds, b"subtotal", b"Already Paid", s_paid.as_slice());
         }
         if st.rounding != 0 {
-            let s_round = table::format_money_ex(st.rounding, cur, true, fr_style);
+            let s_round = money(st.rounding, cur, iso.as_slice(), fr_style);
             cmd_sum(&mut cmds, b"subtotal", b"Rounding", s_round.as_slice());
         }
-        let s_due = table::format_money_ex(st.due, cur, true, fr_style);
+        let s_due = money(st.due, cur, iso.as_slice(), fr_style);
         cmd_sum(&mut cmds, b"total", due_label, s_due.as_slice());
     } else {
         cmd_sum(&mut cmds, b"total", if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice());

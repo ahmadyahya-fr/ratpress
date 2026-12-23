@@ -185,11 +185,11 @@ pub fn build(preset: &[u8], root: &JVal, locale: u8, errs: &mut Vec<Issue>) -> V
 }
 
 /// Like `build`, and for the invoice preset also reports the computed Total (TTC) in cents.
-pub fn build_with_total(preset: &[u8], root: &JVal, locale: u8, settlement: Option<invoice::Settlement>, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
+pub fn build_with_total(preset: &[u8], root: &JVal, locale: u8, header: Option<invoice::XmlHeader>, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
     let mut path: Vec<u8> = Vec::new();
     check_data(root, &mut path, errs);
     if preset == b"invoice" {
-        return invoice::build_cmds(root, locale, settlement, errs, total_out);
+        return invoice::build_cmds(root, locale, header, errs, total_out);
     }
     if preset == b"report" {
         return build_report(root);

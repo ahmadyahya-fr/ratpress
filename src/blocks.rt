@@ -36,6 +36,10 @@ struct Kpi {
     sub_lines: i32,
 }
 
+/// Fifth argument of a generated `kpi` command: when a value is too wide for its card even at the
+/// smallest size, lay the strip out in rows of two cards.
+pub const KPI_REFLOW: &'static [u8] = b"reflow";
+
 fn kpi_value_size(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, inner: i32) -> i32 {
     let start = sz(l, 2200, 3400);
     let mut best = start;
@@ -157,8 +161,23 @@ fn kpi_card(l: &mut L, c: &Cmd, x: i32, y: i32, g: &Kpi) {
     if vw > inner { fit_warn(l, c.line, b"kpi value", vw - inner); }
 }
 
+fn kpi_values_fit(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize) -> bool {
+    let g = kpi_geom(l, cmds, i, j);
+    let mut k = i;
+    while k < j {
+        if layout::text_w_l(l, cmds[k].arg(1), metrics::BOLD, g.vs, 0) > g.w - 2 * g.pad { return false; }
+        k += 1;
+    }
+    true
+}
+
+/// Draw the row of cards that starts at `i`; returns the index of the first command after it.
 pub fn kpi_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
-    let j = layout::run_end(cmds, i, b"kpi");
+    let mut j = layout::run_end(cmds, i, b"kpi");
+    if j > i + 2 && cmds[i].arg(4) == KPI_REFLOW && !kpi_values_fit(l, cmds, i, j) {
+        // The remaining cards are drawn by the next call.
+        j = i + 2;
+    }
     space_before(l, sz(l, 600, 800));
     let g = kpi_geom(l, cmds, i, j);
     layout::need(l, g.h);
