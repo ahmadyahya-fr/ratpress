@@ -55,6 +55,14 @@ fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool) 
     cmds.push(c);
 }
 
+/// A `subtotal` or `total` row under the item table.
+fn cmd_sum(cmds: &mut Vec<Cmd>, kw: &[u8], label: &[u8], amount: &[u8]) {
+    let mut s = util::to_vec(label);
+    s.push(b'|');
+    util::push(&mut s, amount);
+    cmd1(cmds, kw, s.as_slice());
+}
+
 fn str_at(root: &JVal, path: &[u8]) -> Vec<u8> {
     match json::lookup(root, path) {
         Some(v) => parser::utf8_to_winansi(v.text.as_slice()),
@@ -139,11 +147,85 @@ fn sort_buckets(buckets: &mut Vec<(i64, i64)>) {
     }
 }
 
+/// Header settlement amounts of an attached Factur-X XML, in cents, with
+/// due == gross - prepaid + rounding already verified.
+#[derive(Clone, Copy)]
+pub struct Settlement {
+    pub gross: i64,
+    pub prepaid: i64,
+    pub rounding: i64,
+    pub due: i64,
+}
+
+impl Settlement {
+    /// Nothing is left to pay, including when more than the invoice total was paid.
+    fn is_settled(&self) -> bool {
+        self.due == 0 || (self.due < 0 && self.gross >= 0)
+    }
+
+    /// The amount due has to be shown apart from the total.
+    fn is_split(&self) -> bool {
+        self.prepaid != 0 || self.rounding != 0 || self.due != self.gross
+    }
+}
+
+const STATUS_OTHER: u8 = 0;
+const STATUS_PAID: u8 = 1;
+const STATUS_UNPAID: u8 = 2;
+
+/// What an invoice status (WinAnsi) claims about payment, for the common English and French
+/// wordings. Anything else ("DRAFT", "SENT") makes no claim.
+fn status_claim(status: &[u8]) -> u8 {
+    let mut s: Vec<u8> = Vec::with_capacity(status.len());
+    for &c in util::trim(status).iter() {
+        s.push(if (c >= b'a' && c <= b'z') || (c >= 0xE0 && c != 0xF7 && c != 0xFF) { c - 32 }
+            else if c == b'-' || c == b'_' { b' ' }
+            else { c });
+    }
+    let s = s.as_slice();
+    if s == b"PAID" || s == b"FULLY PAID" || s == b"PAID IN FULL" || s == b"SETTLED"
+        || s == b"PAY\xC9" || s == b"PAY\xC9E" || s == b"PAYE" || s == b"PAYEE"
+        || s == b"ACQUITT\xC9" || s == b"ACQUITT\xC9E" || s == b"SOLD\xC9" || s == b"SOLD\xC9E"
+    {
+        return STATUS_PAID;
+    }
+    if s == b"UNPAID" || s == b"NOT PAID" || s == b"PARTIALLY PAID" || s == b"DUE" || s == b"OVERDUE"
+        || s == b"IMPAY\xC9" || s == b"IMPAY\xC9E" || s == b"IMPAYE" || s == b"IMPAYEE"
+        || s == b"NON PAY\xC9" || s == b"NON PAY\xC9E"
+        || s == b"\xC0 PAYER" || s == b"A PAYER"
+    {
+        return STATUS_UNPAID;
+    }
+    STATUS_OTHER
+}
+
+/// Reject a status that contradicts the amount due in the Factur-X XML.
+fn check_status(status: &[u8], st: &Settlement, errs: &mut Vec<Issue>) {
+    let claim = status_claim(status);
+    let why: &[u8] = if claim == STATUS_PAID && st.due > 0 {
+        b"an amount is still due"
+    } else if claim == STATUS_UNPAID && st.is_settled() {
+        b"nothing is left to pay"
+    } else {
+        return;
+    };
+    let mut msg = util::to_vec(b"invoice status \"");
+    util::push(&mut msg, status);
+    util::push(&mut msg, b"\" conflicts with the Factur-X XML DuePayableAmount (");
+    crate::push_cents(&mut msg, st.due);
+    util::push(&mut msg, b"): ");
+    util::push(&mut msg, why);
+    errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg.as_slice()));
+}
+
 /// Build layout Cmds directly from a parsed invoice JSON object.
+///
+/// `settlement` comes from the attached Factur-X XML, if any. It sets the default status, and
+/// the amount due is printed apart from the total when a prepayment or rounding separates them.
 ///
 /// `total_out` receives the authoritative Total (TTC) in cents once the arithmetic has been
 /// computed, so callers can cross-check it against an attached Factur-X XML.
-pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
+pub fn build_cmds(root: &JVal, cli_locale: u8, settlement: Option<Settlement>, errs: &mut Vec<Issue>, total_out: &mut Option<i64>) -> Vec<Cmd> {
     let mut cmds: Vec<Cmd> = Vec::with_capacity(64);
     if root.kind != json::J_OBJ {
         errs.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, b"invoice JSON root must be an object"));
@@ -235,8 +317,14 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
     }
     cmd1(&mut cmds, b"kicker", if is_credit { b"CREDIT NOTE" } else { b"COMMERCIAL INVOICE" });
     cmd1(&mut cmds, b"h1", issuer_name.as_slice());
-    let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else { b"UNPAID" });
-    let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else { b"warn" });
+    let settled = match &settlement {
+        Some(st) => !is_credit && st.is_settled(),
+        None => false,
+    };
+    let status = str_or(root, b"invoice.status", b"status", if is_credit { b"CREDIT NOTE" } else if settled { b"PAID" } else { b"UNPAID" });
+    if let Some(st) = &settlement { check_status(status.as_slice(), st, errs); }
+    let shows_paid = settled && status_claim(status.as_slice()) == STATUS_PAID;
+    let status_tone = str_or(root, b"invoice.status_tone", b"status_tone", if is_credit { b"accent" } else if shows_paid { b"success" } else { b"warn" });
     cmd2_qb(&mut cmds, b"badge", status.as_slice(), status_tone.as_slice());
     let terms = str_or(root, b"invoice.terms", b"terms", b"NET 30");
     cmd2_qb(&mut cmds, b"badge", terms.as_slice(), b"neutral");
@@ -438,6 +526,12 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
     let s_vat = table::format_money_ex(total_vat, cur, true, fr_style);
     let s_ttc = table::format_money_ex(total_ttc, cur, true, fr_style);
 
+    let split: Option<Settlement> = match settlement {
+        Some(st) if st.is_split() => Some(st),
+        _ => None,
+    };
+    let due_label: &[u8] = if is_credit { b"Remaining Credit" } else { b"Amount Due" };
+
     // KPI strip
     let mut vat_kpi_lab = util::to_vec(b"VAT");
     if vat_lines.len() == 1 {
@@ -452,7 +546,13 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
     util::push(&mut due_sub, due_date.as_slice());
     cmd_kpi(&mut cmds, b"Subtotal (HT)", s_ht.as_slice(), b"", false);
     cmd_kpi(&mut cmds, vat_kpi_lab.as_slice(), s_vat.as_slice(), b"", false);
-    cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true);
+    if let Some(st) = &split {
+        let s_due = table::format_money_ex(st.due, cur, true, fr_style);
+        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total (TTC)" }, s_ttc.as_slice(), b"", false);
+        cmd_kpi(&mut cmds, due_label, s_due.as_slice(), if st.is_settled() { b"" } else { due_sub.as_slice() }, true);
+    } else {
+        cmd_kpi(&mut cmds, if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice(), due_sub.as_slice(), true);
+    }
 
     // Itemized table
     cmd1(&mut cmds, b"h3", b"Itemized Services");
@@ -497,9 +597,21 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>, total_out:
         cmd1(&mut cmds, b"subtotal", vs.as_slice());
     }
 
-    let mut tot_s = util::to_vec(if is_credit { b"Credit Total (TTC)|" } else { b"Total Due (TTC)|" });
-    util::push(&mut tot_s, s_ttc.as_slice());
-    cmd1(&mut cmds, b"total", tot_s.as_slice());
+    if let Some(st) = &split {
+        cmd_sum(&mut cmds, b"subtotal", if is_credit { b"Credit Total (TTC)" } else { b"Total (TTC)" }, s_ttc.as_slice());
+        if st.prepaid != 0 {
+            let s_paid = table::format_money_ex(0 - st.prepaid, cur, true, fr_style);
+            cmd_sum(&mut cmds, b"subtotal", b"Already Paid", s_paid.as_slice());
+        }
+        if st.rounding != 0 {
+            let s_round = table::format_money_ex(st.rounding, cur, true, fr_style);
+            cmd_sum(&mut cmds, b"subtotal", b"Rounding", s_round.as_slice());
+        }
+        let s_due = table::format_money_ex(st.due, cur, true, fr_style);
+        cmd_sum(&mut cmds, b"total", due_label, s_due.as_slice());
+    } else {
+        cmd_sum(&mut cmds, b"total", if is_credit { b"Credit Total (TTC)" } else { b"Total Due (TTC)" }, s_ttc.as_slice());
+    }
 
     // Payment Instructions
     let bank = str_at(root, b"payment.bank");
@@ -628,7 +740,7 @@ pub fn data_expected_total(root: &JVal, cli_locale: u8, errs: &mut Vec<Issue>) -
     }
     let mut item_errs: Vec<Issue> = Vec::new();
     let mut computed: Option<i64> = None;
-    let _ = build_cmds(root, cli_locale, &mut item_errs, &mut computed);
+    let _ = build_cmds(root, cli_locale, None, &mut item_errs, &mut computed);
     let mut first_err: Option<&[u8]> = None;
     for is in item_errs.iter() {
         if is.err {

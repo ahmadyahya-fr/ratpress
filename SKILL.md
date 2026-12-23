@@ -47,14 +47,21 @@ ratpress render --preset invoice --data invoice.json --attach-xml factur-x.xml -
 
 Embeds the XML as `factur-x.xml` in a PDF/A-3b file (embedded fonts with `/ToUnicode`, XMP metadata, output intent). `--facturx` turns on `--embed-font sans` when no font is given. Before anything is written, ratpress checks:
 
-1. **CII structure** — the root element is `CrossIndustryInvoice` in the UN/CEFACT CII namespace, with `ExchangedDocumentContext`, `ExchangedDocument`, `SupplyChainTradeTransaction`, `ApplicableHeaderTradeSettlement`, and a `GrandTotalAmount` or `DuePayableAmount`.
-2. **Totals** — every `GrandTotalAmount` and `DuePayableAmount` equals the invoice's Total TTC to the cent.
-3. **Invoice number** — `<ID>` directly inside `<ExchangedDocument>` equals the data's `invoice.number` / `invoice_number` / `number` exactly (after trimming).
-4. **Currency** — `<InvoiceCurrencyCode>` equals the data's `currency` as an ISO code, case-insensitively (`€` → `EUR`, `$` → `USD`, `£` → `GBP`).
+1. **XML** — well-formed (including unique attributes, defined entities and valid character references; no DTD), every namespace prefix declared, the root and `rsm:` sections in the CII namespace and the `ram:` elements in theirs. Any prefix, or none, works as long as it is bound to the right URI.
+2. **CII structure** — `ExchangedDocumentContext` with a known Factur-X guideline ID, `ExchangedDocument`, `SupplyChainTradeTransaction`, `ApplicableHeaderTradeSettlement` and one header monetary summation.
+3. **Core fields** — `ExchangedDocument/ID`, `InvoiceCurrencyCode`, `GrandTotalAmount` and `DuePayableAmount` appear exactly once (they are mandatory in all five profiles, MINIMUM included); `TotalPrepaidAmount` and `RoundingAmount` at most once.
+4. **Amount due** — `DuePayableAmount` = `GrandTotalAmount` - `TotalPrepaidAmount` + `RoundingAmount` (BR-CO-16; absent terms count as 0). Checked on every `--facturx` render, with or without `--data`.
+5. **Total** — `GrandTotalAmount` equals the invoice's Total TTC to the cent.
+6. **Invoice number** — `ExchangedDocument/ID` equals the data's `invoice.number` / `invoice_number` / `number` exactly (after trimming).
+7. **Currency** — `InvoiceCurrencyCode` equals the data's `currency` as an ISO code, case-insensitively (`€` → `EUR`, `$` → `USD`, `£` → `GBP`).
 
-Checks 3 and 4 run only when the value is present on both sides. Element names match with any namespace prefix or none. On a failure the command exits non-zero (2 for an unreadable or structurally invalid XML, 1 for a total / number / currency mismatch) with the reason in `errors`, writes no PDF, and leaves an existing output file untouched.
+Checks 6 and 7 run only when the data has the value. On a failure the command exits non-zero (2 for an unreadable, malformed or structurally invalid XML, 1 for checks 3–7) with the reason in `errors`, writes no PDF, and leaves an existing output file untouched.
 
-**Custom templates are checked too.** With `ratpress render template.ratpress --data data.json --attach-xml x.xml --facturx` (or MCP `render_document` with `data`), checks 2–4 run when the data has an `items` array, `total` / `grand_total`, an invoice number, or `currency`. With `items`, the expected total is computed by the invoice math rules above (so the items must follow the invoice item shape, and an explicit `total` must agree with them); with `total` / `grand_total` and no `items`, that value is compared directly. Data without any of these fields is not cross-checked.
+**Payments (`--preset invoice`).** Prepayment, rounding and amount due are read from the XML, not from the JSON. When they make the amount due differ from the total, the PDF shows `Total (TTC)` and `Amount Due` separately, with `Already Paid` and `Rounding` rows. The status defaults to `PAID` when nothing is due. An explicit `status` that contradicts the XML (`UNPAID` with nothing due, `PAID` with an amount due, and common variants such as `OVERDUE` or `Payée`) is an error.
+
+**Limits.** ratpress checks well-formedness, namespace bindings, core mandatory fields, single-occurrence totals, the internal BR-CO-16 arithmetic, PDF/XML consistency and the PDF/A-3b structure it writes. Full XSD and Schematron validation is out of scope: run it in your CI. MINIMUM has no prepaid or rounding element, so a MINIMUM XML whose amount due differs from its total is refused; use BASIC WL or higher. An EXTENDED XML whose amount due includes third-party charges (`SpecifiedFinancialAdjustment`) is refused too. The text of a custom template is not read back, so make sure it shows the right amount due.
+
+**Custom templates are checked too.** With `ratpress render template.ratpress --data data.json --attach-xml x.xml --facturx` (or MCP `render_document` with `data`), checks 5–7 also run when the data has an `items` array, `total` / `grand_total`, an invoice number, or `currency`. With `items`, the expected total is computed by the invoice math rules above (so the items must follow the invoice item shape, and an explicit `total` must agree with them); with `total` / `grand_total` and no `items`, that value is compared directly. Data without any of these fields is not compared; checks 1–4 always run.
 
 ## `.ratpress` workflow
 
@@ -145,6 +152,6 @@ ratpress render examples/invoice_template.ratpress --data examples/atelier_solis
 | `contrast` | WCAG 2.1 ratio < 4.5:1 (or < 3:1 for >=18pt). Darken/lighten fg or bg. |
 | `orphan` (warning) | Heading sits at page bottom with nothing below it. |
 | `wrap_truncated` (warning) | A single text block exceeded 2,001 wrapped lines. Split into paragraphs. |
-| `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. Also: invoice preset arithmetic errors, and a Factur-X XML total that differs from the invoice total. |
+| `math_mismatch` | With `--verify-totals`, an explicit `subtotal` or `total` disagrees with the preceding line items/adjustments. Also: invoice preset arithmetic errors, and Factur-X XML amounts that are missing, repeated, inconsistent, or different from the invoice total. |
 | `unsupported_char` | A character outside Windows-1252, or input that is not valid UTF-8. Replace the character named by `codepoint` in `field` / at `line`. |
-| `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, unterminated quote, an unreadable or corrupt image, or a Factur-X invoice number / currency that differs from the invoice data. |
+| `syntax` | Unknown keyword, nested `columns`, missing `--data` key, bad color/number, unterminated quote, an unreadable or corrupt image, a Factur-X invoice number / currency that is missing, repeated or different from the invoice data, or an invoice status that contradicts the XML amount due. |

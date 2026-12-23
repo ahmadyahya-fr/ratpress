@@ -381,20 +381,6 @@ fn is_printable_ascii(s: &[u8]) -> bool {
     true
 }
 
-fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.len() == 0 || hay.len() < needle.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn is_xml_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
@@ -449,6 +435,10 @@ fn skip_xml_misc(xml: &[u8], i: usize) -> Result<Option<usize>, &'static [u8]> {
         if rest.len() < 3 || !is_xml_name_start(rest[2]) {
             return Err(b"attach_xml is not well-formed XML: processing instruction without a name");
         }
+        let at_start = i == 0 || (i == 3 && xml[0] == 0xEF);
+        if !at_start && xml[i + 2..skip_xml_name(xml, i + 2)].eq_ignore_ascii_case(b"xml") {
+            return Err(b"attach_xml is not well-formed XML: XML declaration not at the start of the file");
+        }
         return match find_bytes(xml, b"?>", i + 2) {
             Some(end) => Ok(Some(end + 2)),
             None => Err(b"attach_xml is not well-formed XML: unterminated processing instruction"),
@@ -474,8 +464,19 @@ fn skip_xml_outside_root(xml: &[u8], start: usize) -> Result<usize, &'static [u8
     }
 }
 
+/// Most attributes on one tag, and most namespace declarations in scope. Both are searched
+/// linearly; real invoices use a handful.
+const MAX_XML_ATTRS: usize = 64;
+
+struct XmlAttr<'a> {
+    name: &'a [u8],
+    /// As written, references not decoded.
+    value: &'a [u8],
+}
+
 struct XmlTag<'a> {
     name: &'a [u8],
+    attrs: Vec<XmlAttr<'a>>,
     closing: bool,
     self_closing: bool,
     /// Index of the '<' and index just past the '>'.
@@ -489,6 +490,59 @@ fn skip_xml_name(xml: &[u8], start: usize) -> usize {
     i
 }
 
+/// Decode the reference that starts with the '&' at `i` into its code point and the index just
+/// past the ';'. There is never a DTD (`<!DOCTYPE` is rejected), so the only named entities are
+/// the five predefined ones.
+fn xml_reference(s: &[u8], i: usize) -> Result<(u32, usize), &'static [u8]> {
+    let mut end = i + 1;
+    if end < s.len() && s[end] == b'#' { end += 1; }
+    end = skip_xml_name(s, end);
+    if end == i + 1 || end >= s.len() || s[end] != b';' {
+        return Err(b"attach_xml is not well-formed XML: '&' does not start a reference (write &amp;)");
+    }
+    let name = &s[i + 1..end];
+    if name[0] != b'#' {
+        let c: u8 = if name == b"amp" { b'&' }
+            else if name == b"lt" { b'<' }
+            else if name == b"gt" { b'>' }
+            else if name == b"quot" { b'"' }
+            else if name == b"apos" { b'\'' }
+            else { return Err(b"attach_xml is not well-formed XML: undefined entity (only amp, lt, gt, quot and apos are predefined)"); };
+        return Ok((c as u32, end + 1));
+    }
+    let bad: &'static [u8] = b"attach_xml is not well-formed XML: invalid numeric character reference";
+    let hex = name.len() > 1 && name[1] == b'x';
+    let digits = if hex { &name[2..] } else { &name[1..] };
+    if digits.len() == 0 { return Err(bad); }
+    let mut cp: u32 = 0;
+    for &d in digits.iter() {
+        let v: u32 = if d >= b'0' && d <= b'9' { (d - b'0') as u32 }
+            else if hex && d >= b'a' && d <= b'f' { (d - b'a') as u32 + 10 }
+            else if hex && d >= b'A' && d <= b'F' { (d - b'A') as u32 + 10 }
+            else { return Err(bad); };
+        cp = cp * (if hex { 16 } else { 10 }) + v;
+        if cp > 0x10FFFF { return Err(bad); }
+    }
+    let is_char = cp == 0x9 || cp == 0xA || cp == 0xD || (cp >= 0x20 && cp < 0xD800) || (cp >= 0xE000 && cp != 0xFFFE && cp != 0xFFFF);
+    if is_char { Ok((cp, end + 1)) } else { Err(bad) }
+}
+
+/// Append character data or an attribute value to `out` as UTF-8, references decoded.
+fn push_xml_decoded(out: &mut Vec<u8>, s: &[u8]) -> Result<(), &'static [u8]> {
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'&' {
+            let (cp, next) = xml_reference(s, i)?;
+            util::push_utf8(out, cp);
+            i = next;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Next start or end tag at or after `start`, skipping text, comments, CDATA sections and
 /// processing instructions. Ok(None) when there is none left; malformed markup is an error.
 fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &'static [u8]> {
@@ -499,6 +553,7 @@ fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &
             if xml[lt] == b'>' && lt >= text_start + 2 && xml[lt - 1] == b']' && xml[lt - 2] == b']' {
                 return Err(b"attach_xml is not well-formed XML: ']]>' outside a CDATA section");
             }
+            if xml[lt] == b'&' { xml_reference(xml, lt)?; }
             lt += 1;
         }
         if lt >= xml.len() {
@@ -516,6 +571,7 @@ fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &
     if name.len() == 0 || (name[0] != b':' && !is_xml_name_start(name[0])) {
         return Err(b"attach_xml is not well-formed XML: '<' does not start a valid tag");
     }
+    let mut attrs: Vec<XmlAttr<'a>> = Vec::new();
     let mut i = name_end;
     loop {
         let gap = i;
@@ -524,18 +580,25 @@ fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &
             return Err(b"attach_xml is not well-formed XML: unterminated tag");
         }
         if xml[i] == b'>' {
-            return Ok(Some(XmlTag { name: name, closing: closing, self_closing: false, start: lt, end: i + 1 }));
+            return Ok(Some(XmlTag { name: name, attrs: attrs, closing: closing, self_closing: false, start: lt, end: i + 1 }));
         }
         if closing {
             return Err(b"attach_xml is not well-formed XML: malformed end tag");
         }
         if xml[i] == b'/' && i + 1 < xml.len() && xml[i + 1] == b'>' {
-            return Ok(Some(XmlTag { name: name, closing: false, self_closing: true, start: lt, end: i + 2 }));
+            return Ok(Some(XmlTag { name: name, attrs: attrs, closing: false, self_closing: true, start: lt, end: i + 2 }));
         }
         // Attribute: whitespace, name, '=', quoted value without '<'.
         let attr_end = skip_xml_name(xml, i);
         if i == gap || attr_end == i || (xml[i] != b':' && !is_xml_name_start(xml[i])) {
             return Err(b"attach_xml is not well-formed XML: malformed start tag");
+        }
+        let attr_name = &xml[i..attr_end];
+        if attrs.iter().any(|a| a.name == attr_name) {
+            return Err(b"attach_xml is not well-formed XML: duplicate attribute on an element");
+        }
+        if attrs.len() >= MAX_XML_ATTRS {
+            return Err(b"attach_xml has too many attributes on one element");
         }
         i = attr_end;
         while i < xml.len() && is_xml_ws(xml[i]) { i += 1; }
@@ -549,160 +612,275 @@ fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &
         }
         let quote = xml[i];
         i += 1;
-        while i < xml.len() && xml[i] != quote && xml[i] != b'<' { i += 1; }
+        let value_start = i;
+        while i < xml.len() && xml[i] != quote && xml[i] != b'<' {
+            if xml[i] == b'&' { xml_reference(xml, i)?; }
+            i += 1;
+        }
         if i >= xml.len() || xml[i] != quote {
             return Err(b"attach_xml is not well-formed XML: unterminated attribute value or '<' inside one");
         }
+        attrs.push(XmlAttr { name: attr_name, value: &xml[value_start..i] });
         i += 1;
     }
 }
 
+/// Namespaces of the CII schemas, the same for every Factur-X profile. The schemas have no
+/// wildcard, so an element in any other namespace (or in none) is invalid.
+const NS_RSM: &'static [u8] = b"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
+const NS_RAM: &'static [u8] = b"urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100";
+const NS_QDT: &'static [u8] = b"urn:un:unece:uncefact:data:standard:QualifiedDataType:100";
+const NS_UDT: &'static [u8] = b"urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100";
+const NS_XML: &'static [u8] = b"http://www.w3.org/XML/1998/namespace";
+const NS_XMLNS: &'static [u8] = b"http://www.w3.org/2000/xmlns/";
+
+/// A namespace declaration in scope; the default namespace has an empty prefix.
+struct XmlNs<'a> {
+    prefix: &'a [u8],
+    uri: Vec<u8>,
+}
+
+/// Split a qualified name into prefix (empty when there is none) and local name.
+fn split_xml_name<'a>(name: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), &'static [u8]> {
+    let mut colon: usize = 0;
+    while colon < name.len() && name[colon] != b':' { colon += 1; }
+    if colon == name.len() {
+        return Ok((&name[..0], name));
+    }
+    let local = &name[colon + 1..];
+    if colon == 0 || local.len() == 0 || !is_xml_name_start(local[0]) || local.iter().any(|&c| c == b':') {
+        return Err(b"attach_xml is not well-formed XML: invalid namespace prefix in a name");
+    }
+    Ok((&name[..colon], local))
+}
+
+/// URI bound to `prefix` by the innermost declaration; empty for an unprefixed name outside
+/// any default namespace.
+fn resolve_xml_ns<'s>(scope: &'s [XmlNs], prefix: &[u8]) -> Result<&'s [u8], &'static [u8]> {
+    let mut i = scope.len();
+    while i > 0 {
+        i -= 1;
+        if scope[i].prefix == prefix { return Ok(scope[i].uri.as_slice()); }
+    }
+    if prefix == b"xml" { return Ok(NS_XML); }
+    if prefix.len() == 0 { return Ok(b""); }
+    Err(b"attach_xml is not well-formed XML: undeclared namespace prefix")
+}
+
+/// Add the namespace declarations of a start tag to `scope` and check its other attributes: each
+/// prefix must be declared, and no two may have the same expanded name.
+fn enter_xml_scope<'a>(scope: &mut Vec<XmlNs<'a>>, tag: &XmlTag<'a>) -> Result<(), &'static [u8]> {
+    let mut prefixed: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+    for a in tag.attrs.iter() {
+        let (prefix, local) = split_xml_name(a.name)?;
+        let bound: &'a [u8] = if prefix == b"xmlns" {
+            local
+        } else if a.name == b"xmlns" {
+            prefix
+        } else {
+            if prefix.len() > 0 { prefixed.push((prefix, local)); }
+            continue;
+        };
+        let mut uri: Vec<u8> = Vec::new();
+        push_xml_decoded(&mut uri, a.value)?;
+        if bound == b"xmlns"
+            || uri.as_slice() == NS_XMLNS
+            || (bound == b"xml") != (uri.as_slice() == NS_XML)
+            || (bound.len() > 0 && uri.len() == 0)
+        {
+            return Err(b"attach_xml is not well-formed XML: invalid namespace declaration");
+        }
+        if scope.len() >= MAX_XML_ATTRS {
+            return Err(b"attach_xml has too many namespace declarations");
+        }
+        scope.push(XmlNs { prefix: bound, uri: uri });
+    }
+    let mut i: usize = 0;
+    while i < prefixed.len() {
+        let uri = resolve_xml_ns(scope.as_slice(), prefixed[i].0)?;
+        let mut k: usize = 0;
+        while k < i {
+            if prefixed[k].1 == prefixed[i].1 && resolve_xml_ns(scope.as_slice(), prefixed[k].0)? == uri {
+                return Err(b"attach_xml is not well-formed XML: duplicate attribute on an element");
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// The elements the Factur-X checks read, each known by its exact path from the root.
+const FX_OTHER: u8 = 0;
+const FX_ROOT: u8 = 1;
+const FX_CONTEXT: u8 = 2; // root/ExchangedDocumentContext
+const FX_GUIDE: u8 = 3; // .../GuidelineSpecifiedDocumentContextParameter
+const FX_GUIDE_ID: u8 = 4; // .../ID
+const FX_DOCUMENT: u8 = 5; // root/ExchangedDocument
+const FX_NUMBER: u8 = 6; // .../ID
+const FX_TRADE: u8 = 7; // root/SupplyChainTradeTransaction
+const FX_SETTLEMENT: u8 = 8; // .../ApplicableHeaderTradeSettlement
+const FX_CURRENCY: u8 = 9; // .../InvoiceCurrencyCode
+// The header monetary summation is the only place the invoice totals are read from: EXTENDED
+// invoices also carry a GrandTotalAmount per line.
+const FX_SUMS: u8 = 10; // .../SpecifiedTradeSettlementHeaderMonetarySummation
+const FX_GRAND: u8 = 11; // .../GrandTotalAmount
+const FX_PREPAID: u8 = 12; // .../TotalPrepaidAmount
+const FX_ROUNDING: u8 = 13; // .../RoundingAmount
+const FX_DUE: u8 = 14; // .../DuePayableAmount
+
+/// Which of the elements above a child named `local` of `parent` is.
+fn facturx_child(parent: u8, local: &[u8]) -> u8 {
+    if parent == FX_ROOT {
+        if local == b"ExchangedDocumentContext" { return FX_CONTEXT; }
+        if local == b"ExchangedDocument" { return FX_DOCUMENT; }
+        if local == b"SupplyChainTradeTransaction" { return FX_TRADE; }
+    } else if parent == FX_CONTEXT {
+        if local == b"GuidelineSpecifiedDocumentContextParameter" { return FX_GUIDE; }
+    } else if parent == FX_GUIDE {
+        if local == b"ID" { return FX_GUIDE_ID; }
+    } else if parent == FX_DOCUMENT {
+        if local == b"ID" { return FX_NUMBER; }
+    } else if parent == FX_TRADE {
+        if local == b"ApplicableHeaderTradeSettlement" { return FX_SETTLEMENT; }
+    } else if parent == FX_SETTLEMENT {
+        if local == b"InvoiceCurrencyCode" { return FX_CURRENCY; }
+        if local == b"SpecifiedTradeSettlementHeaderMonetarySummation" { return FX_SUMS; }
+    } else if parent == FX_SUMS {
+        if local == b"GrandTotalAmount" { return FX_GRAND; }
+        if local == b"TotalPrepaidAmount" { return FX_PREPAID; }
+        if local == b"RoundingAmount" { return FX_ROUNDING; }
+        if local == b"DuePayableAmount" { return FX_DUE; }
+    }
+    FX_OTHER
+}
+
+/// Classify a start tag by its path and expanded name. `scope` must already hold the tag's own
+/// declarations; `parent` is None for the root.
+fn facturx_kind(scope: &[XmlNs], tag: &XmlTag, parent: Option<u8>) -> Result<u8, &'static [u8]> {
+    let (prefix, local) = split_xml_name(tag.name)?;
+    let ns = resolve_xml_ns(scope, prefix)?;
+    let kind = match parent {
+        Some(p) => facturx_child(p, local),
+        None => {
+            if local != b"CrossIndustryInvoice" {
+                return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: root element must be CrossIndustryInvoice");
+            }
+            if ns != NS_RSM {
+                return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing UN/CEFACT CII namespace (the root element must be in urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100)");
+            }
+            FX_ROOT
+        }
+    };
+    let ns_ok = if kind == FX_OTHER {
+        ns == NS_RAM || ns == NS_UDT || ns == NS_QDT || ns == NS_RSM
+    } else if kind == FX_ROOT || kind == FX_CONTEXT || kind == FX_DOCUMENT || kind == FX_TRADE {
+        ns == NS_RSM
+    } else {
+        ns == NS_RAM
+    };
+    if !ns_ok {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: an element is in the wrong XML namespace (check the xmlns declarations of rsm: and ram:)");
+    }
+    Ok(kind)
+}
+
 struct XmlElem<'a> {
+    kind: u8,
     /// Everything between the start and end tags; empty for a self-closing element.
     body: &'a [u8],
     self_closing: bool,
 }
 
-/// The parts of a CII document that the Factur-X checks read, each at its exact place.
-struct FacturxXml<'a> {
-    root: XmlTag<'a>,
-    /// Children of the root: ExchangedDocumentContext and ExchangedDocument.
-    contexts: Vec<XmlElem<'a>>,
-    documents: Vec<XmlElem<'a>>,
-    has_trade: bool,
-    /// SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement.
-    settlements: Vec<XmlElem<'a>>,
+struct OpenElem<'a> {
+    name: &'a [u8],
+    kind: u8,
+    body_start: usize,
+    /// Number of namespace declarations in scope outside this element.
+    outer_scope: usize,
 }
 
-/// Check that the markup of the whole document is well-formed (every tag, comment, CDATA
-/// section and processing instruction complete, every end tag matching its start tag, a
-/// single root element) and pick out its Factur-X sections in the same pass. Namespaces,
-/// entities and character ranges are not checked.
-fn parse_facturx_xml<'a>(xml: &'a [u8]) -> Result<FacturxXml<'a>, &'static [u8]> {
+/// Check that the whole document is well-formed (every tag, comment, CDATA section and
+/// processing instruction complete, every end tag matching its start tag, unique attributes,
+/// defined references, declared namespace prefixes, a single root element) and that its elements
+/// are in the CII namespaces, and return the elements that the Factur-X checks read. The
+/// character encoding and the characters allowed in names are not checked.
+fn parse_facturx_xml<'a>(xml: &'a [u8]) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
+    if xml.iter().any(|&c| c < 0x20 && !is_xml_ws(c)) {
+        return Err(b"attach_xml is not well-formed XML: control character (the file must be UTF-8 text)");
+    }
     let bom = xml.len() >= 3 && xml[0] == 0xEF && xml[1] == 0xBB && xml[2] == 0xBF;
     let root_start = skip_xml_outside_root(xml, if bom { 3 } else { 0 })?;
-    let root = match next_xml_tag(xml, root_start)? {
-        Some(t) if !t.closing && t.start == root_start => t,
-        _ => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
-    };
-    // Name and body start of the open elements.
-    let mut open: Vec<(&'a [u8], usize)> = Vec::new();
-    if !root.self_closing { open.push((root.name, root.end)); }
-    let mut i = root.end;
-    let mut fx = FacturxXml { root: root, contexts: Vec::new(), documents: Vec::new(), has_trade: false, settlements: Vec::new() };
-    while open.len() > 0 {
+    let mut found: Vec<XmlElem<'a>> = Vec::new();
+    let mut scope: Vec<XmlNs<'a>> = Vec::new();
+    let mut open: Vec<OpenElem<'a>> = Vec::new();
+    let mut i = root_start;
+    loop {
         let tag = match next_xml_tag(xml, i)? {
             Some(t) => t,
-            None => return Err(b"attach_xml is not well-formed XML: an element has no end tag"),
+            None if open.len() > 0 => return Err(b"attach_xml is not well-formed XML: an element has no end tag"),
+            None => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
         };
-        i = tag.end;
-        if !tag.closing && !tag.self_closing {
-            open.push((tag.name, tag.end));
-            continue;
+        if open.len() == 0 && (tag.closing || tag.start != root_start) {
+            return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element");
         }
-        let mut elem = XmlElem { body: &xml[..0], self_closing: tag.self_closing };
+        i = tag.end;
         if tag.closing {
-            let (name, body_start) = open[open.len() - 1];
-            if name != tag.name {
+            let last = open.len() - 1;
+            if open[last].name != tag.name {
                 return Err(b"attach_xml is not well-formed XML: an end tag does not match its start tag");
             }
-            elem.body = &xml[body_start..tag.start];
-            open.pop();
-        }
-        // `open` now holds the ancestors of the element that just ended.
-        if open.len() == 1 {
-            if matches_local_name(tag.name, b"ExchangedDocumentContext") {
-                fx.contexts.push(elem);
-            } else if matches_local_name(tag.name, b"ExchangedDocument") {
-                fx.documents.push(elem);
-            } else if tag.closing && matches_local_name(tag.name, b"SupplyChainTradeTransaction") {
-                fx.has_trade = true;
+            if open[last].kind != FX_OTHER {
+                found.push(XmlElem { kind: open[last].kind, body: &xml[open[last].body_start..tag.start], self_closing: false });
             }
-        } else if open.len() == 2
-            && matches_local_name(tag.name, b"ApplicableHeaderTradeSettlement")
-            && matches_local_name(open[1].0, b"SupplyChainTradeTransaction")
-        {
-            fx.settlements.push(elem);
+            scope.truncate(open[last].outer_scope);
+            open.pop();
+        } else {
+            let outer_scope = scope.len();
+            enter_xml_scope(&mut scope, &tag)?;
+            let parent = if open.len() > 0 { Some(open[open.len() - 1].kind) } else { None };
+            let kind = facturx_kind(scope.as_slice(), &tag, parent)?;
+            if tag.self_closing {
+                if kind != FX_OTHER { found.push(XmlElem { kind: kind, body: &xml[..0], self_closing: true }); }
+                scope.truncate(outer_scope);
+            } else {
+                open.push(OpenElem { name: tag.name, kind: kind, body_start: tag.end, outer_scope: outer_scope });
+            }
         }
+        if open.len() == 0 { break; }
     }
     if skip_xml_outside_root(xml, i)? != xml.len() {
         return Err(b"attach_xml is not well-formed XML: content after the root element");
     }
-    Ok(fx)
-}
-
-fn matches_local_name(tag: &[u8], local: &[u8]) -> bool {
-    if tag == local {
-        return true;
-    }
-    if tag.len() > local.len() + 1 {
-        let colon = tag.len() - local.len() - 1;
-        if tag[colon] == b':' && &tag[colon + 1..] == local {
-            let mut k: usize = 0;
-            while k < colon {
-                if !is_xml_name_char(tag[k]) {
-                    return false;
-                }
-                k += 1;
-            }
-            return colon > 0;
-        }
-    }
-    false
-}
-
-/// The `<[prefix:]local>` elements that are direct children of `parents`.
-fn xml_children<'a>(parents: &[XmlElem<'a>], local: &[u8]) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
-    let mut found: Vec<XmlElem<'a>> = Vec::new();
-    for parent in parents.iter() {
-        let xml = parent.body;
-        let mut depth: usize = 0;
-        let mut body_start: Option<usize> = None;
-        let mut i: usize = 0;
-        while let Some(tag) = next_xml_tag(xml, i)? {
-            i = tag.end;
-            if tag.closing {
-                if depth == 0 {
-                    return Err(b"attach_xml is not well-formed XML: an end tag does not match its start tag");
-                }
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(b) = body_start {
-                        found.push(XmlElem { body: &xml[b..tag.start], self_closing: false });
-                        body_start = None;
-                    }
-                }
-                continue;
-            }
-            let hit = depth == 0 && matches_local_name(tag.name, local);
-            if tag.self_closing {
-                if hit { found.push(XmlElem { body: &xml[..0], self_closing: true }); }
-            } else {
-                if hit { body_start = Some(tag.end); }
-                depth += 1;
-            }
-        }
-    }
     Ok(found)
 }
 
-/// Whether one of the elements is written with a start and an end tag.
-fn has_xml_body(elems: &[XmlElem]) -> bool {
-    elems.iter().any(|e| !e.self_closing)
+/// Whether one of the elements of this kind is written with a start and an end tag.
+fn has_xml_body(elems: &[XmlElem], kind: u8) -> bool {
+    elems.iter().any(|e| e.kind == kind && !e.self_closing)
 }
 
-/// The header monetary summation (always one element), the only place the invoice totals are
-/// read from: EXTENDED invoices also carry a GrandTotalAmount per line. More than one is
-/// ambiguous.
-fn facturx_header_summation<'a>(fx: &FacturxXml<'a>) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
-    let sums = xml_children(fx.settlements.as_slice(), b"SpecifiedTradeSettlementHeaderMonetarySummation")?;
-    if sums.len() > 1 {
-        return Err(b"attach_xml is ambiguous: more than one SpecifiedTradeSettlementHeaderMonetarySummation");
+/// Text of every element of this kind (None for one that has child elements).
+fn xml_texts(elems: &[XmlElem], kind: u8) -> Vec<Option<Vec<u8>>> {
+    let mut out: Vec<Option<Vec<u8>>> = Vec::new();
+    for e in elems.iter() {
+        if e.kind == kind { out.push(xml_plain_text(e.body)); }
     }
-    if sums.len() == 0 {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SpecifiedTradeSettlementHeaderMonetarySummation (GrandTotalAmount or DuePayableAmount)");
-    }
-    Ok(sums)
+    out
+}
+
+/// What the Factur-X checks and the invoice preset need from the attached XML. The texts and
+/// amounts are as found: `facturx_cross_check_all` reports what is missing, repeated or invalid.
+pub struct FacturxFields {
+    /// Conformance level written to the XMP metadata.
+    level: &'static [u8],
+    numbers: Vec<Option<Vec<u8>>>,
+    currencies: Vec<Option<Vec<u8>>>,
+    /// Header amounts in cents: Ok(None) when absent, Err(what was found) when unusable.
+    grand: Result<Option<i64>, Vec<u8>>,
+    prepaid: Result<Option<i64>, Vec<u8>>,
+    rounding: Result<Option<i64>, Vec<u8>>,
+    due: Result<Option<i64>, Vec<u8>>,
 }
 
 /// Factur-X conformance level (as written to the XMP metadata) for a guideline URN.
@@ -718,12 +896,10 @@ fn facturx_level(urn: &[u8]) -> Option<&'static [u8]> {
 /// Conformance level declared by the XML: the `<ID>` of
 /// `<CrossIndustryInvoice>/<ExchangedDocumentContext>/<GuidelineSpecifiedDocumentContextParameter>`,
 /// matched exactly. A missing, unknown or ambiguous guideline is an error, never a default.
-fn detect_facturx_level(fx: &FacturxXml) -> Result<&'static [u8], &'static [u8]> {
-    let guides = xml_children(fx.contexts.as_slice(), b"GuidelineSpecifiedDocumentContextParameter")?;
-    let ids = xml_children(guides.as_slice(), b"ID")?;
+fn detect_facturx_level(elems: &[XmlElem]) -> Result<&'static [u8], &'static [u8]> {
     let mut urn: Option<Vec<u8>> = None;
-    for id in ids.iter() {
-        let text = match xml_plain_text(id.body) {
+    for id in xml_texts(elems, FX_GUIDE_ID) {
+        let text = match id {
             Some(t) => t,
             None => return Err(b"attach_xml has a malformed Factur-X guideline ID: GuidelineSpecifiedDocumentContextParameter/ID must hold plain text"),
         };
@@ -744,45 +920,59 @@ fn detect_facturx_level(fx: &FacturxXml) -> Result<&'static [u8], &'static [u8]>
     }
 }
 
-/// Check the CII structure and return the Factur-X conformance level.
-fn validate_facturx_xml(data: &[u8]) -> Result<&'static [u8], &'static [u8]> {
-    let fx = parse_facturx_xml(data)?;
-    if !matches_local_name(fx.root.name, b"CrossIndustryInvoice") {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: root element must be CrossIndustryInvoice");
-    }
-    if fx.root.self_closing {
+/// Check the XML and its CII structure, and read the fields used by the Factur-X checks.
+fn read_facturx_xml(data: &[u8]) -> Result<FacturxFields, &'static [u8]> {
+    let parsed = parse_facturx_xml(data)?;
+    let elems = parsed.as_slice();
+    if !has_xml_body(elems, FX_ROOT) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: empty self-closing root element");
     }
-    if !contains_bytes(&data[fx.root.start..fx.root.end], b"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100") {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing UN/CEFACT CII namespace");
-    }
-    if !has_xml_body(fx.contexts.as_slice()) {
+    if !has_xml_body(elems, FX_CONTEXT) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocumentContext");
     }
-    if !has_xml_body(fx.documents.as_slice()) {
+    if !has_xml_body(elems, FX_DOCUMENT) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocument");
     }
-    if !fx.has_trade {
+    if !has_xml_body(elems, FX_TRADE) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SupplyChainTradeTransaction");
     }
-    if !has_xml_body(fx.settlements.as_slice()) {
+    if !has_xml_body(elems, FX_SETTLEMENT) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ApplicableHeaderTradeSettlement");
     }
-    let sums = facturx_header_summation(&fx)?;
-    let grand = xml_children(sums.as_slice(), b"GrandTotalAmount")?;
-    let due = xml_children(sums.as_slice(), b"DuePayableAmount")?;
-    if !has_xml_body(grand.as_slice()) && !has_xml_body(due.as_slice()) {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing GrandTotalAmount or DuePayableAmount in SpecifiedTradeSettlementHeaderMonetarySummation");
+    let n_sums = elems.iter().filter(|e| e.kind == FX_SUMS).count();
+    if n_sums > 1 {
+        return Err(b"attach_xml is ambiguous: more than one SpecifiedTradeSettlementHeaderMonetarySummation");
     }
-    detect_facturx_level(&fx)
+    if n_sums == 0 {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SpecifiedTradeSettlementHeaderMonetarySummation (GrandTotalAmount and DuePayableAmount)");
+    }
+    Ok(FacturxFields {
+        level: detect_facturx_level(elems)?,
+        numbers: xml_texts(elems, FX_NUMBER),
+        currencies: xml_texts(elems, FX_CURRENCY),
+        grand: read_xml_amount(elems, FX_GRAND),
+        prepaid: read_xml_amount(elems, FX_PREPAID),
+        rounding: read_xml_amount(elems, FX_ROUNDING),
+        due: read_xml_amount(elems, FX_DUE),
+    })
 }
 
-pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result<(), &'static [u8]> {
+/// An XML file read and validated for attachment, before the document is laid out.
+pub struct Attachment {
+    data: Vec<u8>,
+    name: Vec<u8>,
+    /// Present for a Factur-X attachment only.
+    fields: Option<FacturxFields>,
+}
+
+/// Read the file named by --attach-xml / `attach_xml` and, for Factur-X, validate it. Ok(None)
+/// when no attachment was asked for.
+pub fn load_attachment(path: &[u8], facturx: bool) -> Result<Option<Attachment>, &'static [u8]> {
     if path.len() == 0 {
         if facturx {
             return Err(b"--facturx requires --attach-xml <file>");
         }
-        return Ok(());
+        return Ok(None);
     }
     // Factur-X mandates a fixed attachment name; otherwise the basename goes into the PDF as is.
     let name: &[u8] = if facturx { b"factur-x.xml" } else { basename(path) };
@@ -796,16 +986,48 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
     if data.len() == 0 {
         return Err(b"attach_xml file is empty");
     }
-    if facturx {
-        match validate_facturx_xml(data.as_slice()) {
-            Ok(level) => l.facturx_level = level,
-            Err(msg) => return Err(msg),
+    let fields = if facturx { Some(read_facturx_xml(data.as_slice())?) } else { None };
+    Ok(Some(Attachment { data: data, name: util::to_vec(name), fields: fields }))
+}
+
+/// `load_attachment` for `ratpress render`; on failure the error has been printed and the exit
+/// status is returned.
+fn load_cli_attachment(args: &CliArgs) -> Result<Option<Attachment>, u8> {
+    if args.facturx && args.attach_xml.len() == 0 {
+        return Err(fail(b"--facturx requires --attach-xml <file>"));
+    }
+    match load_attachment(args.attach_xml.as_slice(), args.facturx) {
+        Ok(a) => Ok(a),
+        Err(msg) => {
+            os::write_stderr(b"error: ");
+            os::write_stderr(msg);
+            os::write_stderr(b"\n");
+            Err(fail(msg))
         }
     }
-    l.attach_xml = data;
-    l.attach_name = util::to_vec(name);
-    l.facturx = facturx;
-    Ok(())
+}
+
+/// Settlement amounts for the invoice preset to print, from a Factur-X attachment. None when the
+/// XML amounts are unusable or inconsistent: `facturx_cross_check_all` then reports why, so
+/// nothing is written.
+pub fn attachment_settlement(att: &Option<Attachment>) -> Option<invoice::Settlement> {
+    let fx = match att {
+        Some(a) => match &a.fields {
+            Some(f) => f,
+            None => return None,
+        },
+        None => return None,
+    };
+    let (gross, due) = match (&fx.grand, &fx.due) {
+        (Ok(Some(g)), Ok(Some(d))) => (*g, *d),
+        _ => return None,
+    };
+    let (prepaid, rounding) = match (&fx.prepaid, &fx.rounding) {
+        (Ok(p), Ok(r)) => (p.unwrap_or(0), r.unwrap_or(0)),
+        _ => return None,
+    };
+    if gross - prepaid + rounding != due { return None; }
+    Some(invoice::Settlement { gross: gross, prepaid: prepaid, rounding: rounding, due: due })
 }
 
 fn trim_xml_ws(s: &[u8]) -> &[u8] {
@@ -854,18 +1076,13 @@ fn parse_xml_amount_cents(raw: &[u8]) -> Option<i64> {
     if neg { Some(0 - total) } else { Some(total) }
 }
 
-/// The amount, in cents, held by every `<[prefix:]local>amount</...>` directly inside the
-/// header monetary summation `sums`: Ok(None) when there is none, Err with the offending text
-/// when one is not a valid amount or when they disagree.
-fn find_xml_amount(sums: &[XmlElem], local: &[u8]) -> Result<Option<i64>, Vec<u8>> {
-    let elems = match xml_children(sums, local) {
-        Ok(e) => e,
-        Err(_) => return Err(util::to_vec(b"malformed XML")),
-    };
+/// The header amount of this kind, in cents: Ok(None) when there is none, Err with a description
+/// of what was found when it is not a valid amount or appears more than once.
+fn read_xml_amount(elems: &[XmlElem], kind: u8) -> Result<Option<i64>, Vec<u8>> {
     let mut found: Option<i64> = None;
     let mut first: Vec<u8> = Vec::new();
-    for e in elems.iter() {
-        let text = match xml_plain_text(e.body) {
+    for t in xml_texts(elems, kind) {
+        let text = match t {
             Some(t) => t,
             None => return Err(util::to_vec(b"not a plain amount")),
         };
@@ -877,23 +1094,20 @@ fn find_xml_amount(sums: &[XmlElem], local: &[u8]) -> Result<Option<i64>, Vec<u8
             None => return Err(text),
         };
         if let Some(prev) = found {
-            if prev != cents {
-                let mut both: Vec<u8> = Vec::with_capacity(48);
-                push(&mut both, b"conflicting values ");
-                push(&mut both, first.as_slice());
-                push(&mut both, b" and ");
-                push(&mut both, text.as_slice());
-                return Err(both);
-            }
-        } else {
-            found = Some(cents);
-            first = text;
+            let mut both: Vec<u8> = Vec::with_capacity(48);
+            push(&mut both, if prev != cents { b"conflicting values " } else { b"repeated element, values " });
+            push(&mut both, first.as_slice());
+            push(&mut both, b" and ");
+            push(&mut both, text.as_slice());
+            return Err(both);
         }
+        found = Some(cents);
+        first = text;
     }
     Ok(found)
 }
 
-fn push_cents(msg: &mut Vec<u8>, v: i64) {
+pub fn push_cents(msg: &mut Vec<u8>, v: i64) {
     if v < 0 { msg.push(b'-'); }
     // Negate v + 1 so that i64::MIN does not overflow.
     let a: u64 = if v < 0 { (0 - (v + 1)) as u64 + 1 } else { v as u64 };
@@ -918,154 +1132,131 @@ fn push_facturx_math(l: &mut L, msg: &[u8]) {
     l.issues.push(model::issue(true, model::I_MATH, 0, 0, 0, msg));
 }
 
-/// Factur-X consistency between the totals in the attached CII XML and the total the
-/// invoice computed and printed:
-/// - GrandTotalAmount, when present, must equal the invoice total;
-/// - DuePayableAmount, when present, must equal GrandTotalAmount - TotalPrepaidAmount +
-///   RoundingAmount (EN 16931 BR-CO-16; the last two default to 0, and the invoice total
-///   stands in for an absent GrandTotalAmount).
-/// A disagreement is a math_mismatch error, so no PDF is written. Skipped when there is no
-/// computed total (non-invoice documents) or when the invoice already has errors.
-pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
-    let expect = match invoice_total {
-        Some(t) => t,
-        None => return,
-    };
-    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
-        return;
+fn push_facturx_bad_amount(l: &mut L, elem: &[u8], got: &[u8]) {
+    let mut msg = facturx_amount_msg(elem, got);
+    push(&mut msg, b" is not a single valid amount");
+    push_facturx_math(l, msg.as_slice());
+}
+
+fn push_facturx_missing_amount(l: &mut L, elem: &[u8]) {
+    let mut msg = util::to_vec(b"Factur-X XML is missing ");
+    push(&mut msg, elem);
+    push(&mut msg, b" in SpecifiedTradeSettlementHeaderMonetarySummation (mandatory in every profile)");
+    push_facturx_math(l, msg.as_slice());
+}
+
+/// Check the totals of the attached CII XML:
+/// - GrandTotalAmount and DuePayableAmount must be there, and no amount may be repeated;
+/// - GrandTotalAmount must equal the invoice total, when the document has one;
+/// - DuePayableAmount must equal GrandTotalAmount - TotalPrepaidAmount + RoundingAmount (EN 16931
+///   BR-CO-16; the last two default to 0). This needs the XML alone.
+/// A failure is a math_mismatch error, so no PDF is written.
+fn facturx_check_totals(l: &mut L, fx: &FacturxFields, invoice_total: Option<i64>) {
+    let mut base = invoice_total;
+    let mut base_name: &[u8] = b"Total TTC";
+    match &fx.grand {
+        Ok(Some(g)) => {
+            base = Some(*g);
+            base_name = b"GrandTotalAmount";
+            if let Some(expect) = invoice_total {
+                if *g != expect {
+                    let mut got: Vec<u8> = Vec::new();
+                    push_cents(&mut got, *g);
+                    let mut msg = facturx_amount_msg(b"GrandTotalAmount", got.as_slice());
+                    push(&mut msg, b" does not match the invoice's visible Total TTC (");
+                    push_cents(&mut msg, expect);
+                    push(&mut msg, b"), 0-cent tolerance");
+                    push_facturx_math(l, msg.as_slice());
+                }
+            }
+        }
+        Ok(None) => push_facturx_missing_amount(l, b"GrandTotalAmount"),
+        Err(got) => {
+            let mut msg = facturx_amount_msg(b"GrandTotalAmount", got.as_slice());
+            push(&mut msg, b" is not a single valid amount");
+            if let Some(expect) = invoice_total {
+                push(&mut msg, b"; the invoice's visible Total TTC is ");
+                push_cents(&mut msg, expect);
+            }
+            push_facturx_math(l, msg.as_slice());
+        }
     }
-    let parsed = match parse_facturx_xml(l.attach_xml.as_slice()) {
-        Ok(fx) => facturx_header_summation(&fx),
-        Err(msg) => Err(msg),
-    };
-    let sums = match parsed {
-        Ok(s) => s,
-        Err(msg) => {
-            push_facturx_math(l, msg);
+    if let Err(got) = &fx.prepaid { push_facturx_bad_amount(l, b"TotalPrepaidAmount", got.as_slice()); }
+    if let Err(got) = &fx.rounding { push_facturx_bad_amount(l, b"RoundingAmount", got.as_slice()); }
+    let due = match &fx.due {
+        Ok(Some(d)) => *d,
+        Ok(None) => {
+            push_facturx_missing_amount(l, b"DuePayableAmount");
+            return;
+        }
+        Err(got) => {
+            push_facturx_bad_amount(l, b"DuePayableAmount", got.as_slice());
             return;
         }
     };
-    let grand = find_xml_amount(sums.as_slice(), b"GrandTotalAmount");
-    let due = find_xml_amount(sums.as_slice(), b"DuePayableAmount");
-    let prepaid = find_xml_amount(sums.as_slice(), b"TotalPrepaidAmount");
-    let rounding = find_xml_amount(sums.as_slice(), b"RoundingAmount");
-
-    let mut base = expect;
-    let mut base_name: &[u8] = b"Total TTC";
-    let mut bad_grand: Option<Vec<u8>> = None;
-    match grand {
-        Ok(Some(g)) => {
-            base = g;
-            base_name = b"GrandTotalAmount";
-            if g != expect {
-                let mut got: Vec<u8> = Vec::new();
-                push_cents(&mut got, g);
-                bad_grand = Some(got);
-            }
-        }
-        // Validation saw one of the two amounts, so finding neither here means malformed XML.
-        Ok(None) => {
-            if let Ok(None) = due { bad_grand = Some(util::to_vec(b"not found")); }
-        }
-        Err(got) => bad_grand = Some(got),
-    }
-    if let Some(got) = bad_grand {
-        let mut msg = facturx_amount_msg(b"GrandTotalAmount", got.as_slice());
-        push(&mut msg, b" does not match the invoice's visible Total TTC (");
-        push_cents(&mut msg, expect);
-        push(&mut msg, b"), 0-cent tolerance");
-        push_facturx_math(l, msg.as_slice());
-    }
-
-    let mut terms_ok = true;
-    let mut prepaid_cents: i64 = 0;
-    let mut rounding_cents: i64 = 0;
-    match prepaid {
-        Ok(Some(c)) => prepaid_cents = c,
-        Ok(None) => {}
-        Err(got) => {
-            terms_ok = false;
-            let mut msg = facturx_amount_msg(b"TotalPrepaidAmount", got.as_slice());
-            push(&mut msg, b" is not a single valid amount");
-            push_facturx_math(l, msg.as_slice());
-        }
-    }
-    match rounding {
-        Ok(Some(c)) => rounding_cents = c,
-        Ok(None) => {}
-        Err(got) => {
-            terms_ok = false;
-            let mut msg = facturx_amount_msg(b"RoundingAmount", got.as_slice());
-            push(&mut msg, b" is not a single valid amount");
-            push_facturx_math(l, msg.as_slice());
-        }
-    }
-
+    let (base, prepaid, rounding) = match (base, &fx.prepaid, &fx.rounding) {
+        (Some(b), Ok(p), Ok(r)) => (b, p.unwrap_or(0), r.unwrap_or(0)),
+        _ => return,
+    };
     // XML amounts have at most 15 integer digits, so only adding the invoice total can overflow.
-    let want_due = util::checked_add_i64(base, rounding_cents - prepaid_cents);
-    let mut bad_due: Option<Vec<u8>> = None;
-    match due {
-        Ok(Some(d)) => {
-            if terms_ok && want_due != Some(d) {
-                let mut got: Vec<u8> = Vec::new();
-                push_cents(&mut got, d);
-                bad_due = Some(got);
-            }
-        }
-        Ok(None) => {}
-        Err(got) => bad_due = Some(got),
+    let want = util::checked_add_i64(base, rounding - prepaid);
+    if want == Some(due) {
+        return;
     }
-    if let Some(got) = bad_due {
-        let mut msg = facturx_amount_msg(b"DuePayableAmount", got.as_slice());
-        if terms_ok {
-            push(&mut msg, b" does not match ");
-            push(&mut msg, base_name);
-            push(&mut msg, b" - TotalPrepaidAmount + RoundingAmount (");
-            push_cents(&mut msg, base);
-            push(&mut msg, b" - ");
-            push_cents(&mut msg, prepaid_cents);
-            push(&mut msg, b" + ");
-            push_cents(&mut msg, rounding_cents);
-            if let Some(want) = want_due {
-                push(&mut msg, b" = ");
-                push_cents(&mut msg, want);
-                push(&mut msg, b"), 0-cent tolerance");
-            } else {
-                push(&mut msg, b"): the result overflows the supported amount range");
-            }
-        } else {
-            push(&mut msg, b" is not a single valid amount");
-        }
-        push_facturx_math(l, msg.as_slice());
+    let mut got: Vec<u8> = Vec::new();
+    push_cents(&mut got, due);
+    let mut msg = facturx_amount_msg(b"DuePayableAmount", got.as_slice());
+    push(&mut msg, b" does not match ");
+    push(&mut msg, base_name);
+    push(&mut msg, b" - TotalPrepaidAmount + RoundingAmount (");
+    push_cents(&mut msg, base);
+    push(&mut msg, b" - ");
+    push_cents(&mut msg, prepaid);
+    push(&mut msg, b" + ");
+    push_cents(&mut msg, rounding);
+    if let Some(w) = want {
+        push(&mut msg, b" = ");
+        push_cents(&mut msg, w);
+        push(&mut msg, b"), 0-cent tolerance");
+    } else {
+        push(&mut msg, b"): the result overflows the supported amount range");
     }
+    if fx.level == b"MINIMUM" {
+        push(&mut msg, b"; the MINIMUM profile has no prepaid or rounding amount, use BASIC WL (EN 16931 for rounding) or higher");
+    }
+    push_facturx_math(l, msg.as_slice());
 }
 
-/// Decode the five predefined XML entities; anything else is kept as written.
-fn xml_unescape(s: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(s.len());
-    let mut i: usize = 0;
-    while i < s.len() {
-        if s[i] == b'&' {
-            let rest = &s[i..];
-            if rest.len() >= 5 && &rest[..5] == b"&amp;" { out.push(b'&'); i += 5; continue; }
-            if rest.len() >= 4 && &rest[..4] == b"&lt;" { out.push(b'<'); i += 4; continue; }
-            if rest.len() >= 4 && &rest[..4] == b"&gt;" { out.push(b'>'); i += 4; continue; }
-            if rest.len() >= 6 && &rest[..6] == b"&quot;" { out.push(b'"'); i += 6; continue; }
-            if rest.len() >= 6 && &rest[..6] == b"&apos;" { out.push(b'\''); i += 6; continue; }
+/// A mandatory text field must appear exactly once and not be empty.
+fn facturx_check_text(l: &mut L, what: &[u8], elem: &[u8], found: &Vec<Option<Vec<u8>>>) {
+    let problem: &[u8] = if found.len() == 0 {
+        b" is missing (mandatory in every profile)"
+    } else if found.len() > 1 {
+        b" appears more than once"
+    } else {
+        match &found[0] {
+            Some(t) if t.len() > 0 => return,
+            Some(_) => b" is empty",
+            None => b" is not plain text",
         }
-        out.push(s[i]);
-        i += 1;
-    }
-    out
+    };
+    let mut msg = util::to_vec(b"Factur-X XML ");
+    push(&mut msg, what);
+    push(&mut msg, b" <");
+    push(&mut msg, elem);
+    push(&mut msg, b">");
+    push(&mut msg, problem);
+    l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg.as_slice()));
 }
 
 /// Trimmed text of the element with this body. Comments and processing instructions are
-/// dropped and CDATA is kept as written. None when the element has child elements.
+/// dropped, references are decoded and CDATA is kept as written. None when the element has
+/// child elements.
 fn xml_plain_text(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let mut i: usize = 0;
     while let Some(lt) = find_bytes(body, b"<", i) {
-        push(&mut out, xml_unescape(&body[i..lt]).as_slice());
+        if push_xml_decoded(&mut out, &body[i..lt]).is_err() { return None; }
         let next = match skip_xml_misc(body, lt) {
             Ok(Some(n)) => n,
             _ => return None,
@@ -1075,23 +1266,16 @@ fn xml_plain_text(body: &[u8]) -> Option<Vec<u8>> {
         }
         i = next;
     }
-    push(&mut out, xml_unescape(&body[i..]).as_slice());
+    if push_xml_decoded(&mut out, &body[i..]).is_err() { return None; }
     Some(util::to_vec(trim_xml_ws(out.as_slice())))
 }
 
-/// Compare every `<[prefix:]local>` child of `parents` with the invoice data through `same`;
-/// return the text of the first one that differs.
-fn xml_text_mismatch<F: Fn(&[u8]) -> bool>(parents: &[XmlElem], local: &[u8], same: F) -> Option<Vec<u8>> {
-    let elems = match xml_children(parents, local) {
-        Ok(e) => e,
-        Err(_) => return Some(util::to_vec(b"malformed XML")),
-    };
-    for e in elems.iter() {
-        match xml_plain_text(e.body) {
-            Some(text) => {
-                if !same(text.as_slice()) { return Some(text); }
-            }
-            None => return Some(util::to_vec(b"not plain text")),
+/// The first non-empty text that does not match the invoice data through `same` (missing and
+/// empty ones are reported by `facturx_check_text`).
+fn xml_text_mismatch<F: Fn(&[u8]) -> bool>(found: &Vec<Option<Vec<u8>>>, same: F) -> Option<&[u8]> {
+    for t in found.iter() {
+        if let Some(text) = t {
+            if text.len() > 0 && !same(text.as_slice()) { return Some(text.as_slice()); }
         }
     }
     None
@@ -1136,88 +1320,69 @@ fn push_facturx_field_mismatch(l: &mut L, what: &[u8], elem: &[u8], xml_val: &[u
 }
 
 /// Factur-X consistency between the invoice JSON data and the attached CII XML:
-/// - invoice number: every `<ID>` directly inside the root's `<ExchangedDocument>` must equal
-///   the data's invoice number (invoice.number, invoice_number or number) exactly, after
-///   trimming;
-/// - currency: every `<InvoiceCurrencyCode>` directly inside the header trade settlement must
+/// - invoice number: the `<ID>` directly inside the root's `<ExchangedDocument>` must equal the
+///   data's invoice number (invoice.number, invoice_number or number) exactly, after trimming;
+/// - currency: the `<InvoiceCurrencyCode>` directly inside the header trade settlement must
 ///   equal the data's `currency` as an ISO 4217 code, compared case-insensitively.
-/// Each check applies only when the value is present on both sides. A disagreement is an
-/// error, so no PDF is written.
-pub fn facturx_data_cross_check(l: &mut L, data: &json::JVal) {
-    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
-        return;
-    }
-    let mut id_bad: Option<Vec<u8>> = None;
-    let mut cur_bad: Option<Vec<u8>> = None;
-    let want_id = invoice::data_invoice_number(data);
-    let want_cur = invoice::data_currency_iso(data);
-    match parse_facturx_xml(l.attach_xml.as_slice()) {
-        Ok(fx) => {
-            if let Some(want) = want_id {
-                id_bad = xml_text_mismatch(fx.documents.as_slice(), b"ID", |t| t == want);
-            }
-            if let Some(want) = &want_cur {
-                cur_bad = xml_text_mismatch(fx.settlements.as_slice(), b"InvoiceCurrencyCode", |t| t.eq_ignore_ascii_case(want.as_slice()));
-            }
-        }
-        Err(msg) => {
-            l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg));
-            return;
+/// Each check applies only when the data has the value. A disagreement is an error, so no PDF
+/// is written.
+fn facturx_data_cross_check(l: &mut L, fx: &FacturxFields, data: &json::JVal) {
+    if let Some(want) = invoice::data_invoice_number(data) {
+        if let Some(got) = xml_text_mismatch(&fx.numbers, |t| t == want) {
+            push_facturx_field_mismatch(l, b"invoice number", b"ExchangedDocument/ID", got, want);
         }
     }
-    if let Some(got) = id_bad {
-        if let Some(want) = want_id {
-            push_facturx_field_mismatch(l, b"invoice number", b"ExchangedDocument/ID", got.as_slice(), want);
-        }
-    }
-    if let Some(got) = cur_bad {
-        if let Some(want) = &want_cur {
-            push_facturx_field_mismatch(l, b"currency", b"InvoiceCurrencyCode", got.as_slice(), want.as_slice());
+    if let Some(want) = invoice::data_currency_iso(data) {
+        if let Some(got) = xml_text_mismatch(&fx.currencies, |t| t.eq_ignore_ascii_case(want.as_slice())) {
+            push_facturx_field_mismatch(l, b"currency", b"InvoiceCurrencyCode", got, want.as_slice());
         }
     }
 }
 
-/// Run every Factur-X cross-check that applies. `preset_total` is the Total (TTC) the
-/// invoice preset computed. For a custom template (`is_custom`) rendered with invoice-like
-/// `--data` (items, total / grand_total, invoice number or currency), the expected total is
-/// derived from the data with the invoice math rules instead. Non-invoice presets and
-/// documents without data are not checked.
-pub fn facturx_cross_check_all(l: &mut L, preset_total: Option<i64>, data: Option<&json::JVal>, is_custom: bool, is_invoice_preset: bool, locale: u8) {
-    if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
+/// Run every Factur-X check that needs more than the XML structure. The mandatory fields and
+/// the arithmetic inside the XML are checked for every document. The invoice preset is also
+/// compared with the Total (TTC) it computed (`preset_total`) and its data. For a custom
+/// template (`is_custom`) rendered with invoice-like `--data` (items, total / grand_total,
+/// invoice number or currency), the expected total is derived from the data with the invoice
+/// math rules instead. Does nothing when the document already has errors.
+fn facturx_cross_check_all(l: &mut L, fx: &FacturxFields, preset_total: Option<i64>, data: Option<&json::JVal>, is_custom: bool, is_invoice_preset: bool, locale: u8) {
+    if count_errors(&l.issues) > 0 {
         return;
     }
+    let mut expect: Option<i64> = None;
+    let mut compare: Option<&json::JVal> = None;
     if is_invoice_preset {
-        facturx_cross_check(l, preset_total);
+        expect = preset_total;
+        compare = data;
+    } else if is_custom {
         if let Some(d) = data {
-            facturx_data_cross_check(l, d);
+            if invoice::data_has_invoice_fields(d) {
+                expect = invoice::data_expected_total(d, locale, &mut l.issues);
+                compare = Some(d);
+            }
         }
-        return;
     }
-    if !is_custom {
-        return;
+    facturx_check_totals(l, fx, expect);
+    facturx_check_text(l, b"invoice number", b"ExchangedDocument/ID", &fx.numbers);
+    facturx_check_text(l, b"currency", b"InvoiceCurrencyCode", &fx.currencies);
+    if let Some(d) = compare {
+        facturx_data_cross_check(l, fx, d);
     }
-    let d = match data {
-        Some(d) => d,
+}
+
+/// Move a loaded attachment into the laid out document and run the Factur-X checks on it.
+pub fn attach_and_check(l: &mut L, att: Option<Attachment>, preset_total: Option<i64>, data: Option<&json::JVal>, is_custom: bool, is_invoice_preset: bool, locale: u8) {
+    let a = match att {
+        Some(a) => a,
         None => return,
     };
-    if !invoice::data_has_invoice_fields(d) {
-        return;
+    l.attach_xml = a.data;
+    l.attach_name = a.name;
+    if let Some(fx) = &a.fields {
+        l.facturx = true;
+        l.facturx_level = fx.level;
+        facturx_cross_check_all(l, fx, preset_total, data, is_custom, is_invoice_preset, locale);
     }
-    let mut errs: Vec<Issue> = Vec::new();
-    let expect = invoice::data_expected_total(d, locale, &mut errs);
-    let had_err = errs.len() > 0;
-    for e in errs {
-        l.issues.push(e);
-    }
-    if had_err {
-        return;
-    }
-    facturx_cross_check(l, expect);
-    facturx_data_cross_check(l, d);
-}
-
-pub fn apply_attach_xml(l: &mut L, path: &[u8], facturx: bool) -> bool {
-    apply_attach_xml_checked(l, path, facturx).is_ok()
 }
 
 struct CliArgs {
@@ -1302,6 +1467,7 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
     let verify = if args.preset == b"invoice" { false } else { args.verify_totals };
     let mut inv_total: Option<i64> = None;
     let mut data_val: Option<json::JVal> = None;
+    let attachment: Option<Attachment>;
 
     if args.preset.len() > 0 {
         if !presets::is_valid_preset(args.preset.as_slice()) {
@@ -1319,7 +1485,12 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             Some(v) => v,
             None => return fail(b"invalid JSON in --data file"),
         };
-        cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, &mut errs, &mut inv_total);
+        // Before layout: the invoice preset prints the settlement amounts of the Factur-X XML.
+        attachment = match load_cli_attachment(args) {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        cmds = presets::build_with_total(args.preset.as_slice(), &val, args.locale, attachment_settlement(&attachment), &mut errs, &mut inv_total);
         data_val = Some(val);
         let tr2 = if prof.enabled { clock::now_ns() } else { 0 };
         if prof.enabled {
@@ -1342,26 +1513,19 @@ fn cmd_render(args: &CliArgs, path: &[u8], dest: &[u8], t0: u64) -> u8 {
             prof.read_us = (tr1 - tr0) / 1000;
             prof.parse_us = (tr2 - tr1) / 1000;
         }
+        attachment = match load_cli_attachment(args) {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
     }
 
-    if args.facturx && args.attach_xml.len() == 0 {
-        return fail(b"--facturx requires --attach-xml <file>");
-    }
     let effective_embed: &[u8] = if args.facturx && args.embed_font.len() == 0 {
         b"sans"
     } else {
         args.embed_font.as_slice()
     };
     let mut l = build_from_cmds(&cmds, errs, effective_embed, verify, args.locale, args.compress_mode, None, None, &args.sans, &mut prof);
-    if args.attach_xml.len() > 0 || args.facturx {
-        if let Err(msg) = apply_attach_xml_checked(&mut l, args.attach_xml.as_slice(), args.facturx) {
-            os::write_stderr(b"error: ");
-            os::write_stderr(msg);
-            os::write_stderr(b"\n");
-            return fail(msg);
-        }
-        facturx_cross_check_all(&mut l, inv_total, data_val.as_ref(), args.preset.len() == 0, args.preset == b"invoice", args.locale);
-    }
+    attach_and_check(&mut l, attachment, inv_total, data_val.as_ref(), args.preset.len() == 0, args.preset == b"invoice", args.locale);
     let nerr = count_errors(&l.issues);
     if nerr > 0 {
         let mut out: Vec<u8> = Vec::new();

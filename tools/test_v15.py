@@ -408,7 +408,7 @@ try:
                 '</ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>'
                 '<rsm:ExchangedDocument><ram:ID>FR-2026-0001</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>'
                 '<rsm:SupplyChainTradeTransaction>'
-                '<ram:ApplicableHeaderTradeSettlement>'
+                '<ram:ApplicableHeaderTradeSettlement><ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>'
                 '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
                 '<ram:GrandTotalAmount>1234.56</ram:GrandTotalAmount>'
                 '<ram:DuePayableAmount>1234.56</ram:DuePayableAmount>'
@@ -1135,15 +1135,16 @@ try:
 
     # ---- 9f. Factur-X XML totals must agree with the invoice's visible total (13,680.00)
     def cii(grand=None, due=None, prefix="ram:", note=""):
-        g = f"<{prefix}GrandTotalAmount>{grand}</{prefix}GrandTotalAmount>" if grand is not None else ""
-        d = f"<{prefix}DuePayableAmount>{due}</{prefix}DuePayableAmount>" if due is not None else ""
+        ns = "" if prefix else ' xmlns="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"'
+        g = f"<{prefix}GrandTotalAmount{ns}>{grand}</{prefix}GrandTotalAmount>" if grand is not None else ""
+        d = f"<{prefix}DuePayableAmount{ns}>{due}</{prefix}DuePayableAmount>" if due is not None else ""
         return ('<?xml version="1.0" encoding="UTF-8"?>\n'
                 '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
                 ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">\n'
                 '<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
                 '<ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\n'
                 '<rsm:ExchangedDocument><ram:ID>AS-2026-0418</ram:ID><ram:TypeCode>380</ram:TypeCode></rsm:ExchangedDocument>\n'
-                '<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>'
+                '<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement><ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>'
                 '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>' + note + g + d +
                 '</ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
                 '</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction>\n'
@@ -1158,8 +1159,6 @@ try:
 
     fx_accept = [
         ("matching GrandTotalAmount + DuePayableAmount", cii("13680.00", "13680.00")),
-        ("matching GrandTotalAmount only", cii("13680.00")),
-        ("matching DuePayableAmount only", cii(due="13680.00")),
         ("matching amounts without namespace prefix", cii("13680.00", "13680.00", prefix="")),
         ("matching amounts written 13680 / 13680.0 with whitespace", cii("\n  13680 ", "13680.0")),
         ("matching amounts with a commented-out wrong total", cii("13680.00", "13680.00", note="<!-- <ram:GrandTotalAmount>1.00</ram:GrandTotalAmount> -->")),
@@ -1195,6 +1194,11 @@ try:
         msgs = " | ".join(e.get("message", "") for e in jf.get("errors", []))
         check(r_fx.returncode != 0 and jf.get("ok") is False and elem in msgs and "13680.00" in msgs and not os.path.exists(fx_pdf),
               f"Factur-X rejected {desc}: non-zero exit, JSON error names {elem}, no PDF written (rc={r_fx.returncode})")
+    # Both amounts are mandatory in every Factur-X profile.
+    for elem, xml_text in [("DuePayableAmount", cii("13680.00")), ("GrandTotalAmount", cii(due="13680.00"))]:
+        r_fx, fx_pdf, _ = render_fx(xml_text, "fx_missing")
+        check(r_fx.returncode != 0 and f"missing {elem}" in r_fx.stdout.decode() and not os.path.exists(fx_pdf),
+              f"Factur-X rejected an XML without {elem}: non-zero exit, no PDF written (rc={r_fx.returncode})")
     fx_kept = os.path.join(tmp, "fx_kept.pdf")
     with open(fx_kept, "wb") as f:
         f.write(sentinel)
@@ -1248,17 +1252,19 @@ try:
         ns = (' xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
               ' xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"') if prefix \
             else ' xmlns="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"'
-        idx = f"<{ram}ID>{inv_id}</{ram}ID>" if inv_id is not None else ""
+        # Without prefixes, each outermost ram element switches the default namespace.
+        rns = "" if prefix else ' xmlns="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"'
+        idx = f"<{ram}ID{rns}>{inv_id}</{ram}ID>" if inv_id is not None else ""
         curx = f"<{ram}InvoiceCurrencyCode>{cur}</{ram}InvoiceCurrencyCode>" if cur is not None else ""
         g = f"<{ram}GrandTotalAmount>{grand}</{ram}GrandTotalAmount>" if grand is not None else ""
         d = f"<{ram}DuePayableAmount>{due}</{ram}DuePayableAmount>" if due is not None else ""
         return ('<?xml version="1.0" encoding="UTF-8"?>\n'
                 f'<{rsm}CrossIndustryInvoice{ns}>\n'
-                f'<{rsm}ExchangedDocumentContext><{ram}GuidelineSpecifiedDocumentContextParameter>'
+                f'<{rsm}ExchangedDocumentContext><{ram}GuidelineSpecifiedDocumentContextParameter{rns}>'
                 f'<{ram}ID>urn:cen.eu:en16931:2017</{ram}ID></{ram}GuidelineSpecifiedDocumentContextParameter></{rsm}ExchangedDocumentContext>\n'
-                f'<{rsm}ExchangedDocument><{ram}IncludedNote><{ram}ID>NOTE-ID-NOT-THE-NUMBER</{ram}ID></{ram}IncludedNote>'
-                f'{idx}<{ram}TypeCode>380</{ram}TypeCode></{rsm}ExchangedDocument>\n'
-                f'<{rsm}SupplyChainTradeTransaction><{ram}ApplicableHeaderTradeSettlement>{curx}'
+                f'<{rsm}ExchangedDocument><{ram}IncludedNote{rns}><{ram}ID>NOTE-ID-NOT-THE-NUMBER</{ram}ID></{ram}IncludedNote>'
+                f'{idx}<{ram}TypeCode{rns}>380</{ram}TypeCode></{rsm}ExchangedDocument>\n'
+                f'<{rsm}SupplyChainTradeTransaction><{ram}ApplicableHeaderTradeSettlement{rns}>{curx}'
                 f'<{ram}SpecifiedTradeSettlementHeaderMonetarySummation>{g}{d}'
                 f'</{ram}SpecifiedTradeSettlementHeaderMonetarySummation>'
                 f'</{ram}ApplicableHeaderTradeSettlement></{rsm}SupplyChainTradeTransaction>\n'
@@ -1285,7 +1291,7 @@ try:
         ("matching invoice number (invoice_number)", study_inv, cii2(), True),
         ("matching invoice number with whitespace around the XML text", study_inv, cii2(inv_id="\n   AS-2026-0418  \n"), True),
         ("matching invoice number without namespace prefixes", study_inv, cii2(prefix=False), True),
-        ("XML without ExchangedDocument/ID (nothing to compare)", study_inv, cii2(inv_id=None), True),
+        ("XML without the mandatory ExchangedDocument/ID", study_inv, cii2(inv_id=None), False),
         ("mismatched invoice number (AS-2026-0419)", study_inv, cii2(inv_id="AS-2026-0419"), False),
         ("mismatched invoice number differing only by case", study_inv, cii2(inv_id="as-2026-0418"), False),
         ("mismatched invoice number without namespace prefixes", study_inv, cii2(inv_id="OTHER-1", prefix=False), False),
@@ -1319,7 +1325,7 @@ try:
         ("currency symbol $ vs <InvoiceCurrencyCode>USD", inv_variant(currency="$"), cii2(cur="USD"), True),
         ("currency symbol \u00a3 vs <InvoiceCurrencyCode>GBP", inv_variant(currency="\u00a3"), cii2(cur="GBP"), True),
         ("currency EUR vs unprefixed <InvoiceCurrencyCode>EUR", inv_variant(currency="EUR"), cii2(cur="EUR", prefix=False), True),
-        ("XML without InvoiceCurrencyCode (nothing to compare)", inv_variant(currency="EUR"), cii2(cur=None), True),
+        ("XML without the mandatory InvoiceCurrencyCode", inv_variant(currency="EUR"), cii2(cur=None), False),
         ("currency EUR vs <InvoiceCurrencyCode>USD", inv_variant(currency="EUR"), cii2(cur="USD"), False),
         ("currency symbol \u20ac vs <InvoiceCurrencyCode>USD", inv_variant(currency="\u20ac"), cii2(cur="USD"), False),
         ("currency symbol $ vs <InvoiceCurrencyCode>EUR", inv_variant(currency="$"), cii2(cur="EUR"), False),
@@ -1388,7 +1394,8 @@ try:
         ("only 'number' in data: mismatch", {"number": "AS-1"}, cii2(), ct_plain, False, "invoice number"),
         ("only currency in data: match", {"currency": "eur"}, cii2(grand="1.00", due="1.00"), ct_plain, True, ""),
         ("only currency in data: mismatch", {"currency": "USD"}, cii2(), ct_plain, False, "currency"),
-        ("non-invoice data (no invoice fields): no cross-check", {"title": "Statement", "author": "Ops"}, cii2(grand="1.00", due="2.00"), ct_plain, True, ""),
+        ("non-invoice data (no invoice fields): no cross-check", {"title": "Statement", "author": "Ops"}, cii2(grand="1.00", due="1.00"), ct_plain, True, ""),
+        ("non-invoice data with an XML that contradicts itself (BR-CO-16)", {"title": "Statement", "author": "Ops"}, cii2(grand="1.00", due="2.00"), ct_plain, False, "DuePayableAmount"),
     ]
     for desc, data, xml_text, src, want_ok, needle in ct_cases:
         r_ct, ct_pdf, _, ct_xml = render_custom(data, xml_text, "ct_case", src=src)

@@ -1,0 +1,1 @@
+{"number":"TEST-120","currency":"EUR","from":"Test Atelier","client":{"name":"Test Client"},"issued":"2026-12-01","due":"2026-12-31","items":[{"description":"Conseil","qty":1,"unit_price":"100.00"}],"vat_rate":20}

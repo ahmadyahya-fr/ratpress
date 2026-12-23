@@ -113,6 +113,30 @@ fn resolve_locale(args_obj: &JVal, def_locale: u8) -> Result<u8, &'static [u8]> 
     }
 }
 
+/// Read and validate the `attach_xml` file of a render request; Err holds the tool result.
+fn load_tool_attachment(tool_args: &JVal) -> Result<Option<crate::Attachment>, Vec<u8>> {
+    let path = match opt_str(tool_args, b"attach_xml") {
+        Some(p) => p,
+        None => b"",
+    };
+    if path.len() > 0 && (path == b"-" || crate::path_has_nul(path) || crate::path_has_dotdot(path)) {
+        return Err(util::to_vec(b"{\"ok\":false,\"error\":\"invalid attach_xml path\"}"));
+    }
+    if path.len() > 0 && crate::sandbox::is_active() && !crate::sandbox::check_read(path) {
+        return Err(util::to_vec(b"{\"ok\":false,\"error\":\"attach_xml blocked by --root sandbox\"}"));
+    }
+    match crate::load_attachment(path, opt_bool(tool_args, b"facturx", false)) {
+        Ok(a) => Ok(a),
+        Err(msg) => {
+            let mut payload: Vec<u8> = Vec::with_capacity(96);
+            push(&mut payload, b"{\"ok\":false,\"error\":");
+            util::push_json_utf8(&mut payload, msg);
+            push(&mut payload, b"}");
+            Err(payload)
+        }
+    }
+}
+
 fn handle_tool_call(
     id_opt: Option<&JVal>,
     params: &JVal,
@@ -208,6 +232,7 @@ fn handle_tool_call(
     let mut cmds: Vec<parser::Cmd> = Vec::new();
     let mut effective_verify = verify_totals;
     let mut inv_total: Option<i64> = None;
+    let mut attachment: Option<crate::Attachment> = None;
 
     if is_render_preset || (is_validate && opt_str(tool_args, b"preset").is_some()) {
         let preset_name = match opt_str(tool_args, b"preset") {
@@ -231,7 +256,17 @@ fn handle_tool_call(
         if preset_name == b"invoice" {
             effective_verify = false;
         }
-        cmds = presets::build_with_total(preset_name, data_val, locale, &mut errs, &mut inv_total);
+        // Before layout: the invoice preset prints the settlement amounts of the Factur-X XML.
+        if !is_validate {
+            attachment = match load_tool_attachment(tool_args) {
+                Ok(a) => a,
+                Err(payload) => {
+                    emit_tool_result(id_opt, payload.as_slice(), true);
+                    return;
+                }
+            };
+        }
+        cmds = presets::build_with_total(preset_name, data_val, locale, crate::attachment_settlement(&attachment), &mut errs, &mut inv_total);
     } else {
         let src_raw = match opt_str(tool_args, b"source") {
             Some(s) => s,
@@ -249,6 +284,15 @@ fn handle_tool_call(
             _ => util::to_vec(src_raw),
         };
         parser::parse(expanded.as_slice(), &mut cmds, &mut errs);
+        if !is_validate {
+            attachment = match load_tool_attachment(tool_args) {
+                Ok(a) => a,
+                Err(payload) => {
+                    emit_tool_result(id_opt, payload.as_slice(), true);
+                    return;
+                }
+            };
+        }
     }
 
     let mut has_doc_font = false;
@@ -269,49 +313,12 @@ fn handle_tool_call(
         &cmds, errs, embed_slice, effective_verify, locale, mode, pre_reg, pre_bold, sans, &mut prof,
     );
 
-    if !is_validate {
-        let attach_path = match opt_str(tool_args, b"attach_xml") {
-            Some(p) => p,
-            None => b"",
-        };
-        let facturx = opt_bool(tool_args, b"facturx", false);
-        if attach_path.len() > 0 && (attach_path == b"-" || crate::path_has_nul(attach_path) || crate::path_has_dotdot(attach_path)) {
-            if use_retained {
-                *ret_reg = l.font_reg.take();
-                *ret_bold = l.font_bold.take();
-            }
-            emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"invalid attach_xml path\"}", true);
-            return;
-        }
-        if attach_path.len() > 0 && crate::sandbox::is_active() && !crate::sandbox::check_read(attach_path) {
-            if use_retained {
-                *ret_reg = l.font_reg.take();
-                *ret_bold = l.font_bold.take();
-            }
-            emit_tool_result(id_opt, b"{\"ok\":false,\"error\":\"attach_xml blocked by --root sandbox\"}", true);
-            return;
-        }
-        if attach_path.len() > 0 || facturx {
-            if let Err(msg) = crate::apply_attach_xml_checked(&mut l, attach_path, facturx) {
-                if use_retained {
-                    *ret_reg = l.font_reg.take();
-                    *ret_bold = l.font_bold.take();
-                }
-                let mut err_buf: Vec<u8> = Vec::with_capacity(96);
-                push(&mut err_buf, b"{\"ok\":false,\"error\":");
-                util::push_json_utf8(&mut err_buf, msg);
-                push(&mut err_buf, b"}");
-                emit_tool_result(id_opt, err_buf.as_slice(), true);
-                return;
-            }
-            let fx_data = match json::obj_get(tool_args, b"data") {
-                Some(dv) if dv.kind == json::J_OBJ => Some(dv),
-                _ => None,
-            };
-            let fx_invoice_preset = is_render_preset && opt_str(tool_args, b"preset") == Some(b"invoice".as_slice());
-            crate::facturx_cross_check_all(&mut l, inv_total, fx_data, is_render_doc, fx_invoice_preset, locale);
-        }
-    }
+    let fx_data = match json::obj_get(tool_args, b"data") {
+        Some(dv) if dv.kind == json::J_OBJ => Some(dv),
+        _ => None,
+    };
+    let is_invoice_preset = is_render_preset && opt_str(tool_args, b"preset") == Some(b"invoice".as_slice());
+    crate::attach_and_check(&mut l, attachment, inv_total, fx_data, is_render_doc, is_invoice_preset, locale);
 
     let nerr = crate::count_errors(&l.issues);
     if is_validate || nerr > 0 {

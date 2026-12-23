@@ -5,6 +5,9 @@
 3. Totals, invoice number and currency are read from their exact place in the document
 4. Malformed XML is rejected, element names may hold non-ASCII characters, overflow is reported
 5. The MCP server applies the same rules
+6. The invoice preset prints the settlement of the XML (paid, rounding, amount due, status)
+7. The XML probes of the independent review (tools/fixtures/facturx-p0), CLI and MCP
+8. Namespace scoping, references, mandatory and single-occurrence fields
 """
 import json
 import os
@@ -17,6 +20,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("RATPRESS_BIN") or os.path.join(ROOT, "bin", "ratpress")
 EN = "urn:cen.eu:en16931:2017"
+NS = "urn:un:unece:uncefact:data:standard:"
+FIXTURES = os.path.join(ROOT, "tools", "fixtures", "facturx-p0")
 PROFILES = [  # guideline URN, XMP ConformanceLevel, /AFRelationship
     ("urn:factur-x.eu:1p0:minimum", "MINIMUM", "/Data"),
     ("urn:factur-x.eu:1p0:basicwl", "BASIC WL", "/Data"),
@@ -26,6 +31,7 @@ PROFILES = [  # guideline URN, XMP ConformanceLevel, /AFRelationship
 ]
 INVOICE = {"number": "F-1", "currency": "EUR", "from": "Atelier", "client": {"name": "ACME"},
            "items": [{"description": "Conseil", "qty": 1, "unit_price": "100.00"}], "vat_rate": 20}
+SENTINEL = b"SENTINEL"
 DOC = 'doc a4\nh1 "Test"\np "Body"\n'
 ELEMS = {"grand": "GrandTotalAmount", "prepaid": "TotalPrepaidAmount", "rounding": "RoundingAmount", "due": "DuePayableAmount"}
 
@@ -53,23 +59,28 @@ def write(path, content):
     return path
 
 
+def local_ns(p):
+    """Without a prefix, an outermost ram element has to switch the default namespace."""
+    return "" if p else f' xmlns="{NS}ReusableAggregateBusinessInformationEntity:100"'
+
+
 def guide(urn, p="ram:"):
-    return (f"<{p}GuidelineSpecifiedDocumentContextParameter><{p}ID>{urn}</{p}ID>"
+    return (f"<{p}GuidelineSpecifiedDocumentContextParameter{local_ns(p)}><{p}ID>{urn}</{p}ID>"
             f"</{p}GuidelineSpecifiedDocumentContextParameter>")
 
 
-def cii(ctx=None, amounts="", p="ram:", r="rsm:", extra="", doc_id="F-1"):
-    """CII XML; `ctx` is the ExchangedDocumentContext content, `p` and `r` the namespace prefixes."""
-    ns = "urn:un:unece:uncefact:data:standard:"
+def cii(ctx=None, amounts="", p="ram:", r="rsm:", extra="", doc_id="F-1", decl=""):
+    """CII XML; `ctx` is the ExchangedDocumentContext content, `p` and `r` the namespace prefixes, `decl` extra root attributes."""
     rx, px = (":" + r[:-1] if r else ""), (":" + p[:-1] if p else "")
-    decl = f' xmlns{rx}="{ns}CrossIndustryInvoice:100"'
-    if px != rx:
-        decl += f' xmlns{px}="{ns}ReusableAggregateBusinessInformationEntity:100"'
+    decl += f' xmlns{rx}="{NS}CrossIndustryInvoice:100"'
+    if p:
+        decl += f' xmlns{px}="{NS}ReusableAggregateBusinessInformationEntity:100"'
     return (f'<?xml version="1.0" encoding="UTF-8"?>\n<{r}CrossIndustryInvoice{decl}>\n{extra}'
             f"<{r}ExchangedDocumentContext>{guide(EN, p) if ctx is None else ctx}</{r}ExchangedDocumentContext>\n"
-            f"<{r}ExchangedDocument><{p}ID>{doc_id}</{p}ID></{r}ExchangedDocument>\n"
-            f"<{r}SupplyChainTradeTransaction><{p}ApplicableHeaderTradeSettlement>"
-            f"<{p}SpecifiedTradeSettlementHeaderMonetarySummation>{amounts or f'<{p}GrandTotalAmount>120.00</{p}GrandTotalAmount>'}"
+            f"<{r}ExchangedDocument><{p}ID{local_ns(p)}>{doc_id}</{p}ID></{r}ExchangedDocument>\n"
+            f"<{r}SupplyChainTradeTransaction><{p}ApplicableHeaderTradeSettlement{local_ns(p)}>"
+            f"<{p}InvoiceCurrencyCode>EUR</{p}InvoiceCurrencyCode>"
+            f"<{p}SpecifiedTradeSettlementHeaderMonetarySummation>{amounts or sums(p, grand='120.00', due='120.00')}"
             f"</{p}SpecifiedTradeSettlementHeaderMonetarySummation></{p}ApplicableHeaderTradeSettlement>"
             f"</{r}SupplyChainTradeTransaction>\n</{r}CrossIndustryInvoice>\n")
 
@@ -82,6 +93,247 @@ def once(text, old, new):
     """Replace the only occurrence of `old`, so that a case cannot silently test nothing."""
     assert text.count(old) == 1, (old, text.count(old))
     return text.replace(old, new)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def pdf_lines(pdf):
+    """Visible text of the PDF, one entry per line, runs of spaces collapsed."""
+    text = subprocess.run(["pdftotext", "-layout", pdf, "-"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
+    return [" ".join(ln.split()) for ln in text.splitlines() if ln.strip()]
+
+
+def attached_xml(pdf):
+    out = pdf + ".xml"
+    subprocess.run(["pdfdetach", "-save", "1", "-o", out, pdf], check=True)
+    return read(out)
+
+
+def both(tmp, jobs):
+    """Render every job through the CLI and through one MCP server.
+
+    A job is (xml bytes, JSON data or None, preset name or None for a custom document, extra
+    CLI arguments, extra MCP arguments). Yields (job index, "CLI" or "MCP", ok, message, pdf);
+    each target already exists with the content SENTINEL when the job starts.
+    """
+    work = tempfile.mkdtemp(dir=tmp)
+    src = write(os.path.join(work, "doc.ratpress"), DOC)
+    reqs, results = [], []
+    for i, (xml_bytes, data, preset, cli_extra, mcp_extra) in enumerate(jobs):
+        xml = write(os.path.join(work, f"{i}.xml"), xml_bytes)
+        pdf = write(os.path.join(work, f"{i}-cli.pdf"), SENTINEL)
+        args = ["render"] + (["--preset", preset] if preset else [src])
+        if data is not None:
+            args += ["--data", write(os.path.join(work, f"{i}.json"), json.dumps(data))]
+        r = run(args + cli_extra + ["--attach-xml", xml, "--facturx", pdf])
+        try:
+            rep = json.loads(r.stdout)
+        except ValueError:
+            rep = {}
+        msgs = " | ".join(e.get("message", "") for e in rep.get("errors", []))
+        results.append((i, "CLI", r.returncode == 0 and rep.get("ok") is True, msgs, pdf))
+        write(os.path.join(work, f"{i}-mcp.pdf"), SENTINEL)
+        a = {**({"preset": preset} if preset else {"source": DOC}), **({} if data is None else {"data": data}), **mcp_extra,
+             "output_path": f"{i}-mcp.pdf", "attach_xml": f"{i}.xml", "facturx": True}
+        reqs.append({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                     "params": {"name": "render_preset" if preset else "render_document", "arguments": a}})
+    r = run(["mcp", "--root", work, "--embed-font", "sans"], "".join(json.dumps(q) + "\n" for q in reqs).encode())
+    for o in map(json.loads, r.stdout.splitlines()):
+        res = o["result"]
+        results.append((o["id"], "MCP", res["isError"] is False, res["content"][0]["text"], os.path.join(work, f"{o['id']}-mcp.pdf")))
+    assert len(results) == 2 * len(jobs), r.stdout
+    left = [f for f in os.listdir(work) if ".tmp." in f]
+    check(not left, "no temporary output file is left behind", left)
+    return results
+
+
+def check_refused(desc, ok, msg, pdf, *needles):
+    check(not ok and all(n in msg for n in needles) and read(pdf) == SENTINEL,
+          f"rejected, existing file untouched: {desc}", (ok, msg))
+
+
+def settlement_tests(tmp):
+    print("== 6a. Visible settlement of the four payment scenarios")
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    names = ["control", "simple", "prepaid", "rounded"]
+    xmls = {n: read(os.path.join(FIXTURES, n + ".xml")) for n in names}
+    due_date = "Due 2026-12-31"
+    # KPI labels and values, rows after the VAT row, status; every other amount line is an error.
+    want = {
+        "control": ("Subtotal (HT) VAT (20%) Total Due (TTC)", "\u20ac100.00 \u20ac20.00 \u20ac120.00", ["Total Due (TTC) \u20ac120.00"], "UNPAID", True),
+        "simple": ("Subtotal (HT) VAT (20%) Total (TTC) Amount Due", "\u20ac100.00 \u20ac20.00 \u20ac120.00 \u20ac100.00",
+                   ["Total (TTC) \u20ac120.00", "Already Paid -\u20ac20.00", "Amount Due \u20ac100.00"], "UNPAID", True),
+        "prepaid": ("Subtotal (HT) VAT (20%) Total (TTC) Amount Due", "\u20ac100.00 \u20ac20.00 \u20ac120.00 \u20ac0.00",
+                    ["Total (TTC) \u20ac120.00", "Already Paid -\u20ac120.00", "Amount Due \u20ac0.00"], "PAID", False),
+        "rounded": ("Subtotal (HT) VAT (20%) Total (TTC) Amount Due", "\u20ac100.00 \u20ac20.00 \u20ac120.00 \u20ac119.99",
+                    ["Total (TTC) \u20ac120.00", "Rounding -\u20ac0.01", "Amount Due \u20ac119.99"], "UNPAID", True),
+    }
+    for i, via, ok, msg, pdf in both(tmp, [(xmls[n], data, "invoice", [], {}) for n in names]):
+        n = names[i]
+        check(ok, f"{via} {n}: rendered", msg)
+        if not ok:
+            continue
+        labels, values, rows, status, has_due_date = want[n]
+        lines = pdf_lines(pdf)
+        check(labels in lines and lines[lines.index(labels) + 1] == values, f"{via} {n}: KPI strip shows {values}", lines)
+        after_vat = lines[lines.index("VAT (20%) \u20ac20.00") + 1:]
+        check(after_vat[:len(rows)] == rows and "\u20ac" not in "".join(after_vat[len(rows):]), f"{via} {n}: summary shows {rows}", lines)
+        check(f"{status} NET 30" in lines, f"{via} {n}: status {status}", lines)
+        check((due_date in lines) == has_due_date, f"{via} {n}: payment deadline {'shown' if has_due_date else 'not shown'}", lines)
+        check(attached_xml(pdf) == xmls[n], f"{via} {n}: XML attached byte for byte")
+        check(subprocess.run(["qpdf", "--check", pdf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, f"{via} {n}: qpdf --check")
+
+    print("== 6b. Explicit status")
+    nested = {**data, "invoice": {"status": "paid"}}
+    jobs = [  # description, fixture, data, displayed status or None when it must be refused
+        ("UNPAID, nothing due", "prepaid", {**data, "status": "UNPAID"}, None),
+        ("Impay\u00e9e, nothing due", "prepaid", {**data, "status": "Impay\u00e9e"}, None),
+        ("PAID, 100.00 due", "simple", {**data, "status": "PAID"}, None),
+        ("PAID, 120.00 due", "control", {**data, "status": "PAID"}, None),
+        ("invoice.status paid, 119.99 due", "rounded", nested, None),
+        ("Pay\u00e9e, 100.00 due", "simple", {**data, "status": "Pay\u00e9e"}, None),
+        ("PAID, nothing due", "prepaid", {**data, "status": "PAID"}, "PAID"),
+        ("invoice.status paid, nothing due", "prepaid", nested, "paid"),
+        ("Pay\u00e9e, nothing due", "prepaid", {**data, "status": "Pay\u00e9e"}, "Pay\u00e9e"),
+        ("UNPAID, 100.00 due", "simple", {**data, "status": "UNPAID"}, "UNPAID"),
+        ("PARTIALLY PAID, 100.00 due", "simple", {**data, "status": "PARTIALLY PAID"}, "PARTIALLY PAID"),
+        ("DRAFT makes no payment claim", "prepaid", {**data, "status": "DRAFT"}, "DRAFT"),
+    ]
+    for i, via, ok, msg, pdf in both(tmp, [(xmls[x], d, "invoice", [], {}) for _, x, d, _ in jobs]):
+        desc, _, d, shown = jobs[i]
+        if shown is None:
+            check_refused(f"{via} status {desc}", ok, msg, pdf, "conflicts with the Factur-X XML DuePayableAmount")
+        else:
+            check(ok and f"{shown} NET 30" in pdf_lines(pdf), f"{via} status {desc}: accepted", msg)
+
+    print("== 6c. Locale, credit note, overpayment, combined terms")
+    simple = xmls["simple"].decode("utf-8")
+    fr = {**data, "items": [{"description": "Conseil", "qty": 1, "unit_price": "100,00"}]}
+    combined = once(once(simple, "<ram:GrandTotalAmount>", "<ram:RoundingAmount>0.05</ram:RoundingAmount><ram:GrandTotalAmount>"),
+                    ">100.00</ram:DuePayableAmount>", ">100.05</ram:DuePayableAmount>")
+    over = once(once(simple, ">20.00</ram:TotalPrepaidAmount>", ">150.00</ram:TotalPrepaidAmount>"), ">100.00</ram:DuePayableAmount>", ">-30.00</ram:DuePayableAmount>")
+    credit = {**data, "kind": "credit_note"}
+    jobs = [
+        ("French locale", simple, fr, (["--locale", "fr"], {"locale": "fr"}),
+         ["Total (TTC) 120,00 \u20ac", "Already Paid -20,00 \u20ac", "Amount Due 100,00 \u20ac", "UNPAID NET 30"]),
+        ("prepaid and rounding", combined, data, ([], {}),
+         ["Total (TTC) \u20ac120.00", "Already Paid -\u20ac20.00", "Rounding \u20ac0.05", "Amount Due \u20ac100.05", "UNPAID NET 30"]),
+        ("overpaid", over, data, ([], {}), ["Already Paid -\u20ac150.00", "Amount Due -\u20ac30.00", "PAID NET 30"]),
+        ("credit note, normal", xmls["control"].decode(), credit, ([], {}), ["Credit Total (TTC) \u20ac120.00", "CREDIT NOTE NET 30"]),
+        ("credit note, partly refunded", simple, credit, ([], {}),
+         ["Credit Total (TTC) \u20ac120.00", "Already Paid -\u20ac20.00", "Remaining Credit \u20ac100.00", "CREDIT NOTE NET 30"]),
+    ]
+    for i, via, ok, msg, pdf in both(tmp, [(x.encode(), d, "invoice", *extra) for _, x, d, extra, _ in jobs]):
+        lines = pdf_lines(pdf) if ok else []
+        check(ok and all(w in lines for w in jobs[i][4]), f"{via} {jobs[i][0]}: {jobs[i][4]}", (msg, lines))
+
+
+def probe_tests(tmp):
+    print("== 7. XML probes of the independent review")
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    probes = [
+        ("bad-due-custom-no-data", "DuePayableAmount (99.99)"),
+        ("bad-duplicate-attribute", "duplicate attribute"),
+        ("bad-raw-amp", "'&' does not start a reference"),
+        ("bad-entity", "undefined entity"),
+        ("bad-wrong-root-ns", "missing UN/CEFACT CII namespace"),
+        ("bad-rebound-ns", "wrong XML namespace"),
+        ("bad-duplicate-due", "DuePayableAmount (repeated element"),
+        ("bad-missing-currency", "currency <InvoiceCurrencyCode> is missing"),
+        ("bad-missing-number", "invoice number <ExchangedDocument/ID> is missing"),
+        ("bad-missing-grand", "missing GrandTotalAmount"),
+        ("bad-missing-due", "missing DuePayableAmount"),
+        ("good-numeric-entity", None),
+    ]
+    jobs, desc = [], []
+    for name, needle in probes:
+        xml = read(os.path.join(FIXTURES, name + ".xml"))
+        for how, d, preset in [("invoice preset", data, "invoice"), ("custom document with data", data, None), ("custom document, no data", None, None)]:
+            jobs.append((xml, d, preset, [], {}))
+            desc.append((f"{name} ({how})", needle, xml))
+    for i, via, ok, msg, pdf in both(tmp, jobs):
+        d, needle, xml = desc[i]
+        if needle is None:
+            check(ok and attached_xml(pdf) == xml, f"accepted: {via} {d}", msg)
+        else:
+            check_refused(f"{via} {d}", ok, msg, pdf, needle)
+
+
+def xml_rule_tests(tmp):
+    print("== 8. Namespaces, references, mandatory and single-occurrence fields")
+    ram, rsm = NS + "ReusableAggregateBusinessInformationEntity:100", NS + "CrossIndustryInvoice:100"
+    ok_xml = cii()
+    root, root_end = "<rsm:CrossIndustryInvoice ", "</rsm:CrossIndustryInvoice>"
+    grand, due = "<ram:GrandTotalAmount>120.00</ram:GrandTotalAmount>", "<ram:DuePayableAmount>120.00</ram:DuePayableAmount>"
+    number, currency = "<ram:ID>F-1</ram:ID>", "<ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>"
+    note = lambda x: once(ok_xml, number, number + f"<ram:Name>{x}</ram:Name>")
+    minimum = guide(PROFILES[0][0])
+    cases = [
+        # Namespaces
+        ("prefix rebound to the same URI", once(ok_xml, grand, grand.replace("Amount>", f"Amount xmlns:ram='{ram}'>", 1)), None),
+        ("ram elements under another prefix, ram bound to rsm inside",
+         once(ok_xml, grand, f"<z:GrandTotalAmount xmlns:z='{ram}' xmlns:ram='{rsm}'>120.00</z:GrandTotalAmount>"), None),
+        ("a rebinding ends with its element", once(ok_xml, number, f"<ram:Name xmlns:rsm='urn:x'>n</ram:Name>{number}"), None),
+        ("namespace URI written with a reference", once(ok_xml, f'xmlns:ram="{ram}"', f'xmlns:ram="&#117;{ram[1:]}"'), None),
+        ("xml:lang needs no declaration", note("x").replace("<ram:Name>", "<ram:Name xml:lang='fr'>"), None),
+        ("undeclared element prefix", once(ok_xml, f' xmlns:ram="{ram}"', ""), "undeclared namespace prefix"),
+        ("undeclared attribute prefix", once(ok_xml, due, due.replace("Amount>", "Amount q:x='1'>", 1)), "undeclared namespace prefix"),
+        ("prefix used outside its scope", once(ok_xml, grand, f"<z:X xmlns:z='{ram}'/><z:Y/>{grand}"), "undeclared namespace prefix"),
+        ("GrandTotalAmount in the rsm namespace", once(ok_xml, grand, grand.replace("ram:", "rsm:")), "wrong XML namespace"),
+        ("ram bound to a wrong URI on the root", ok_xml.replace(ram, "urn:wrong"), "wrong XML namespace"),
+        ("an unread element in a foreign namespace", once(ok_xml, number, number + "<ram:Name xmlns:ram='urn:wrong'>n</ram:Name>"), "wrong XML namespace"),
+        ("unprefixed element in no namespace", once(ok_xml, grand, "<GrandTotalAmount>120.00</GrandTotalAmount>"), "wrong XML namespace"),
+        ("default namespace undeclared", once(cii(p="", r=""), "<GrandTotalAmount>", "<GrandTotalAmount xmlns=''>"), "wrong XML namespace"),
+        ("root without namespace", once(once(ok_xml, root, "<CrossIndustryInvoice "), root_end, "</CrossIndustryInvoice>"), "missing UN/CEFACT CII namespace"),
+        ("prefix undeclared with an empty URI", once(ok_xml, root, root + "xmlns:q='' "), "invalid namespace declaration"),
+        ("two prefixes, one expanded attribute name", once(ok_xml, root, root + "xmlns:a='urn:a' xmlns:b='urn:a' a:x='1' b:x='2' "), "duplicate attribute"),
+        ("same local name in two namespaces", once(ok_xml, root, root + "xmlns:a='urn:a' xmlns:b='urn:b' a:x='1' b:x='2' x='3' "), None),
+        ("name with two colons", once(ok_xml, grand, grand.replace("ram:Grand", "ram:x:Grand")), "invalid namespace prefix"),
+        # References
+        ("predefined entities", note("&lt;a&gt; &amp; &quot;b&quot; &apos;"), None),
+        ("references in an attribute", note("x").replace("<ram:Name>", "<ram:Name a='&#x20AC; &amp; &#8364;'>"), None),
+        ("'&' inside CDATA, a comment and a processing instruction", note("<![CDATA[a & b &x;]]><!-- & --><?x & ?>"), None),
+        ("hexadecimal references in the number", once(ok_xml, number, "<ram:ID>&#x46;&#x2d;&#x00031;</ram:ID>"), None),
+        ("references in the currency, amounts and guideline",
+         once(once(once(ok_xml, currency, currency.replace("EUR", "&#69;UR")), due, due.replace("120.00", "&#49;20&#46;00")), f">{EN}<", f">&#117;{EN[1:]}<"), None),
+        ("double-escaped reference is literal text", once(ok_xml, number, "<ram:ID>F-&amp;#49;</ram:ID>"), "(F-&#49;)"),
+        ("reference to another digit", once(ok_xml, number, "<ram:ID>F-&#50;</ram:ID>"), "(F-2)"),
+        ("raw '&' in an attribute", once(ok_xml, root, root + "x='a & b' "), "'&' does not start a reference"),
+        ("entity without ';'", note("a &amp b"), "'&' does not start a reference"),
+        ("undefined entity in an attribute", once(ok_xml, root, root + "x='&nbsp;' "), "undefined entity"),
+        ("entity names are case-sensitive", note("&AMP;"), "undefined entity"),
+        *[(f"character reference {ref}", note(ref), "invalid numeric character reference")
+          for ref in ("&#0;", "&#31;", "&#x1F;", "&#xD800;", "&#xFFFE;", "&#x110000;", "&#99999999999999999999;", "&#;", "&#x;", "&#X31;", "&#4a;", "&#xg;")],
+        ("DTD declaring an entity", once(ok_xml, "\n" + root, "\n<!DOCTYPE x [<!ENTITY bogus 'y'>]>" + root), "XML"),
+        ("raw control character", note("\x01"), "control character"),
+        ("XML declaration not at the start", " " + ok_xml, "XML declaration not at the start"),
+        # Mandatory and single-occurrence fields
+        ("empty invoice number", once(ok_xml, number, "<ram:ID> </ram:ID>"), "ExchangedDocument/ID> is empty"),
+        ("empty currency", once(ok_xml, currency, "<ram:InvoiceCurrencyCode/>"), "InvoiceCurrencyCode> is empty"),
+        ("repeated invoice number", once(ok_xml, number, number * 2), "ExchangedDocument/ID> appears more than once"),
+        ("repeated currency", once(ok_xml, currency, currency * 2), "InvoiceCurrencyCode> appears more than once"),
+        ("repeated GrandTotalAmount", once(ok_xml, grand, grand * 2), "GrandTotalAmount (repeated element"),
+        ("repeated TotalPrepaidAmount", cii(amounts=sums(grand="120.00", due="120.00") + sums(prepaid="0.00") * 2), "TotalPrepaidAmount (repeated element"),
+        ("repeated RoundingAmount", cii(amounts=sums(grand="120.00", due="120.00") + sums(rounding="0.00") * 2), "RoundingAmount (repeated element"),
+        *[(f"{level}: {elem} is mandatory", once(cii(guide(urn)), x, ""), elem) for urn, level, _ in PROFILES
+          for elem, x in [("ExchangedDocument/ID> is missing", number), ("InvoiceCurrencyCode> is missing", currency),
+                          ("missing GrandTotalAmount", grand), ("missing DuePayableAmount", due)]],
+        ("MINIMUM cannot explain a lower amount due", cii(minimum, amounts=sums(grand="120.00", due="100.00")), "MINIMUM profile has no prepaid"),
+    ]
+    jobs = [(x.encode("utf-8"), INVOICE, "invoice", [], {}) for _, x, _ in cases]
+    report = {"title": "Report", "sections": []}
+    bad_due = cii(amounts=sums(grand="120.00", due="99.99"))
+    cases += [("inconsistent XML on the report preset", bad_due, "DuePayableAmount (99.99)"), ("consistent XML on the report preset", ok_xml, None)]
+    jobs += [(bad_due.encode(), report, "report", [], {}), (ok_xml.encode(), report, "report", [], {})]
+    for i, via, ok, msg, pdf in both(tmp, jobs):
+        desc, x, needle = cases[i]
+        if needle is None:
+            check(ok and attached_xml(pdf) == x.encode("utf-8"), f"accepted: {via} {desc}", msg)
+        else:
+            check_refused(f"{via} {desc}", ok, msg, pdf, needle)
 
 
 def main(tmp):
@@ -127,10 +379,6 @@ def main(tmp):
         ("rounding +0.02", dict(grand="120.00", rounding="0.02", due="120.02")),
         ("rounding -0.01", dict(grand="120.00", rounding="-0.01", due="119.99")),
         ("deposit and rounding -0.01", dict(grand="120.00", prepaid="20.00", rounding="-0.01", due="99.99")),
-        ("due only", dict(due="120.00")),
-        ("due only with deposit", dict(prepaid="20.00", due="100.00")),
-        ("due only with deposit and rounding", dict(prepaid="20.00", rounding="0.05", due="100.05")),
-        ("deposit without due", dict(grand="120.00", prepaid="20.00")),
     ]:
         accepts(desc, cii(amounts=sums(**kw)))
         accepts(desc + " (custom template)", cii(amounts=sums(**kw)), args=custom)
@@ -145,7 +393,6 @@ def main(tmp):
             cii(amounts="<ram:Note><![CDATA[" + sums(prepaid="7.00") + "]]></ram:Note><?x " + sums(due="1.00") + "?>" + sums(**dep)))
     accepts("longer and shorter element names are not confused", cii(amounts="<ram:XTotalPrepaidAmount>7</ram:XTotalPrepaidAmount>"
             "<ram:TotalPrepaidAmountX>7</ram:TotalPrepaidAmountX><ram:PrepaidAmount>7</ram:PrepaidAmount>" + sums(**dep)))
-    accepts("repeated identical amounts", cii(amounts=sums(**dep) + sums(prepaid="20", due="100.0")))
 
     print("== 1b. Inconsistent totals")
     for desc, kw, needles in [
@@ -164,6 +411,17 @@ def main(tmp):
     ]:
         rejects(desc, cii(amounts=sums(**kw)), *needles)
         rejects(desc + " (custom template)", cii(amounts=sums(**kw)), *needles, args=custom)
+    # GrandTotalAmount and DuePayableAmount are mandatory in every profile.
+    for desc, kw, needle in [
+        ("due only", dict(due="120.00"), "missing GrandTotalAmount"),
+        ("due only with deposit", dict(prepaid="20.00", due="100.00"), "missing GrandTotalAmount"),
+        ("due only with deposit and rounding", dict(prepaid="20.00", rounding="0.05", due="100.05"), "missing GrandTotalAmount"),
+        ("deposit without due", dict(grand="120.00", prepaid="20.00"), "missing DuePayableAmount"),
+    ]:
+        rejects(desc, cii(amounts=sums(**kw)), needle)
+        rejects(desc + " (custom template)", cii(amounts=sums(**kw)), needle, args=custom)
+    rejects("repeated identical amounts", cii(amounts=sums(**dep) + sums(prepaid="20", due="100.0")),
+            "TotalPrepaidAmount (repeated element", "DuePayableAmount (repeated element")
     for key, other in [("grand", "110.00"), ("prepaid", "30.00"), ("due", "90.00")]:
         for desc, first, last in [("last", dep, {key: other}), ("first", {key: other}, dep)]:
             rejects(f"conflicting {ELEMS[key]}, odd one {desc}", cii(amounts=sums(**first) + sums(**last)), ELEMS[key], "conflicting values")
@@ -283,9 +541,9 @@ def main(tmp):
     ]:
         accepts(f"right invoice number, wrong one in a {desc}", x)
     cur = "<ram:InvoiceCurrencyCode>{}</ram:InvoiceCurrencyCode>".format
-    accepts("header currency, another one outside the header settlement", once(once(ok, settle, settle + cur("EUR")), trade, trade + f"<ram:X>{cur('USD')}</ram:X>"))
+    accepts("header currency, another one outside the header settlement", once(ok, trade, trade + f"<ram:X>{cur('USD')}</ram:X>"))
     rejects("wrong header currency, right one outside the header settlement",
-            once(once(ok, settle, settle + cur("USD")), trade, trade + f"<ram:X>{cur('EUR')}</ram:X>"), "currency", "(USD)")
+            once(once(ok, cur("EUR"), cur("USD")), trade, trade + f"<ram:X>{cur('EUR')}</ram:X>"), "currency", "(USD)")
 
     print("== 4a. Malformed XML fails closed")
     gid, root_end = f"<ram:ID>{EN}</ram:ID>", "</rsm:CrossIndustryInvoice>"
@@ -345,11 +603,12 @@ def main(tmp):
 
     print("== 4c. Non-ASCII element names")
     uni = "\u00e9:"
+    uni_decl = f' xmlns:\u00e9="{NS}ReusableAggregateBusinessInformationEntity:100"'
     accepts("consistent invoice with a non-ASCII prefix", cii(amounts=sums(uni, **dep), p=uni))
     accepts("a longer non-ASCII name is another element", cii(amounts="<ram:DuePayableAmount\u00e9>999.00</ram:DuePayableAmount\u00e9>" + sums(**dep)))
-    rejects("conflicting due amount with a non-ASCII prefix", cii(amounts=sums(**std) + sums(uni, due="999.00")), "DuePayableAmount", "conflicting values")
-    rejects("wrong due amount with a non-ASCII prefix", cii(amounts=sums(grand="120.00") + sums(uni, due="999.00")), "DuePayableAmount (999.00)")
-    rejects("conflicting guideline with a non-ASCII prefix", cii(guide(EN) + guide(PROFILES[0][0], uni)), "conflicting Factur-X guideline IDs", args=[src])
+    rejects("conflicting due amount with a non-ASCII prefix", cii(amounts=sums(**std) + sums(uni, due="999.00"), decl=uni_decl), "DuePayableAmount", "conflicting values")
+    rejects("wrong due amount with a non-ASCII prefix", cii(amounts=sums(grand="120.00") + sums(uni, due="999.00"), decl=uni_decl), "DuePayableAmount (999.00)")
+    rejects("conflicting guideline with a non-ASCII prefix", cii(guide(EN) + guide(PROFILES[0][0], uni), decl=uni_decl), "conflicting Factur-X guideline IDs", args=[src])
     rejects("<ram:ID\u00e9> is not the guideline ID", cii(once(guide(EN), gid, f"<ram:ID\u00e9>{EN}</ram:ID\u00e9>")), "no Factur-X guideline ID", args=[src])
 
     print("== 4d. Overflow in the due amount")
@@ -395,6 +654,9 @@ if __name__ == "__main__":
     work = tempfile.mkdtemp(prefix="ratpress_fx_")
     try:
         main(work)
+        settlement_tests(work)
+        probe_tests(work)
+        xml_rule_tests(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\nFactur-X fixes suite summary: passed={passed} failed={failed}")
