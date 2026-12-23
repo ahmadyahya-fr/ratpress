@@ -815,6 +815,7 @@ fn attach_objs(
     xml: &[u8],
     name: &[u8],
     facturx: bool,
+    fx_level: &[u8],
     ef_id: usize,
     fs_id: usize,
     meta_id: usize,
@@ -858,10 +859,10 @@ fn attach_objs(
     } else {
         push(out, b"Attached XML Document");
     }
-    let (fx_level, af_rel): (&[u8], &[u8]) = if facturx {
-        sniff_facturx_profile(xml)
+    let af_rel: &[u8] = if facturx && (fx_level == b"MINIMUM" || fx_level == b"BASIC WL") {
+        b"/Data"
     } else {
-        (b"EN 16931", b"/Alternative")
+        b"/Alternative"
     };
     push(out, b") /AFRelationship ");
     push(out, af_rel);
@@ -916,40 +917,6 @@ const SRGB_ICC: [u8; 456] = [
     0x00, 0x00, 0x0F, 0x84, 0x00, 0x00, 0xB6, 0xCF, 0x63, 0x75, 0x72, 0x76, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x01, 0x02, 0x33, 0x00, 0x00,
 ];
-
-fn contains_ci(hay: &[u8], needle_lc: &[u8]) -> bool {
-    if needle_lc.len() == 0 || hay.len() < needle_lc.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i + needle_lc.len() <= hay.len() {
-        let mut ok = true;
-        let mut j: usize = 0;
-        while j < needle_lc.len() {
-            let mut b = hay[i + j];
-            if b >= b'A' && b <= b'Z' { b += 32; }
-            if b != needle_lc[j] { ok = false; break; }
-            j += 1;
-        }
-        if ok { return true; }
-        i += 1;
-    }
-    false
-}
-
-fn sniff_facturx_profile(xml: &[u8]) -> (&'static [u8], &'static [u8]) {
-    if contains_ci(xml, b":minimum") {
-        (b"MINIMUM", b"/Data")
-    } else if contains_ci(xml, b":basicwl") {
-        (b"BASIC WL", b"/Data")
-    } else if contains_ci(xml, b":basic") {
-        (b"BASIC", b"/Alternative")
-    } else if contains_ci(xml, b":extended") {
-        (b"EXTENDED", b"/Alternative")
-    } else {
-        (b"EN 16931", b"/Alternative")
-    }
-}
 
 fn icc_profile_obj(out: &mut Vec<u8>, offs: &mut Vec<usize>, ctx: &mut FlateCtx, icc_id: usize, compress_mode: u8) {
     let comp = flate::compress_with(ctx, &SRGB_ICC, compress_mode);
@@ -1220,7 +1187,7 @@ pub fn write_with_ctx(l: &L, ctx: &mut FlateCtx) -> Vec<u8> {
     }
 
     if has_attach {
-        attach_objs(&mut out, &mut offs, ctx, l.attach_xml.as_slice(), attach_name, l.facturx, ef_id, fs_id, meta_id, l.compress_mode);
+        attach_objs(&mut out, &mut offs, ctx, l.attach_xml.as_slice(), attach_name, l.facturx, l.facturx_level, ef_id, fs_id, meta_id, l.compress_mode);
         if icc_id != 0 {
             icc_profile_obj(&mut out, &mut offs, ctx, icc_id, l.compress_mode);
         }

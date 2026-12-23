@@ -422,6 +422,43 @@ fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// When the '<' at `i` opens a comment, CDATA section or processing instruction, return the
+/// index just past it (the end of `xml` when it is unterminated).
+fn skip_xml_misc(xml: &[u8], i: usize) -> Option<usize> {
+    let rest = &xml[i..];
+    let (open_len, close): (usize, &[u8]) = if rest.len() >= 4 && &rest[..4] == b"<!--" {
+        (4, b"-->")
+    } else if rest.len() >= 9 && &rest[..9] == b"<![CDATA[" {
+        (9, b"]]>")
+    } else if rest.len() >= 2 && rest[1] == b'?' {
+        (2, b"?>")
+    } else {
+        return None;
+    };
+    match find_bytes(xml, close, i + open_len) {
+        Some(end) => Some(end + close.len()),
+        None => Some(xml.len()),
+    }
+}
+
+/// Index of the '>' that ends a tag, ignoring any '>' inside quoted attribute values.
+fn find_xml_tag_end(xml: &[u8], start: usize) -> Option<usize> {
+    let mut quote: u8 = 0;
+    let mut i = start;
+    while i < xml.len() {
+        let c = xml[i];
+        if quote != 0 {
+            if c == quote { quote = 0; }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn skip_xml_prolog(data: &[u8]) -> Option<usize> {
     let mut i: usize = 0;
     if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
@@ -503,11 +540,9 @@ fn has_xml_element(hay: &[u8], local: &[u8]) -> bool {
             i += 1;
             continue;
         }
-        if i + 4 <= hay.len() && &hay[i..i + 4] == b"<!--" {
-            match find_bytes(hay, b"-->", i + 4) {
-                Some(end) => { i = end + 3; continue; }
-                None => return false,
-            }
+        if let Some(next) = skip_xml_misc(hay, i) {
+            i = next;
+            continue;
         }
         let closing = i + 1 < hay.len() && hay[i + 1] == b'/';
         let name_start = if closing { i + 2 } else { i + 1 };
@@ -541,7 +576,91 @@ fn has_xml_element(hay: &[u8], local: &[u8]) -> bool {
     false
 }
 
-fn validate_facturx_xml(data: &[u8]) -> Result<(), &'static [u8]> {
+/// Factur-X conformance level (as written to the XMP metadata) for a guideline URN.
+fn facturx_level(urn: &[u8]) -> Option<&'static [u8]> {
+    if urn == b"urn:factur-x.eu:1p0:minimum" { return Some(b"MINIMUM"); }
+    if urn == b"urn:factur-x.eu:1p0:basicwl" { return Some(b"BASIC WL"); }
+    if urn == b"urn:cen.eu:en16931:2017#compliant#urn:factur-x.eu:1p0:basic" { return Some(b"BASIC"); }
+    if urn == b"urn:cen.eu:en16931:2017" { return Some(b"EN 16931"); }
+    if urn == b"urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended" { return Some(b"EXTENDED"); }
+    None
+}
+
+/// Conformance level declared by the XML: the `<ID>` of
+/// `<CrossIndustryInvoice>/<ExchangedDocumentContext>/<GuidelineSpecifiedDocumentContextParameter>`,
+/// matched exactly. A missing, unknown or ambiguous guideline is an error, never a default.
+fn detect_facturx_level(xml: &[u8]) -> Result<&'static [u8], &'static [u8]> {
+    let mut urn: Option<Vec<u8>> = None;
+    let mut depth: usize = 0;
+    // Depth of the children of the open context / guideline element, 0 when outside of it.
+    let mut in_ctx: usize = 0;
+    let mut in_guide: usize = 0;
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_xml_misc(xml, i) {
+            i = next;
+            continue;
+        }
+        if i + 1 < xml.len() && xml[i + 1] == b'/' {
+            if in_guide == depth { in_guide = 0; }
+            if in_ctx == depth { in_ctx = 0; }
+            if depth > 0 { depth -= 1; }
+            i += 2;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
+            j += 1;
+        }
+        let gt = match find_xml_tag_end(xml, j) {
+            Some(g) => g,
+            None => break,
+        };
+        let name = &xml[name_start..j];
+        let self_closing = xml[gt - 1] == b'/';
+        if in_guide > 0 && in_guide == depth && matches_local_name(name, b"ID") {
+            let text = if self_closing {
+                Vec::new()
+            } else {
+                match xml_plain_text(xml, gt + 1) {
+                    Some((t, _)) => t,
+                    None => return Err(b"attach_xml has a malformed Factur-X guideline ID: GuidelineSpecifiedDocumentContextParameter/ID must hold plain text"),
+                }
+            };
+            if let Some(first) = &urn {
+                if first.as_slice() != text.as_slice() {
+                    return Err(b"attach_xml has conflicting Factur-X guideline IDs: GuidelineSpecifiedDocumentContextParameter/ID appears more than once with different values");
+                }
+            }
+            urn = Some(text);
+        }
+        if !self_closing {
+            depth += 1;
+            if depth == 2 && matches_local_name(name, b"ExchangedDocumentContext") {
+                in_ctx = 2;
+            } else if in_ctx > 0 && depth == in_ctx + 1 && matches_local_name(name, b"GuidelineSpecifiedDocumentContextParameter") {
+                in_guide = depth;
+            }
+        }
+        i = gt + 1;
+    }
+    let found = match urn {
+        Some(u) => u,
+        None => return Err(b"attach_xml has no Factur-X guideline ID: missing ExchangedDocumentContext/GuidelineSpecifiedDocumentContextParameter/ID"),
+    };
+    match facturx_level(found.as_slice()) {
+        Some(level) => Ok(level),
+        None => Err(b"attach_xml has an unknown Factur-X guideline ID: GuidelineSpecifiedDocumentContextParameter/ID must be the exact URN of the MINIMUM, BASIC WL, BASIC, EN 16931 or EXTENDED profile"),
+    }
+}
+
+/// Check the CII structure and return the Factur-X conformance level.
+fn validate_facturx_xml(data: &[u8]) -> Result<&'static [u8], &'static [u8]> {
     let root_start = match skip_xml_prolog(data) {
         Some(pos) => pos,
         None => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
@@ -596,7 +715,7 @@ fn validate_facturx_xml(data: &[u8]) -> Result<(), &'static [u8]> {
     if !has_xml_element(body, b"GrandTotalAmount") && !has_xml_element(body, b"DuePayableAmount") {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing GrandTotalAmount or DuePayableAmount");
     }
-    Ok(())
+    detect_facturx_level(data)
 }
 
 pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result<(), &'static [u8]> {
@@ -619,8 +738,9 @@ pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result
         return Err(b"attach_xml file is empty");
     }
     if facturx {
-        if let Err(msg) = validate_facturx_xml(data.as_slice()) {
-            return Err(msg);
+        match validate_facturx_xml(data.as_slice()) {
+            Ok(level) => l.facturx_level = level,
+            Err(msg) => return Err(msg),
         }
     }
     l.attach_xml = data;
@@ -675,81 +795,77 @@ fn parse_xml_amount_cents(raw: &[u8]) -> Option<i64> {
     if neg { Some(0 - total) } else { Some(total) }
 }
 
-/// Compare every `<[prefix:]local>amount</...>` element in `xml` against `expect` cents.
-/// Returns None when all occurrences agree (or there are none), else the offending text.
-fn find_xml_amount_mismatch(xml: &[u8], local: &[u8], expect: i64) -> Option<Vec<u8>> {
-    let mut i: usize = 0;
-    while i < xml.len() {
-        if xml[i] != b'<' {
-            i += 1;
-            continue;
+/// The amount, in cents, held by every `<[prefix:]local>amount</...>` element in `xml`:
+/// Ok(None) when there is none, Err with the offending text when one is not a valid amount
+/// or when they disagree.
+fn find_xml_amount(xml: &[u8], local: &[u8]) -> Result<Option<i64>, Vec<u8>> {
+    let mut found: Option<i64> = None;
+    let mut first: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+    loop {
+        let hit = xml_next_text(xml, local, pos, false);
+        if !hit.found {
+            return Ok(found);
         }
-        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
-            match find_bytes(xml, b"-->", i + 4) {
-                Some(end) => { i = end + 3; continue; }
-                None => return None,
-            }
+        if hit.bad {
+            return Err(util::to_vec(b"not a plain amount"));
         }
-        let name_start = i + 1;
-        let mut j = name_start;
-        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
-            j += 1;
+        if hit.text.len() == 0 {
+            return Err(util::to_vec(b"empty element"));
         }
-        if j > name_start && j < xml.len() && (is_xml_ws(xml[j]) || xml[j] == b'>' || xml[j] == b'/')
-            && matches_local_name(&xml[name_start..j], local)
-        {
-            let gt = match find_bytes(xml, b">", j) {
-                Some(g) => g,
-                None => return Some(util::to_vec(b"unterminated element")),
-            };
-            if xml[gt - 1] == b'/' {
-                return Some(util::to_vec(b"empty element"));
+        let cents = match parse_xml_amount_cents(hit.text.as_slice()) {
+            Some(c) => c,
+            None => return Err(hit.text),
+        };
+        if let Some(prev) = found {
+            if prev != cents {
+                let mut both: Vec<u8> = Vec::with_capacity(48);
+                push(&mut both, b"conflicting values ");
+                push(&mut both, first.as_slice());
+                push(&mut both, b" and ");
+                push(&mut both, hit.text.as_slice());
+                return Err(both);
             }
-            let lt = match find_bytes(xml, b"<", gt + 1) {
-                Some(p) => p,
-                None => return Some(util::to_vec(b"unterminated element")),
-            };
-            if lt + 1 >= xml.len() || xml[lt + 1] != b'/' {
-                return Some(util::to_vec(b"not a plain amount"));
-            }
-            let text = &xml[gt + 1..lt];
-            let agrees = match parse_xml_amount_cents(text) {
-                Some(c) => c == expect,
-                None => false,
-            };
-            if !agrees {
-                return Some(util::to_vec(trim_xml_ws(text)));
-            }
-            i = lt;
-            continue;
+        } else {
+            found = Some(cents);
+            first = hit.text;
         }
-        i += 1;
+        pos = hit.next;
     }
-    None
 }
 
-fn push_facturx_mismatch(l: &mut L, elem: &[u8], got: &[u8], expect: i64) {
-    let mut msg: Vec<u8> = Vec::with_capacity(160);
+fn push_cents(msg: &mut Vec<u8>, v: i64) {
+    if v < 0 { msg.push(b'-'); }
+    let a = if v < 0 { 0 - v } else { v };
+    util::push_uint(msg, (a / 100) as u64);
+    msg.push(b'.');
+    msg.push(b'0' + ((a % 100) / 10) as u8);
+    msg.push(b'0' + (a % 10) as u8);
+}
+
+/// Start a "Factur-X XML <elem> (<got>)" diagnostic.
+fn facturx_amount_msg(elem: &[u8], got: &[u8]) -> Vec<u8> {
+    let mut msg: Vec<u8> = Vec::with_capacity(200);
     push(&mut msg, b"Factur-X XML ");
     push(&mut msg, elem);
     push(&mut msg, b" (");
     push_printable(&mut msg, got);
-    push(&mut msg, b") does not match the invoice's visible Total TTC (");
-    if expect < 0 { msg.push(b'-'); }
-    let a = if expect < 0 { 0 - expect } else { expect };
-    util::push_uint(&mut msg, (a / 100) as u64);
-    msg.push(b'.');
-    msg.push(b'0' + ((a % 100) / 10) as u8);
-    msg.push(b'0' + (a % 10) as u8);
-    push(&mut msg, b"), 0-cent tolerance");
-    l.issues.push(model::issue(true, model::I_MATH, 0, 0, 0, msg.as_slice()));
+    push(&mut msg, b")");
+    msg
 }
 
-/// Factur-X consistency: the machine-readable totals in the attached CII XML
-/// (GrandTotalAmount and, when present, DuePayableAmount) must equal the total the
-/// invoice preset computed and printed. A disagreement is a math_mismatch error, so no
-/// PDF is written. Skipped when there is no computed total (non-invoice documents) or
-/// when the invoice already has errors.
+fn push_facturx_math(l: &mut L, msg: &[u8]) {
+    l.issues.push(model::issue(true, model::I_MATH, 0, 0, 0, msg));
+}
+
+/// Factur-X consistency between the totals in the attached CII XML and the total the
+/// invoice computed and printed:
+/// - GrandTotalAmount, when present, must equal the invoice total;
+/// - DuePayableAmount, when present, must equal GrandTotalAmount - TotalPrepaidAmount +
+///   RoundingAmount (EN 16931 BR-CO-16; the last two default to 0, and the invoice total
+///   stands in for an absent GrandTotalAmount).
+/// A disagreement is a math_mismatch error, so no PDF is written. Skipped when there is no
+/// computed total (non-invoice documents) or when the invoice already has errors.
 pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
     let expect = match invoice_total {
         Some(t) => t,
@@ -758,13 +874,93 @@ pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
     if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
         return;
     }
-    let bad_grand = find_xml_amount_mismatch(l.attach_xml.as_slice(), b"GrandTotalAmount", expect);
-    let bad_due = find_xml_amount_mismatch(l.attach_xml.as_slice(), b"DuePayableAmount", expect);
+    let grand = find_xml_amount(l.attach_xml.as_slice(), b"GrandTotalAmount");
+    let due = find_xml_amount(l.attach_xml.as_slice(), b"DuePayableAmount");
+    let prepaid = find_xml_amount(l.attach_xml.as_slice(), b"TotalPrepaidAmount");
+    let rounding = find_xml_amount(l.attach_xml.as_slice(), b"RoundingAmount");
+
+    let mut base = expect;
+    let mut base_name: &[u8] = b"Total TTC";
+    let mut bad_grand: Option<Vec<u8>> = None;
+    match grand {
+        Ok(Some(g)) => {
+            base = g;
+            base_name = b"GrandTotalAmount";
+            if g != expect {
+                let mut got: Vec<u8> = Vec::new();
+                push_cents(&mut got, g);
+                bad_grand = Some(got);
+            }
+        }
+        // Validation saw one of the two amounts, so finding neither here means malformed XML.
+        Ok(None) => {
+            if let Ok(None) = due { bad_grand = Some(util::to_vec(b"not found")); }
+        }
+        Err(got) => bad_grand = Some(got),
+    }
     if let Some(got) = bad_grand {
-        push_facturx_mismatch(l, b"GrandTotalAmount", got.as_slice(), expect);
+        let mut msg = facturx_amount_msg(b"GrandTotalAmount", got.as_slice());
+        push(&mut msg, b" does not match the invoice's visible Total TTC (");
+        push_cents(&mut msg, expect);
+        push(&mut msg, b"), 0-cent tolerance");
+        push_facturx_math(l, msg.as_slice());
+    }
+
+    let mut terms_ok = true;
+    let mut prepaid_cents: i64 = 0;
+    let mut rounding_cents: i64 = 0;
+    match prepaid {
+        Ok(Some(c)) => prepaid_cents = c,
+        Ok(None) => {}
+        Err(got) => {
+            terms_ok = false;
+            let mut msg = facturx_amount_msg(b"TotalPrepaidAmount", got.as_slice());
+            push(&mut msg, b" is not a single valid amount");
+            push_facturx_math(l, msg.as_slice());
+        }
+    }
+    match rounding {
+        Ok(Some(c)) => rounding_cents = c,
+        Ok(None) => {}
+        Err(got) => {
+            terms_ok = false;
+            let mut msg = facturx_amount_msg(b"RoundingAmount", got.as_slice());
+            push(&mut msg, b" is not a single valid amount");
+            push_facturx_math(l, msg.as_slice());
+        }
+    }
+
+    let want_due = base - prepaid_cents + rounding_cents;
+    let mut bad_due: Option<Vec<u8>> = None;
+    match due {
+        Ok(Some(d)) => {
+            if terms_ok && d != want_due {
+                let mut got: Vec<u8> = Vec::new();
+                push_cents(&mut got, d);
+                bad_due = Some(got);
+            }
+        }
+        Ok(None) => {}
+        Err(got) => bad_due = Some(got),
     }
     if let Some(got) = bad_due {
-        push_facturx_mismatch(l, b"DuePayableAmount", got.as_slice(), expect);
+        let mut msg = facturx_amount_msg(b"DuePayableAmount", got.as_slice());
+        if terms_ok {
+            push(&mut msg, b" does not match ");
+            push(&mut msg, base_name);
+            push(&mut msg, b" - TotalPrepaidAmount + RoundingAmount (");
+            push_cents(&mut msg, base);
+            push(&mut msg, b" - ");
+            push_cents(&mut msg, prepaid_cents);
+            push(&mut msg, b" + ");
+            push_cents(&mut msg, rounding_cents);
+            push(&mut msg, b" = ");
+            push_cents(&mut msg, want_due);
+            push(&mut msg, b"), 0-cent tolerance");
+        } else {
+            push(&mut msg, b" is not a single valid amount");
+        }
+        push_facturx_math(l, msg.as_slice());
     }
 }
 
@@ -794,6 +990,32 @@ fn xml_unescape(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Text of the element whose content starts at `start`, trimmed, with the index of the '<' of
+/// its end tag. Comments and processing instructions are dropped and CDATA is kept as
+/// written. None when the element has child elements or is unterminated.
+fn xml_plain_text(xml: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = start;
+    loop {
+        let lt = match find_bytes(xml, b"<", i) {
+            Some(p) => p,
+            None => return None,
+        };
+        push(&mut out, xml_unescape(&xml[i..lt]).as_slice());
+        if lt + 1 < xml.len() && xml[lt + 1] == b'/' {
+            return Some((util::to_vec(trim_xml_ws(out.as_slice())), lt));
+        }
+        let next = match skip_xml_misc(xml, lt) {
+            Some(n) => n,
+            None => return None,
+        };
+        if xml[lt + 1] == b'!' && xml[lt + 2] == b'[' && next >= lt + 12 {
+            push(&mut out, &xml[lt + 9..next - 3]);
+        }
+        i = next;
+    }
+}
+
 /// Find the next `<[prefix:]local>text</...>` element at or after `start` and return its
 /// trimmed text. With `direct_only`, only elements at nesting depth 0 relative to `start`
 /// are considered (children of the element whose body `xml` is). `bad` is set when the
@@ -806,17 +1028,9 @@ fn xml_next_text(xml: &[u8], local: &[u8], start: usize, direct_only: bool) -> X
             i += 1;
             continue;
         }
-        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
-            match find_bytes(xml, b"-->", i + 4) {
-                Some(end) => { i = end + 3; continue; }
-                None => break,
-            }
-        }
-        if i + 9 <= xml.len() && &xml[i..i + 9] == b"<![CDATA[" {
-            match find_bytes(xml, b"]]>", i + 9) {
-                Some(end) => { i = end + 3; continue; }
-                None => break,
-            }
+        if let Some(next) = skip_xml_misc(xml, i) {
+            i = next;
+            continue;
         }
         if i + 1 < xml.len() && xml[i + 1] == b'/' {
             depth -= 1;
@@ -832,7 +1046,7 @@ fn xml_next_text(xml: &[u8], local: &[u8], start: usize, direct_only: bool) -> X
             i += 1;
             continue;
         }
-        let gt = match find_bytes(xml, b">", j) {
+        let gt = match find_xml_tag_end(xml, j) {
             Some(g) => g,
             None => break,
         };
@@ -844,14 +1058,10 @@ fn xml_next_text(xml: &[u8], local: &[u8], start: usize, direct_only: bool) -> X
             if self_closing {
                 return XmlHit { found: true, bad: false, text: Vec::new(), next: gt + 1 };
             }
-            let lt = match find_bytes(xml, b"<", gt + 1) {
-                Some(p) => p,
-                None => return XmlHit { found: true, bad: true, text: Vec::new(), next: xml.len() },
+            return match xml_plain_text(xml, gt + 1) {
+                Some((text, next)) => XmlHit { found: true, bad: false, text: text, next: next },
+                None => XmlHit { found: true, bad: true, text: Vec::new(), next: gt + 1 },
             };
-            if lt + 1 >= xml.len() || xml[lt + 1] != b'/' {
-                return XmlHit { found: true, bad: true, text: Vec::new(), next: lt };
-            }
-            return XmlHit { found: true, bad: false, text: xml_unescape(trim_xml_ws(&xml[gt + 1..lt])), next: lt };
         }
         if !self_closing {
             depth += 1;

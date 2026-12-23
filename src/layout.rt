@@ -47,6 +47,8 @@ pub struct L {
     pub attach_xml: Vec<u8>,
     pub attach_name: Vec<u8>,
     pub facturx: bool,
+    /// Conformance level detected when the Factur-X XML was validated.
+    pub facturx_level: &'static [u8],
 }
 
 pub fn new_state() -> L {
@@ -56,7 +58,7 @@ pub fn new_state() -> L {
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
         col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
         font_reg: None, font_bold: None, verify_totals: false, locale: 0, compress_mode: 0,
-        images: Vec::new(), image_bytes: 0, attach_xml: Vec::new(), attach_name: Vec::new(), facturx: false,
+        images: Vec::new(), image_bytes: 0, attach_xml: Vec::new(), attach_name: Vec::new(), facturx: false, facturx_level: b"",
     }
 }
 
