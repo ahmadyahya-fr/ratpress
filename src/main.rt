@@ -399,6 +399,7 @@ fn is_xml_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 
+/// Bytes from 0x80 up belong to UTF-8 encoded characters, which count as name characters.
 fn is_xml_name_char(b: u8) -> bool {
     (b >= b'a' && b <= b'z')
         || (b >= b'A' && b <= b'Z')
@@ -406,6 +407,11 @@ fn is_xml_name_char(b: u8) -> bool {
         || b == b'_'
         || b == b'-'
         || b == b'.'
+        || b >= 0x80
+}
+
+fn is_xml_name_start(b: u8) -> bool {
+    is_xml_name_char(b) && b != b'-' && b != b'.' && !(b >= b'0' && b <= b'9')
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -423,90 +429,206 @@ fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
 }
 
 /// When the '<' at `i` opens a comment, CDATA section or processing instruction, return the
-/// index just past it (the end of `xml` when it is unterminated).
-fn skip_xml_misc(xml: &[u8], i: usize) -> Option<usize> {
+/// index just past it. One that is unterminated, or a comment holding "--", is an error.
+fn skip_xml_misc(xml: &[u8], i: usize) -> Result<Option<usize>, &'static [u8]> {
     let rest = &xml[i..];
-    let (open_len, close): (usize, &[u8]) = if rest.len() >= 4 && &rest[..4] == b"<!--" {
-        (4, b"-->")
-    } else if rest.len() >= 9 && &rest[..9] == b"<![CDATA[" {
-        (9, b"]]>")
-    } else if rest.len() >= 2 && rest[1] == b'?' {
-        (2, b"?>")
-    } else {
-        return None;
-    };
-    match find_bytes(xml, close, i + open_len) {
-        Some(end) => Some(end + close.len()),
-        None => Some(xml.len()),
+    if rest.len() >= 4 && &rest[..4] == b"<!--" {
+        return match find_bytes(xml, b"--", i + 4) {
+            Some(end) if end + 2 < xml.len() && xml[end + 2] == b'>' => Ok(Some(end + 3)),
+            Some(_) => Err(b"attach_xml is not well-formed XML: malformed comment ('--' inside a comment)"),
+            None => Err(b"attach_xml is not well-formed XML: unterminated comment"),
+        };
+    }
+    if rest.len() >= 9 && &rest[..9] == b"<![CDATA[" {
+        return match find_bytes(xml, b"]]>", i + 9) {
+            Some(end) => Ok(Some(end + 3)),
+            None => Err(b"attach_xml is not well-formed XML: unterminated CDATA section"),
+        };
+    }
+    if rest.len() >= 2 && rest[1] == b'?' {
+        if rest.len() < 3 || !is_xml_name_start(rest[2]) {
+            return Err(b"attach_xml is not well-formed XML: processing instruction without a name");
+        }
+        return match find_bytes(xml, b"?>", i + 2) {
+            Some(end) => Ok(Some(end + 2)),
+            None => Err(b"attach_xml is not well-formed XML: unterminated processing instruction"),
+        };
+    }
+    Ok(None)
+}
+
+/// Skip the whitespace, comments and processing instructions allowed before and after the
+/// root element.
+fn skip_xml_outside_root(xml: &[u8], start: usize) -> Result<usize, &'static [u8]> {
+    let mut i = start;
+    loop {
+        while i < xml.len() && is_xml_ws(xml[i]) { i += 1; }
+        // CDATA ("<![") is character data, so it is not allowed here.
+        if i + 2 >= xml.len() || xml[i] != b'<' || xml[i + 2] == b'[' {
+            return Ok(i);
+        }
+        match skip_xml_misc(xml, i)? {
+            Some(next) => i = next,
+            None => return Ok(i),
+        }
     }
 }
 
-/// Index of the '>' that ends a tag, ignoring any '>' inside quoted attribute values.
-fn find_xml_tag_end(xml: &[u8], start: usize) -> Option<usize> {
-    let mut quote: u8 = 0;
+struct XmlTag<'a> {
+    name: &'a [u8],
+    closing: bool,
+    self_closing: bool,
+    /// Index of the '<' and index just past the '>'.
+    start: usize,
+    end: usize,
+}
+
+fn skip_xml_name(xml: &[u8], start: usize) -> usize {
     let mut i = start;
-    while i < xml.len() {
-        let c = xml[i];
-        if quote != 0 {
-            if c == quote { quote = 0; }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b'>' {
-            return Some(i);
+    while i < xml.len() && (is_xml_name_char(xml[i]) || xml[i] == b':') { i += 1; }
+    i
+}
+
+/// Next start or end tag at or after `start`, skipping text, comments, CDATA sections and
+/// processing instructions. Ok(None) when there is none left; malformed markup is an error.
+fn next_xml_tag<'a>(xml: &'a [u8], start: usize) -> Result<Option<XmlTag<'a>>, &'static [u8]> {
+    let mut lt = start;
+    loop {
+        let text_start = lt;
+        while lt < xml.len() && xml[lt] != b'<' {
+            if xml[lt] == b'>' && lt >= text_start + 2 && xml[lt - 1] == b']' && xml[lt - 2] == b']' {
+                return Err(b"attach_xml is not well-formed XML: ']]>' outside a CDATA section");
+            }
+            lt += 1;
+        }
+        if lt >= xml.len() {
+            return Ok(None);
+        }
+        match skip_xml_misc(xml, lt)? {
+            Some(next) => lt = next,
+            None => break,
+        }
+    }
+    let closing = lt + 1 < xml.len() && xml[lt + 1] == b'/';
+    let name_start = if closing { lt + 2 } else { lt + 1 };
+    let name_end = skip_xml_name(xml, name_start);
+    let name = &xml[name_start..name_end];
+    if name.len() == 0 || (name[0] != b':' && !is_xml_name_start(name[0])) {
+        return Err(b"attach_xml is not well-formed XML: '<' does not start a valid tag");
+    }
+    let mut i = name_end;
+    loop {
+        let gap = i;
+        while i < xml.len() && is_xml_ws(xml[i]) { i += 1; }
+        if i >= xml.len() {
+            return Err(b"attach_xml is not well-formed XML: unterminated tag");
+        }
+        if xml[i] == b'>' {
+            return Ok(Some(XmlTag { name: name, closing: closing, self_closing: false, start: lt, end: i + 1 }));
+        }
+        if closing {
+            return Err(b"attach_xml is not well-formed XML: malformed end tag");
+        }
+        if xml[i] == b'/' && i + 1 < xml.len() && xml[i + 1] == b'>' {
+            return Ok(Some(XmlTag { name: name, closing: false, self_closing: true, start: lt, end: i + 2 }));
+        }
+        // Attribute: whitespace, name, '=', quoted value without '<'.
+        let attr_end = skip_xml_name(xml, i);
+        if i == gap || attr_end == i || (xml[i] != b':' && !is_xml_name_start(xml[i])) {
+            return Err(b"attach_xml is not well-formed XML: malformed start tag");
+        }
+        i = attr_end;
+        while i < xml.len() && is_xml_ws(xml[i]) { i += 1; }
+        if i >= xml.len() || xml[i] != b'=' {
+            return Err(b"attach_xml is not well-formed XML: attribute without a value");
+        }
+        i += 1;
+        while i < xml.len() && is_xml_ws(xml[i]) { i += 1; }
+        if i >= xml.len() || (xml[i] != b'"' && xml[i] != b'\'') {
+            return Err(b"attach_xml is not well-formed XML: attribute value is not quoted");
+        }
+        let quote = xml[i];
+        i += 1;
+        while i < xml.len() && xml[i] != quote && xml[i] != b'<' { i += 1; }
+        if i >= xml.len() || xml[i] != quote {
+            return Err(b"attach_xml is not well-formed XML: unterminated attribute value or '<' inside one");
         }
         i += 1;
     }
-    None
 }
 
-fn skip_xml_prolog(data: &[u8]) -> Option<usize> {
-    let mut i: usize = 0;
-    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-        i = 3;
-    }
-    loop {
-        while i < data.len() && is_xml_ws(data[i]) {
-            i += 1;
-        }
-        if i + 2 <= data.len() && data[i] == b'<' && data[i + 1] == b'?' {
-            match find_bytes(data, b"?>", i + 2) {
-                Some(end) => { i = end + 2; continue; }
-                None => return None,
-            }
-        }
-        if i + 4 <= data.len() && &data[i..i + 4] == b"<!--" {
-            match find_bytes(data, b"-->", i + 4) {
-                Some(end) => { i = end + 3; continue; }
-                None => return None,
-            }
-        }
-        break;
-    }
-    if i < data.len() && data[i] == b'<' { Some(i) } else { None }
+struct XmlElem<'a> {
+    /// Everything between the start and end tags; empty for a self-closing element.
+    body: &'a [u8],
+    self_closing: bool,
 }
 
-fn trim_xml_trailing(data: &[u8]) -> usize {
-    let mut end = data.len();
-    loop {
-        while end > 0 && is_xml_ws(data[end - 1]) {
-            end -= 1;
+/// The parts of a CII document that the Factur-X checks read, each at its exact place.
+struct FacturxXml<'a> {
+    root: XmlTag<'a>,
+    /// Children of the root: ExchangedDocumentContext and ExchangedDocument.
+    contexts: Vec<XmlElem<'a>>,
+    documents: Vec<XmlElem<'a>>,
+    has_trade: bool,
+    /// SupplyChainTradeTransaction/ApplicableHeaderTradeSettlement.
+    settlements: Vec<XmlElem<'a>>,
+}
+
+/// Check that the markup of the whole document is well-formed (every tag, comment, CDATA
+/// section and processing instruction complete, every end tag matching its start tag, a
+/// single root element) and pick out its Factur-X sections in the same pass. Namespaces,
+/// entities and character ranges are not checked.
+fn parse_facturx_xml<'a>(xml: &'a [u8]) -> Result<FacturxXml<'a>, &'static [u8]> {
+    let bom = xml.len() >= 3 && xml[0] == 0xEF && xml[1] == 0xBB && xml[2] == 0xBF;
+    let root_start = skip_xml_outside_root(xml, if bom { 3 } else { 0 })?;
+    let root = match next_xml_tag(xml, root_start)? {
+        Some(t) if !t.closing && t.start == root_start => t,
+        _ => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
+    };
+    // Name and body start of the open elements.
+    let mut open: Vec<(&'a [u8], usize)> = Vec::new();
+    if !root.self_closing { open.push((root.name, root.end)); }
+    let mut i = root.end;
+    let mut fx = FacturxXml { root: root, contexts: Vec::new(), documents: Vec::new(), has_trade: false, settlements: Vec::new() };
+    while open.len() > 0 {
+        let tag = match next_xml_tag(xml, i)? {
+            Some(t) => t,
+            None => return Err(b"attach_xml is not well-formed XML: an element has no end tag"),
+        };
+        i = tag.end;
+        if !tag.closing && !tag.self_closing {
+            open.push((tag.name, tag.end));
+            continue;
         }
-        if end >= 7 && &data[end - 3..end] == b"-->" {
-            let mut j = end - 3;
-            let mut found = false;
-            while j >= 4 {
-                if &data[j - 4..j] == b"<!--" {
-                    end = j - 4;
-                    found = true;
-                    break;
-                }
-                j -= 1;
+        let mut elem = XmlElem { body: &xml[..0], self_closing: tag.self_closing };
+        if tag.closing {
+            let (name, body_start) = open[open.len() - 1];
+            if name != tag.name {
+                return Err(b"attach_xml is not well-formed XML: an end tag does not match its start tag");
             }
-            if found { continue; }
+            elem.body = &xml[body_start..tag.start];
+            open.pop();
         }
-        break;
+        // `open` now holds the ancestors of the element that just ended.
+        if open.len() == 1 {
+            if matches_local_name(tag.name, b"ExchangedDocumentContext") {
+                fx.contexts.push(elem);
+            } else if matches_local_name(tag.name, b"ExchangedDocument") {
+                fx.documents.push(elem);
+            } else if tag.closing && matches_local_name(tag.name, b"SupplyChainTradeTransaction") {
+                fx.has_trade = true;
+            }
+        } else if open.len() == 2
+            && matches_local_name(tag.name, b"ApplicableHeaderTradeSettlement")
+            && matches_local_name(open[1].0, b"SupplyChainTradeTransaction")
+        {
+            fx.settlements.push(elem);
+        }
     }
-    end
+    if skip_xml_outside_root(xml, i)? != xml.len() {
+        return Err(b"attach_xml is not well-formed XML: content after the root element");
+    }
+    Ok(fx)
 }
 
 fn matches_local_name(tag: &[u8], local: &[u8]) -> bool {
@@ -529,51 +651,58 @@ fn matches_local_name(tag: &[u8], local: &[u8]) -> bool {
     false
 }
 
-/// Check that `hay` contains both an opening tag `<[prefix:]local[ws|>]`
-/// and a closing tag `</[prefix:]local[ws]*>`.
-fn has_xml_element(hay: &[u8], local: &[u8]) -> bool {
-    let mut has_open = false;
-    let mut has_close = false;
-    let mut i: usize = 0;
-    while i < hay.len() {
-        if hay[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_xml_misc(hay, i) {
-            i = next;
-            continue;
-        }
-        let closing = i + 1 < hay.len() && hay[i + 1] == b'/';
-        let name_start = if closing { i + 2 } else { i + 1 };
-        let mut j = name_start;
-        while j < hay.len() && (is_xml_name_char(hay[j]) || hay[j] == b':') {
-            j += 1;
-        }
-        if j > name_start && j < hay.len() {
-            let tag = &hay[name_start..j];
-            if matches_local_name(tag, local) {
-                if closing {
-                    let mut k = j;
-                    while k < hay.len() && is_xml_ws(hay[k]) { k += 1; }
-                    if k < hay.len() && hay[k] == b'>' {
-                        has_close = true;
-                    }
-                } else if is_xml_ws(hay[j]) || hay[j] == b'>' {
-                    if let Some(gt) = find_bytes(hay, b">", j) {
-                        if gt > name_start && hay[gt - 1] != b'/' {
-                            has_open = true;
-                        }
+/// The `<[prefix:]local>` elements that are direct children of `parents`.
+fn xml_children<'a>(parents: &[XmlElem<'a>], local: &[u8]) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
+    let mut found: Vec<XmlElem<'a>> = Vec::new();
+    for parent in parents.iter() {
+        let xml = parent.body;
+        let mut depth: usize = 0;
+        let mut body_start: Option<usize> = None;
+        let mut i: usize = 0;
+        while let Some(tag) = next_xml_tag(xml, i)? {
+            i = tag.end;
+            if tag.closing {
+                if depth == 0 {
+                    return Err(b"attach_xml is not well-formed XML: an end tag does not match its start tag");
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(b) = body_start {
+                        found.push(XmlElem { body: &xml[b..tag.start], self_closing: false });
+                        body_start = None;
                     }
                 }
+                continue;
+            }
+            let hit = depth == 0 && matches_local_name(tag.name, local);
+            if tag.self_closing {
+                if hit { found.push(XmlElem { body: &xml[..0], self_closing: true }); }
+            } else {
+                if hit { body_start = Some(tag.end); }
+                depth += 1;
             }
         }
-        if has_open && has_close {
-            return true;
-        }
-        i += 1;
     }
-    false
+    Ok(found)
+}
+
+/// Whether one of the elements is written with a start and an end tag.
+fn has_xml_body(elems: &[XmlElem]) -> bool {
+    elems.iter().any(|e| !e.self_closing)
+}
+
+/// The header monetary summation (always one element), the only place the invoice totals are
+/// read from: EXTENDED invoices also carry a GrandTotalAmount per line. More than one is
+/// ambiguous.
+fn facturx_header_summation<'a>(fx: &FacturxXml<'a>) -> Result<Vec<XmlElem<'a>>, &'static [u8]> {
+    let sums = xml_children(fx.settlements.as_slice(), b"SpecifiedTradeSettlementHeaderMonetarySummation")?;
+    if sums.len() > 1 {
+        return Err(b"attach_xml is ambiguous: more than one SpecifiedTradeSettlementHeaderMonetarySummation");
+    }
+    if sums.len() == 0 {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SpecifiedTradeSettlementHeaderMonetarySummation (GrandTotalAmount or DuePayableAmount)");
+    }
+    Ok(sums)
 }
 
 /// Factur-X conformance level (as written to the XMP metadata) for a guideline URN.
@@ -589,65 +718,21 @@ fn facturx_level(urn: &[u8]) -> Option<&'static [u8]> {
 /// Conformance level declared by the XML: the `<ID>` of
 /// `<CrossIndustryInvoice>/<ExchangedDocumentContext>/<GuidelineSpecifiedDocumentContextParameter>`,
 /// matched exactly. A missing, unknown or ambiguous guideline is an error, never a default.
-fn detect_facturx_level(xml: &[u8]) -> Result<&'static [u8], &'static [u8]> {
+fn detect_facturx_level(fx: &FacturxXml) -> Result<&'static [u8], &'static [u8]> {
+    let guides = xml_children(fx.contexts.as_slice(), b"GuidelineSpecifiedDocumentContextParameter")?;
+    let ids = xml_children(guides.as_slice(), b"ID")?;
     let mut urn: Option<Vec<u8>> = None;
-    let mut depth: usize = 0;
-    // Depth of the children of the open context / guideline element, 0 when outside of it.
-    let mut in_ctx: usize = 0;
-    let mut in_guide: usize = 0;
-    let mut i: usize = 0;
-    while i < xml.len() {
-        if xml[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_xml_misc(xml, i) {
-            i = next;
-            continue;
-        }
-        if i + 1 < xml.len() && xml[i + 1] == b'/' {
-            if in_guide == depth { in_guide = 0; }
-            if in_ctx == depth { in_ctx = 0; }
-            if depth > 0 { depth -= 1; }
-            i += 2;
-            continue;
-        }
-        let name_start = i + 1;
-        let mut j = name_start;
-        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
-            j += 1;
-        }
-        let gt = match find_xml_tag_end(xml, j) {
-            Some(g) => g,
-            None => break,
+    for id in ids.iter() {
+        let text = match xml_plain_text(id.body) {
+            Some(t) => t,
+            None => return Err(b"attach_xml has a malformed Factur-X guideline ID: GuidelineSpecifiedDocumentContextParameter/ID must hold plain text"),
         };
-        let name = &xml[name_start..j];
-        let self_closing = xml[gt - 1] == b'/';
-        if in_guide > 0 && in_guide == depth && matches_local_name(name, b"ID") {
-            let text = if self_closing {
-                Vec::new()
-            } else {
-                match xml_plain_text(xml, gt + 1) {
-                    Some((t, _)) => t,
-                    None => return Err(b"attach_xml has a malformed Factur-X guideline ID: GuidelineSpecifiedDocumentContextParameter/ID must hold plain text"),
-                }
-            };
-            if let Some(first) = &urn {
-                if first.as_slice() != text.as_slice() {
-                    return Err(b"attach_xml has conflicting Factur-X guideline IDs: GuidelineSpecifiedDocumentContextParameter/ID appears more than once with different values");
-                }
-            }
-            urn = Some(text);
-        }
-        if !self_closing {
-            depth += 1;
-            if depth == 2 && matches_local_name(name, b"ExchangedDocumentContext") {
-                in_ctx = 2;
-            } else if in_ctx > 0 && depth == in_ctx + 1 && matches_local_name(name, b"GuidelineSpecifiedDocumentContextParameter") {
-                in_guide = depth;
+        if let Some(first) = &urn {
+            if first.as_slice() != text.as_slice() {
+                return Err(b"attach_xml has conflicting Factur-X guideline IDs: GuidelineSpecifiedDocumentContextParameter/ID appears more than once with different values");
             }
         }
-        i = gt + 1;
+        urn = Some(text);
     }
     let found = match urn {
         Some(u) => u,
@@ -661,61 +746,35 @@ fn detect_facturx_level(xml: &[u8]) -> Result<&'static [u8], &'static [u8]> {
 
 /// Check the CII structure and return the Factur-X conformance level.
 fn validate_facturx_xml(data: &[u8]) -> Result<&'static [u8], &'static [u8]> {
-    let root_start = match skip_xml_prolog(data) {
-        Some(pos) => pos,
-        None => return Err(b"attach_xml is not valid XML: missing root CrossIndustryInvoice element"),
-    };
-    let end = trim_xml_trailing(data);
-    if end <= root_start + 2 {
-        return Err(b"attach_xml is not valid XML: truncated root element");
-    }
-    let mut name_end = root_start + 1;
-    while name_end < end && (is_xml_name_char(data[name_end]) || data[name_end] == b':') {
-        name_end += 1;
-    }
-    let root_name = &data[root_start + 1..name_end];
-    if !matches_local_name(root_name, b"CrossIndustryInvoice") {
+    let fx = parse_facturx_xml(data)?;
+    if !matches_local_name(fx.root.name, b"CrossIndustryInvoice") {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: root element must be CrossIndustryInvoice");
     }
-    if name_end >= end || (!is_xml_ws(data[name_end]) && data[name_end] != b'>') {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: malformed root start tag");
-    }
-    let open_gt = match find_bytes(&data[..end], b">", name_end) {
-        Some(p) => p,
-        None => return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: unclosed root start tag"),
-    };
-    if open_gt > root_start && data[open_gt - 1] == b'/' {
+    if fx.root.self_closing {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: empty self-closing root element");
     }
-    let open_tag = &data[root_start..open_gt + 1];
-    if !contains_bytes(open_tag, b"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100") {
+    if !contains_bytes(&data[fx.root.start..fx.root.end], b"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100") {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing UN/CEFACT CII namespace");
     }
-    let mut close_tag: Vec<u8> = Vec::with_capacity(root_name.len() + 3);
-    close_tag.push(b'<');
-    close_tag.push(b'/');
-    util::push(&mut close_tag, root_name);
-    close_tag.push(b'>');
-    if end < open_gt + 1 + close_tag.len() || &data[end - close_tag.len()..end] != close_tag.as_slice() {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing matching closing CrossIndustryInvoice tag");
-    }
-    let body = &data[open_gt + 1..end - close_tag.len()];
-    if !has_xml_element(body, b"ExchangedDocumentContext") {
+    if !has_xml_body(fx.contexts.as_slice()) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocumentContext");
     }
-    if !has_xml_element(body, b"ExchangedDocument") {
+    if !has_xml_body(fx.documents.as_slice()) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ExchangedDocument");
     }
-    if !has_xml_element(body, b"SupplyChainTradeTransaction") {
+    if !fx.has_trade {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing SupplyChainTradeTransaction");
     }
-    if !has_xml_element(body, b"ApplicableHeaderTradeSettlement") {
+    if !has_xml_body(fx.settlements.as_slice()) {
         return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing ApplicableHeaderTradeSettlement");
     }
-    if !has_xml_element(body, b"GrandTotalAmount") && !has_xml_element(body, b"DuePayableAmount") {
-        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing GrandTotalAmount or DuePayableAmount");
+    let sums = facturx_header_summation(&fx)?;
+    let grand = xml_children(sums.as_slice(), b"GrandTotalAmount")?;
+    let due = xml_children(sums.as_slice(), b"DuePayableAmount")?;
+    if !has_xml_body(grand.as_slice()) && !has_xml_body(due.as_slice()) {
+        return Err(b"attach_xml is not a valid Factur-X CrossIndustryInvoice XML: missing GrandTotalAmount or DuePayableAmount in SpecifiedTradeSettlementHeaderMonetarySummation");
     }
-    detect_facturx_level(data)
+    detect_facturx_level(&fx)
 }
 
 pub fn apply_attach_xml_checked(l: &mut L, path: &[u8], facturx: bool) -> Result<(), &'static [u8]> {
@@ -795,27 +854,27 @@ fn parse_xml_amount_cents(raw: &[u8]) -> Option<i64> {
     if neg { Some(0 - total) } else { Some(total) }
 }
 
-/// The amount, in cents, held by every `<[prefix:]local>amount</...>` element in `xml`:
-/// Ok(None) when there is none, Err with the offending text when one is not a valid amount
-/// or when they disagree.
-fn find_xml_amount(xml: &[u8], local: &[u8]) -> Result<Option<i64>, Vec<u8>> {
+/// The amount, in cents, held by every `<[prefix:]local>amount</...>` directly inside the
+/// header monetary summation `sums`: Ok(None) when there is none, Err with the offending text
+/// when one is not a valid amount or when they disagree.
+fn find_xml_amount(sums: &[XmlElem], local: &[u8]) -> Result<Option<i64>, Vec<u8>> {
+    let elems = match xml_children(sums, local) {
+        Ok(e) => e,
+        Err(_) => return Err(util::to_vec(b"malformed XML")),
+    };
     let mut found: Option<i64> = None;
     let mut first: Vec<u8> = Vec::new();
-    let mut pos: usize = 0;
-    loop {
-        let hit = xml_next_text(xml, local, pos, false);
-        if !hit.found {
-            return Ok(found);
-        }
-        if hit.bad {
-            return Err(util::to_vec(b"not a plain amount"));
-        }
-        if hit.text.len() == 0 {
+    for e in elems.iter() {
+        let text = match xml_plain_text(e.body) {
+            Some(t) => t,
+            None => return Err(util::to_vec(b"not a plain amount")),
+        };
+        if text.len() == 0 {
             return Err(util::to_vec(b"empty element"));
         }
-        let cents = match parse_xml_amount_cents(hit.text.as_slice()) {
+        let cents = match parse_xml_amount_cents(text.as_slice()) {
             Some(c) => c,
-            None => return Err(hit.text),
+            None => return Err(text),
         };
         if let Some(prev) = found {
             if prev != cents {
@@ -823,21 +882,22 @@ fn find_xml_amount(xml: &[u8], local: &[u8]) -> Result<Option<i64>, Vec<u8>> {
                 push(&mut both, b"conflicting values ");
                 push(&mut both, first.as_slice());
                 push(&mut both, b" and ");
-                push(&mut both, hit.text.as_slice());
+                push(&mut both, text.as_slice());
                 return Err(both);
             }
         } else {
             found = Some(cents);
-            first = hit.text;
+            first = text;
         }
-        pos = hit.next;
     }
+    Ok(found)
 }
 
 fn push_cents(msg: &mut Vec<u8>, v: i64) {
     if v < 0 { msg.push(b'-'); }
-    let a = if v < 0 { 0 - v } else { v };
-    util::push_uint(msg, (a / 100) as u64);
+    // Negate v + 1 so that i64::MIN does not overflow.
+    let a: u64 = if v < 0 { (0 - (v + 1)) as u64 + 1 } else { v as u64 };
+    util::push_uint(msg, a / 100);
     msg.push(b'.');
     msg.push(b'0' + ((a % 100) / 10) as u8);
     msg.push(b'0' + (a % 10) as u8);
@@ -874,10 +934,21 @@ pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
     if !l.facturx || l.attach_xml.len() == 0 || count_errors(&l.issues) > 0 {
         return;
     }
-    let grand = find_xml_amount(l.attach_xml.as_slice(), b"GrandTotalAmount");
-    let due = find_xml_amount(l.attach_xml.as_slice(), b"DuePayableAmount");
-    let prepaid = find_xml_amount(l.attach_xml.as_slice(), b"TotalPrepaidAmount");
-    let rounding = find_xml_amount(l.attach_xml.as_slice(), b"RoundingAmount");
+    let parsed = match parse_facturx_xml(l.attach_xml.as_slice()) {
+        Ok(fx) => facturx_header_summation(&fx),
+        Err(msg) => Err(msg),
+    };
+    let sums = match parsed {
+        Ok(s) => s,
+        Err(msg) => {
+            push_facturx_math(l, msg);
+            return;
+        }
+    };
+    let grand = find_xml_amount(sums.as_slice(), b"GrandTotalAmount");
+    let due = find_xml_amount(sums.as_slice(), b"DuePayableAmount");
+    let prepaid = find_xml_amount(sums.as_slice(), b"TotalPrepaidAmount");
+    let rounding = find_xml_amount(sums.as_slice(), b"RoundingAmount");
 
     let mut base = expect;
     let mut base_name: &[u8] = b"Total TTC";
@@ -930,11 +1001,12 @@ pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
         }
     }
 
-    let want_due = base - prepaid_cents + rounding_cents;
+    // XML amounts have at most 15 integer digits, so only adding the invoice total can overflow.
+    let want_due = util::checked_add_i64(base, rounding_cents - prepaid_cents);
     let mut bad_due: Option<Vec<u8>> = None;
     match due {
         Ok(Some(d)) => {
-            if terms_ok && d != want_due {
+            if terms_ok && want_due != Some(d) {
                 let mut got: Vec<u8> = Vec::new();
                 push_cents(&mut got, d);
                 bad_due = Some(got);
@@ -954,21 +1026,18 @@ pub fn facturx_cross_check(l: &mut L, invoice_total: Option<i64>) {
             push_cents(&mut msg, prepaid_cents);
             push(&mut msg, b" + ");
             push_cents(&mut msg, rounding_cents);
-            push(&mut msg, b" = ");
-            push_cents(&mut msg, want_due);
-            push(&mut msg, b"), 0-cent tolerance");
+            if let Some(want) = want_due {
+                push(&mut msg, b" = ");
+                push_cents(&mut msg, want);
+                push(&mut msg, b"), 0-cent tolerance");
+            } else {
+                push(&mut msg, b"): the result overflows the supported amount range");
+            }
         } else {
             push(&mut msg, b" is not a single valid amount");
         }
         push_facturx_math(l, msg.as_slice());
     }
-}
-
-struct XmlHit {
-    found: bool,
-    bad: bool,
-    text: Vec<u8>,
-    next: usize,
 }
 
 /// Decode the five predefined XML entities; anything else is kept as written.
@@ -990,126 +1059,40 @@ fn xml_unescape(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Text of the element whose content starts at `start`, trimmed, with the index of the '<' of
-/// its end tag. Comments and processing instructions are dropped and CDATA is kept as
-/// written. None when the element has child elements or is unterminated.
-fn xml_plain_text(xml: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+/// Trimmed text of the element with this body. Comments and processing instructions are
+/// dropped and CDATA is kept as written. None when the element has child elements.
+fn xml_plain_text(body: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
-    let mut i = start;
-    loop {
-        let lt = match find_bytes(xml, b"<", i) {
-            Some(p) => p,
-            None => return None,
+    let mut i: usize = 0;
+    while let Some(lt) = find_bytes(body, b"<", i) {
+        push(&mut out, xml_unescape(&body[i..lt]).as_slice());
+        let next = match skip_xml_misc(body, lt) {
+            Ok(Some(n)) => n,
+            _ => return None,
         };
-        push(&mut out, xml_unescape(&xml[i..lt]).as_slice());
-        if lt + 1 < xml.len() && xml[lt + 1] == b'/' {
-            return Some((util::to_vec(trim_xml_ws(out.as_slice())), lt));
-        }
-        let next = match skip_xml_misc(xml, lt) {
-            Some(n) => n,
-            None => return None,
-        };
-        if xml[lt + 1] == b'!' && xml[lt + 2] == b'[' && next >= lt + 12 {
-            push(&mut out, &xml[lt + 9..next - 3]);
+        if &body[lt + 1..lt + 3] == b"![" {
+            push(&mut out, &body[lt + 9..next - 3]);
         }
         i = next;
     }
+    push(&mut out, xml_unescape(&body[i..]).as_slice());
+    Some(util::to_vec(trim_xml_ws(out.as_slice())))
 }
 
-/// Find the next `<[prefix:]local>text</...>` element at or after `start` and return its
-/// trimmed text. With `direct_only`, only elements at nesting depth 0 relative to `start`
-/// are considered (children of the element whose body `xml` is). `bad` is set when the
-/// element holds something other than plain text.
-fn xml_next_text(xml: &[u8], local: &[u8], start: usize, direct_only: bool) -> XmlHit {
-    let mut depth: i64 = 0;
-    let mut i: usize = start;
-    while i < xml.len() {
-        if xml[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if let Some(next) = skip_xml_misc(xml, i) {
-            i = next;
-            continue;
-        }
-        if i + 1 < xml.len() && xml[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-            continue;
-        }
-        let name_start = i + 1;
-        let mut j = name_start;
-        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
-            j += 1;
-        }
-        if j == name_start || j >= xml.len() {
-            i += 1;
-            continue;
-        }
-        let gt = match find_xml_tag_end(xml, j) {
-            Some(g) => g,
-            None => break,
-        };
-        let self_closing = xml[gt - 1] == b'/';
-        if (is_xml_ws(xml[j]) || xml[j] == b'>' || xml[j] == b'/')
-            && matches_local_name(&xml[name_start..j], local)
-            && (!direct_only || depth == 0)
-        {
-            if self_closing {
-                return XmlHit { found: true, bad: false, text: Vec::new(), next: gt + 1 };
+/// Compare every `<[prefix:]local>` child of `parents` with the invoice data through `same`;
+/// return the text of the first one that differs.
+fn xml_text_mismatch<F: Fn(&[u8]) -> bool>(parents: &[XmlElem], local: &[u8], same: F) -> Option<Vec<u8>> {
+    let elems = match xml_children(parents, local) {
+        Ok(e) => e,
+        Err(_) => return Some(util::to_vec(b"malformed XML")),
+    };
+    for e in elems.iter() {
+        match xml_plain_text(e.body) {
+            Some(text) => {
+                if !same(text.as_slice()) { return Some(text); }
             }
-            return match xml_plain_text(xml, gt + 1) {
-                Some((text, next)) => XmlHit { found: true, bad: false, text: text, next: next },
-                None => XmlHit { found: true, bad: true, text: Vec::new(), next: gt + 1 },
-            };
+            None => return Some(util::to_vec(b"not plain text")),
         }
-        if !self_closing {
-            depth += 1;
-        }
-        i = gt + 1;
-    }
-    XmlHit { found: false, bad: false, text: Vec::new(), next: xml.len() }
-}
-
-/// Body (between the start and end tags) of the first `<[prefix:]local ...>` element.
-fn xml_element_body<'a>(xml: &'a [u8], local: &[u8]) -> Option<&'a [u8]> {
-    let mut body_start: usize = 0;
-    let mut have_open = false;
-    let mut i: usize = 0;
-    while i < xml.len() {
-        if xml[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if i + 4 <= xml.len() && &xml[i..i + 4] == b"<!--" {
-            match find_bytes(xml, b"-->", i + 4) {
-                Some(end) => { i = end + 3; continue; }
-                None => return None,
-            }
-        }
-        let closing = i + 1 < xml.len() && xml[i + 1] == b'/';
-        let name_start = if closing { i + 2 } else { i + 1 };
-        let mut j = name_start;
-        while j < xml.len() && (is_xml_name_char(xml[j]) || xml[j] == b':') {
-            j += 1;
-        }
-        if j > name_start && j < xml.len() && matches_local_name(&xml[name_start..j], local) {
-            if closing {
-                if have_open {
-                    return Some(&xml[body_start..i]);
-                }
-            } else if !have_open && (is_xml_ws(xml[j]) || xml[j] == b'>') {
-                if let Some(gt) = find_bytes(xml, b">", j) {
-                    if xml[gt - 1] != b'/' {
-                        have_open = true;
-                        body_start = gt + 1;
-                        i = gt + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
     }
     None
 }
@@ -1153,10 +1136,11 @@ fn push_facturx_field_mismatch(l: &mut L, what: &[u8], elem: &[u8], xml_val: &[u
 }
 
 /// Factur-X consistency between the invoice JSON data and the attached CII XML:
-/// - invoice number: `<ID>` directly inside `<ExchangedDocument>` must equal the data's
-///   invoice number (invoice.number, invoice_number or number) exactly, after trimming;
-/// - currency: every `<InvoiceCurrencyCode>` must equal the data's `currency` as an ISO
-///   4217 code, compared case-insensitively.
+/// - invoice number: every `<ID>` directly inside the root's `<ExchangedDocument>` must equal
+///   the data's invoice number (invoice.number, invoice_number or number) exactly, after
+///   trimming;
+/// - currency: every `<InvoiceCurrencyCode>` directly inside the header trade settlement must
+///   equal the data's `currency` as an ISO 4217 code, compared case-insensitively.
 /// Each check applies only when the value is present on both sides. A disagreement is an
 /// error, so no PDF is written.
 pub fn facturx_data_cross_check(l: &mut L, data: &json::JVal) {
@@ -1167,35 +1151,18 @@ pub fn facturx_data_cross_check(l: &mut L, data: &json::JVal) {
     let mut cur_bad: Option<Vec<u8>> = None;
     let want_id = invoice::data_invoice_number(data);
     let want_cur = invoice::data_currency_iso(data);
-    if let Some(want) = want_id {
-        if let Some(body) = xml_element_body(l.attach_xml.as_slice(), b"ExchangedDocument") {
-            let hit = xml_next_text(body, b"ID", 0, true);
-            if hit.found && (hit.bad || hit.text.as_slice() != want) {
-                id_bad = Some(if hit.bad { util::to_vec(b"not plain text") } else { hit.text });
+    match parse_facturx_xml(l.attach_xml.as_slice()) {
+        Ok(fx) => {
+            if let Some(want) = want_id {
+                id_bad = xml_text_mismatch(fx.documents.as_slice(), b"ID", |t| t == want);
+            }
+            if let Some(want) = &want_cur {
+                cur_bad = xml_text_mismatch(fx.settlements.as_slice(), b"InvoiceCurrencyCode", |t| t.eq_ignore_ascii_case(want.as_slice()));
             }
         }
-    }
-    if let Some(want) = &want_cur {
-        let xml = l.attach_xml.as_slice();
-        let mut pos: usize = 0;
-        loop {
-            let hit = xml_next_text(xml, b"InvoiceCurrencyCode", pos, false);
-            if !hit.found {
-                break;
-            }
-            let mut same = !hit.bad && hit.text.len() == want.len();
-            let mut k: usize = 0;
-            while same && k < want.len() {
-                let c = hit.text[k];
-                let u = if c >= b'a' && c <= b'z' { c - 32 } else { c };
-                if u != want[k] { same = false; }
-                k += 1;
-            }
-            if !same {
-                cur_bad = Some(if hit.bad { util::to_vec(b"not plain text") } else { hit.text });
-                break;
-            }
-            pos = if hit.next > pos { hit.next } else { pos + 1 };
+        Err(msg) => {
+            l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg));
+            return;
         }
     }
     if let Some(got) = id_bad {
