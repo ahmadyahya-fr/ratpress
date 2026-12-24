@@ -11,6 +11,7 @@
 9. Status spelling, displayed currency and number, wide amounts, XML declaration, characters, encoding
 10. Letter-spaced statuses, currency of the data amounts, number aliases, literal number in the footer, internal KPI flag
 11. Qualified and negated statuses, dollar signs of other countries, codes that are words, second currencies in the data
+12. Zero balances, full, partial and missing payments in statuses, codes next to amounts, dollar suffixes, nested amounts
 """
 import json
 import os
@@ -780,6 +781,103 @@ def review4_tests(tmp):
         check(json.loads(r.stdout)["result"]["isError"] is True and sorted(os.listdir(work)) == ["d.json", "x.xml"], f"MCP refusal {i}: nothing written", r.stdout)
 
 
+def review5_tests(tmp):
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    simple, prepaid, control = (read(os.path.join(FIXTURES, n + ".xml")).decode("utf-8") for n in ("simple", "prepaid", "control"))
+    in_xml = lambda iso: control.replace("EUR", iso)
+    half = once(once(simple, ">20.00</ram:TotalPrepaidAmount>", ">60.00</ram:TotalPrepaidAmount>"),
+                ">100.00</ram:DuePayableAmount>", ">60.00</ram:DuePayableAmount>")
+    conflict = "conflicts with the Factur-X XML DuePayableAmount"
+    foreign = "is not in the Factur-X XML currency <InvoiceCurrencyCode>"
+
+    def table(cases, source=None):
+        """(description, XML, data, error or None, visible line or None); `source` makes it a custom document."""
+        jobs = [(x.encode("utf-8"), d, None if source else "invoice", [], {}) for _, x, d, _, _ in cases]
+        for i, via, ok, msg, pdf in both(tmp, jobs, source or DOC):
+            desc, _, _, needle, shown = cases[i]
+            if needle is not None:
+                check_refused(f"{via} {desc}", ok, msg, pdf, needle)
+                continue
+            lines = pdf_lines(pdf) if ok else []
+            check(ok and (shown is None or shown in " ".join(lines)) and attached_xml(pdf) == jobs[i][0], f"accepted: {via} {desc}", (msg, lines))
+
+    def statuses(words, due_error, settled_error):
+        table([(f"{w!r}, {how}", x, {**data, "status": w}, err, None)
+               for w in words for how, x, err in (("100.00 due", simple, due_error), ("nothing due", prepaid, settled_error))])
+
+    print("== 12a. Zero balances and full payments are paid claims")
+    statuses(["BALANCE DUE: \u20ac0.00", "NO OUTSTANDING BALANCE", "RESTE \u00c0 PAYER : 0,00 \u20ac", "PAYMENT RECEIVED IN FULL", "FULL PAYMENT RECEIVED",
+              "RIEN \u00c0 R\u00c9GLER", "ZERO DUE", "PAID - 0.00 DUE", "PAIEMENT RE\u00c7U EN TOTALIT\u00c9", "PAIEMENT INT\u00c9GRAL RE\u00c7U", "PAYMENT RECEIVED (100%)",
+              "FULL PAYMENT OF \u20ac120.00 RECEIVED", "\u20ac0.00 DUE", "0,00 \u20ac \u00c0 PAYER", "BALANCE DUE: 0", "AMOUNT DUE (EUR): 0.00", "UNPAID BALANCE: \u20ac0.00",
+              "AUCUN MONTANT D\u00db", "RIEN N'EST D\u00db", "SOLDE RESTANT D\u00db : 0,00 \u20ac", "RESTE \u00c0 PAYER : N\u00c9ANT", "NOTHING OWED", "NOTHING LEFT TO PAY",
+              "NOTHING TO BE PAID", "NO BALANCE DUE", "PAID IN FULL - NO OUTSTANDING BALANCE", "PAID IN FULL - BALANCE DUE: \u20ac0.00", "BALANCE: \u20ac0.00",
+              "PAID (0% REMAINING)", "Paid 24/12/2026 - 0.00 due"], conflict, None)
+
+    print("== 12b. Payments that were not received, and amounts that are not zero")
+    statuses(["NO PAYMENT RECEIVED", "AUCUN PAIEMENT RE\u00c7U", "AUCUN R\u00c8GLEMENT RE\u00c7U", "PAYMENT NOT RECEIVED", "PAIEMENT NON RE\u00c7U", "NO PAYMENT HAS BEEN RECEIVED YET",
+              "FULL PAYMENT NOT RECEIVED", "PARTIAL PAYMENT RECEIVED", "NOTHING PAID", "AMOUNT PAID: \u20ac0.00", "\u20ac0.00 PAID", "BALANCE DUE: \u20ac0.50", "BALANCE DUE: \u20ac100.00",
+              "BALANCE DUE: 1 000,00", "DUE 01/01/2027", "UNPAID - 0.00 RECEIVED", "DISCOUNT 0.00 - DUE NOW", "VAT 0% - DUE", "DUE: NO LATER THAN 31/12"], None, conflict)
+
+    print("== 12c. Partial payments, whatever follows")
+    partial = ["PAID (50% OF TOTAL)", "PAID 50% OF TOTAL", "PAID (50% REMAINING)", "PAID 50% ONLY", "PAID IN PART ONLY", "PAY\u00c9E \u00c0 50 % SEULEMENT", "PAY\u00c9E EN PARTIE SEULEMENT",
+               "PAID ONLY 50%", "PAID 50% SO FAR", "PAID IN PART BY CARD", "PAID PARTIALLY BY CARD", "PAID: 0% OF TOTAL", "PAID 50 PERCENT", "50% OF TOTAL PAID", "50%-PAID",
+               "50% PAID", "PARTIALLY PAID", "PAID 50%", "PAID: FALSE"]
+    statuses(partial, None, conflict)
+    table([(f"{w!r}, 60.00 of 120.00 due", half, {**data, "status": w}, None, "Amount Due \u20ac60.00") for w in partial])
+    whole = ["100% PAID", "PAID IN FULL (100%)", "PAID IN FULL (50% BY CARD, 50% BY TRANSFER)", "PAID (2% DISCOUNT APPLIED)", "PAID (2% EARLY PAYMENT DISCOUNT)", "PAID (20% VAT)",
+             "PAY\u00c9E - EN PARTIE LIVR\u00c9E", "PAID - NO. 123", "PAID"]
+    statuses(whole, conflict, None)
+    table([(f"{w!r}, 60.00 of 120.00 due", half, {**data, "status": w}, conflict, None) for w in whole])
+
+    print("== 12d. Statuses without a claim, and plain ones")
+    statuses(["DRAFT", "PENDING", "CREDIT NOTE", "PROFORMA", "ESTIMATE", "NET 30", "PAYMENT PENDING", "PAYMENT RECEIVED", "PAIEMENT RE\u00c7U", "GOODS RECEIVED IN FULL",
+              "NOTHING OVERDUE", "NOT DUE", "30% DEPOSIT - PAID", "DEPOSIT PAYMENT RECEIVED"], None, None)
+    statuses(["UNPAID", "UN-PAID", "U N P A I D", "NOT PAID"], None, conflict)
+
+    print("== 12e. Currency codes next to the amount, dollar signs and prose")
+    show = 'doc a4\nh1 "Invoice"\np "Total {{totals.ttc}}"\n'
+    amount = lambda text, iso, needle: (f"totals.ttc {text!r}, XML {iso}", in_xml(iso), {"currency": iso, "totals": {"ttc": text}}, needle, None if needle else f"Total {text}")
+    cases = [amount(t, "USD", foreign) for t in (
+        "120.00 cad incl. tax", "120.00 Cad including VAT", "120.00 cad taxes included", "120.00 cad", "120.00 CAD incl. tax", "120.00 $ca", "120.00 $hk", "120.00 $au", "120.00 $Ca",
+        "120.00 $CA", "120.00 $ CA TTC", "120.00 $ AU", "$ AU 120.00", "HK $120.00", "R $120.00", "TOTAL C $120.00", "USD 120.00 (CAN $165.00)")]
+    cases += [amount(t, "USD", None) for t in (
+        "120,00 $ AU TOTAL", "Plan B $120.00", "PLAN B $120.00", "120.00 $ CAN BE PAID ONLINE", "120,00 $ AU 31/12/2026", "120,00 $ au total", "USD 120.00 (all taxes included)",
+        "USD 120.00 (we cad it)", "A $120.00", "US $120.00", "120.00 $us", "120.00 usd incl. tax")]
+    cases += [amount(t, iso, None) for iso, t in (("CAD", "120.00 $ca"), ("CAD", "CAD $120.00"), ("CAD", "120.00 cad incl. GST"), ("HKD", "120.00 $hk"), ("AUD", "120.00 $au"), ("AUD", "AUD $120.00"))]
+    cases += [amount(t, iso, foreign) for iso in ("EUR", "JPY", "CHF") for t in (f"{iso} $120.00", f"120.00 $ {iso}", f"{iso} 120.00 ($130.00)")]
+    cases += [amount(f"{iso} 120.00", iso, None) for iso in ("EUR", "JPY", "CHF")]
+    table(cases, show)
+
+    print("== 12f. Nested amounts of the invoice")
+
+    def nest(path, value):
+        for key in reversed(path.split(".")):
+            value = {key: value}
+        return value
+
+    usd = {**data, "currency": "USD"}
+    inside = ["invoice.settlement.amount_due", "invoice.payment_details.amount_due", "invoice.totals.tax_breakdown.vat", "totals.breakdown.total", "invoice.totals.payable.amount",
+              "invoice.payment.amount_due", "invoice.totals.payable_amount", "invoice.paymentDetails.amountDue", "invoice.charges.other.total", "settlement.amount_due"]
+    inside += [f"invoice.settlement.{key}" for key in ("due", "total", "ttc", "ht", "vat", "payable", "paid", "prepaid", "rounding")]
+    outside = ["accounting_eur.vat", "eur_equivalent.amount", "capital_eur.amount", "issuer.capital.amount", "invoice.accounting_eur.vat", "invoice.totals.eur_equivalent.amount",
+               "invoice.previous_invoices.total", "invoice.issuer.capital.amount"]
+    for path in inside + outside:
+        text = f"Due {{{{{path}}}}}"
+        custom = {"currency": "USD", "total": "$120.00"}
+        table([(f"{path} in euros, custom document", in_xml("USD"), {**custom, **nest(path, "\u20ac120.00")}, f"invoice data amount {path} (" if path in inside else None, "Due \u20ac120.00"),
+               (f"{path} in dollars, custom document", in_xml("USD"), {**custom, **nest(path, "$120.00")}, None, "Due $120.00")], f'doc a4\nh1 "Invoice"\np "{text}"\n')
+    table([(f"{path} in euros, XML USD", in_xml("USD"), {**usd, **nest(path, "\u20ac120.00")}, f"invoice data amount {path} (" if path in inside else None, "Total Due (TTC) $120.00")
+           for path in inside + outside if not path.startswith("issuer")])
+    table([("previous_invoices[0].total in euros", in_xml("USD"), {**usd, "previous_invoices": [{"total": "\u20ac85.00"}]}, None, "Total Due (TTC) $120.00")])
+
+    print("== 12g. The settlement of the independent fixtures")
+    rounded = read(os.path.join(FIXTURES, "rounded.xml")).decode("utf-8")
+    table([("control", control, data, None, "Total Due (TTC) \u20ac120.00"), ("simple", simple, data, None, "Total (TTC) \u20ac120.00 Already Paid -\u20ac20.00 Amount Due \u20ac100.00"),
+           ("prepaid", prepaid, data, None, "Total (TTC) \u20ac120.00 Already Paid -\u20ac120.00 Amount Due \u20ac0.00"),
+           ("rounded", rounded, data, None, "Total (TTC) \u20ac120.00 Rounding -\u20ac0.01 Amount Due \u20ac119.99")])
+    table([(f"{name}, status badge", x, data, None, f"{badge} NET 30") for name, x, badge in (("control", control, "UNPAID"), ("simple", simple, "UNPAID"), ("prepaid", prepaid, "PAID"), ("rounded", rounded, "UNPAID"))])
+
+
 def main(tmp):
     src = write(os.path.join(tmp, "doc.ratpress"), DOC)
     data = write(os.path.join(tmp, "inv.json"), json.dumps(INVOICE))
@@ -1104,6 +1202,7 @@ if __name__ == "__main__":
         review2_tests(work)
         review3_tests(work)
         review4_tests(work)
+        review5_tests(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\nFactur-X fixes suite summary: passed={passed} failed={failed}")

@@ -227,21 +227,45 @@ fn trim_blank(s: &[u8]) -> &[u8] {
 
 /// "SOLDE" is also the French noun for a balance, see `status_claim`.
 const PAID_PHRASES: &'static [u8] = b"PAID PAYED FULLYPAID PAIDINFULL SETTLED PAYE PAYEE PAYES PAYEES REGLE REGLEE ACQUITTE ACQUITTEE \
-SOLDE SOLDEE NOTHINGDUE NOAMOUNTDUE NOBALANCEDUE NOPAYMENTDUE NOTHINGTOPAY RIENAPAYER";
+SOLDE SOLDEE RIENDU";
 const UNPAID_PHRASES: &'static [u8] = b"UNPAID NOTPAID UNSETTLED PARTIALLYPAID IMPAYE IMPAYEE IMPAYES IMPAYEES NONPAYE NONPAYEE \
-NONREGLE NONREGLEE NONACQUITTE NONACQUITTEE NONSOLDE NONSOLDEE DUE OVERDUE OUTSTANDING ECHU ECHUE TOPAY PAYNOW APAYER AREGLER \
-ASOLDER SOLDEDU SOLDERESTANT MONTANTDU RESTANTDU";
+NONREGLE NONREGLEE NONACQUITTE NONACQUITTEE NONSOLDE NONSOLDEE";
+/// Something is to be paid, unless the amount is zero ("BALANCE DUE: 0.00", "NOTHING DUE").
+const DUE_PHRASES: &'static [u8] = b"DUE OUTSTANDING OWED OWING TOPAY PAYNOW PAYMENTREQUIRED PAYMENTNEEDED APAYER AREGLER ASOLDER \
+SOLDEDU SOLDERESTANT SOLDERESTANTDU MONTANTDU RESTANTDU RESTEDU NESTDU PAIEMENTREQUIS";
+/// Like DUE_PHRASES, but "NOTHING OVERDUE" does not mean that nothing is due.
+const LATE_PHRASES: &'static [u8] = b"OVERDUE ECHU ECHUE";
+/// After a payment ("NO PAYMENT RECEIVED"). No claim on its own: it may have been a partial one.
+const RECEIVED_WORDS: &'static [u8] = b"RECEIVED RECU RECUE RECUS";
 /// No claim, although they hold or begin like one.
-const NEUTRAL_PHRASES: &'static [u8] = b"PREPAID OVERPAID UNDERPAID REGLEMENT DUEDATE SOLDEENATTENTE";
+const NEUTRAL_PHRASES: &'static [u8] = b"PREPAID OVERPAID UNDERPAID DUEDATE SOLDEENATTENTE";
 const NEGATIONS: &'static [u8] = b"NOT NON PAS NEVER JAMAIS HASNT ISNT WASNT";
-/// Before a paid claim: not everything is paid, or not yet ("TO BE PAID").
-const PARTIAL_WORDS: &'static [u8] = b"PARTIAL PARTIALLY PARTLY PART PARTIEL PARTIELLE PARTIELLEMENT ENPARTIE HALF BE ETRE SERA";
+const ZERO_WORDS: &'static [u8] = b"NO NOTHING NONE NIL ZERO RIEN AUCUN AUCUNE NEANT NUL";
+/// Before a paid claim: not everything is paid.
+const PARTIAL_WORDS: &'static [u8] = b"PARTIAL PARTIALLY PARTLY PART PARTIEL PARTIELLE PARTIELLEMENT ENPARTIE HALF";
+/// Before a paid claim: not yet ("TO BE PAID").
+const FUTURE_WORDS: &'static [u8] = b"BE ETRE SERA";
 /// "DEPOSIT PAID" says nothing about the amount due.
 const DEPOSIT_WORDS: &'static [u8] = b"DEPOSIT ACOMPTE ADVANCE";
+const PAYMENT_WORDS: &'static [u8] = b"PAYMENT PAYMENTS PAIEMENT PAIEMENTS REGLEMENT REGLEMENTS AMOUNT MONTANT FUNDS";
+const BALANCE_WORDS: &'static [u8] = b"BALANCE RESTE";
+const INVOICE_WORDS: &'static [u8] = b"INVOICE FACTURE";
+const FULL_WORDS: &'static [u8] = b"FULL FULLY COMPLETELY ENTIRELY TOTALEMENT ENTIEREMENT INTEGRALEMENT INTEGRAL COMPLET ENTOTALITE";
 /// Words that may stand between one of the above and the claim ("NOT YET BEEN PAID").
-const FILLER_WORDS: &'static [u8] = b"YET BEEN FULL FULLY COMPLETELY ENTIRELY ALREADY IN A ENCORE ETE DEJA TOTALEMENT ENTIEREMENT INTEGRALEMENT";
-/// After a paid claim, at the end of the clause: it does not hold ("PAID: NO", "PAID 50%").
-const PAID_LIMITS: &'static [u8] = b"% PARTIALLY PARTLY PARTIELLEMENT ENPARTIE INPART NO NON NOT NOTYET PASENCORE";
+const FILLER_WORDS: &'static [u8] = b"YET BEEN ALREADY IN A ENCORE ETE DEJA HAS HAVE WAS IS ARE EST N NE OF TO THE DU DE LA TOTAL \
+FURTHER MORE ELSE LEFT LONGER REMAINING REMAINS PLUS AUTRE OR";
+/// After a claim: all of it ("PAID 100%").
+const FULL_AFTER: &'static [u8] = b"9 INFULL FULLY COMPLETELY ENTIRELY ENTOTALITE INTEGRALEMENT TOTALEMENT ENTIEREMENT";
+/// After a claim: only a part of it ("PAID IN PART ONLY"), unless a word like SHIPPED follows.
+const PART_AFTER: &'static [u8] = b"PARTIALLY PARTLY PARTIELLEMENT ENPARTIE INPART HALF MOITIE";
+const DONE_WORDS: &'static [u8] = b"SENT LIVRE LIVREE LIVRES LIVREES EXPEDIE EXPEDIEE EXPEDIES EXPEDIEES ENVOYE ENVOYEE REMBOURSE REMBOURSEE \
+RETOURNE RETOURNEE";
+/// After a claim, at the end of the clause: it does not hold ("PAID: NO").
+const DENIALS: &'static [u8] = b"NO NON NOT NOTYET PASENCORE FALSE FAUX NOTHING NONE NIL ZERO RIEN AUCUN NEANT";
+/// Percentages of these are rates, not shares of the payment ("PAID (2% DISCOUNT APPLIED)").
+const RATE_WORDS: &'static [u8] = b"DISCOUNT REBATE OFF REMISE RABAIS RISTOURNE ESCOMPTE VAT TVA TAX TAXES GST HST INTEREST FEE FEES SURCHARGE \
+CHARGE TIP COMMISSION";
+const RATE_ADJECTIVES: &'static [u8] = b"EARLYPAYMENT PROMPTPAYMENT CASH LOYALTY SALES D DE";
 
 fn is_letter(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == 0x8A || c == 0x8C || c == 0x8E || c == 0x9A || c == 0x9C || c == 0x9E || c == 0x9F
@@ -264,10 +288,19 @@ fn plain_letter(c: u8) -> u8 {
 }
 
 const EDGE_NONE: u8 = 0;
-/// Between two words, with only blanks (or nothing: "PAID100") in between.
+/// Between two words, with only blanks, a currency sign, an apostrophe or a joining hyphen (or
+/// nothing: "PAID100") in between.
 const EDGE_WORD: u8 = 1;
-/// Between two words separated by punctuation, or an end of the status.
+/// Between two words separated by other punctuation, or an end of the status.
 const EDGE_CLAUSE: u8 = 2;
+
+// Every number of a status is one of these "words".
+const NUM_ZERO: u8 = b'0';
+const NUM_OTHER: u8 = b'1';
+/// At least 100%.
+const PCT_FULL: u8 = b'9';
+const PCT_PART: u8 = b'%';
+const PCT_ZERO: u8 = b'!';
 
 /// The words of a status without what separates them. `edge[i]` tells what precedes `text[i]`.
 struct StatusText {
@@ -290,20 +323,14 @@ impl StatusText {
                 }
                 edge = EDGE_WORD;
             } else if c.is_ascii_digit() {
-                if let Some((full, end)) = percentage(status, i) {
-                    // 100% leaves a claim as it is; less is the word "%".
-                    t.push(if full { b'9' } else { b'%' }, edge);
-                    i = end;
-                } else {
-                    while i < status.len() && status[i].is_ascii_digit() {
-                        t.push(status[i], edge);
-                        edge = EDGE_NONE;
-                        i += 1;
-                    }
-                }
+                let (kind, end) = status_number(status, i);
+                t.push(kind, edge);
+                i = end;
                 edge = EDGE_WORD;
             } else {
-                if !is_blank(c) { edge = EDGE_CLAUSE; }
+                let joins = is_blank(c) || c == b'$' || c == 0x80 || c == 0xA3 || c == 0xA5 || c == b'\'' || c == 0x92
+                    || (c == b'-' && i > 0 && !is_blank(status[i - 1]) && i + 1 < status.len() && !is_blank(status[i + 1]));
+                if !joins { edge = EDGE_CLAUSE; }
                 i += 1;
             }
         }
@@ -326,89 +353,293 @@ impl StatusText {
         best
     }
 
-    /// End of a limitation of the paid claim that ends at `at` ("PAID 50%", "PAID IN PART"), if any.
-    fn paid_limit(&self, at: usize) -> Option<usize> {
-        let from = at + self.phrase(b"A TO AT", at);
-        let n = self.phrase(PAID_LIMITS, from);
-        // Followed by another word it belongs to that one: "PAID - PARTIALLY SHIPPED".
-        if n > 0 && self.edge[from + n] == EDGE_CLAUSE { Some(from + n) } else { None }
+    fn is_at(&self, at: usize, c: u8) -> bool {
+        at < self.text.len() && self.text[at] == c
+    }
+
+    /// End of the word at `at`.
+    fn word_end(&self, at: usize) -> usize {
+        let mut i = at;
+        if i < self.text.len() {
+            i += 1;
+            while self.edge[i] == EDGE_NONE { i += 1; }
+        }
+        i
+    }
+
+    /// `at`, or the end of the currency code there.
+    fn after_code(&self, at: usize) -> usize {
+        let end = self.word_end(at);
+        if is_iso_code(&self.text[at..end]) { end } else { at }
+    }
+
+    /// Whether the percentage that ends at `at` is a rate ("2% DISCOUNT").
+    fn is_rate(&self, at: usize) -> bool {
+        let mut i = at;
+        if self.edge[i] != EDGE_CLAUSE { i += self.phrase(RATE_ADJECTIVES, i); }
+        self.edge[i] != EDGE_CLAUSE && self.phrase(RATE_WORDS, i) > 0
+    }
+
+    /// End of a limitation of the paid claim that ends at `at` ("PAID 50% ONLY", "PAID IN PART",
+    /// "PAID: NO"), if any. A claim of full payment is only limited by the end of the clause.
+    fn paid_limit(&self, at: usize, full: bool) -> Option<usize> {
+        let from = at + self.phrase(b"A TO AT UPTO ONLY JUST SEULEMENT", at);
+        if self.is_at(from, PCT_PART) || self.is_at(from, PCT_ZERO) {
+            let end = from + 1;
+            let ends = self.edge[end] == EDGE_CLAUSE;
+            // "PAID (0% REMAINING)"
+            let none_left = self.text[from] == PCT_ZERO && (self.phrase(DUE_PHRASES, end) > 0 || self.phrase(b"REMAINING LEFT UNPAID", end) > 0);
+            if ends || !(full || none_left || self.is_rate(end)) { return Some(end); }
+            return None;
+        }
+        if self.is_at(at, NUM_ZERO) {
+            // "PAID: 0.00", but not "PAID - 0.00 DUE"
+            let end = self.after_code(at + 1);
+            if self.edge[end] == EDGE_CLAUSE || self.phrase(b"OF SUR", end) > 0 { return Some(end); }
+            return None;
+        }
+        let part = self.phrase(PART_AFTER, from);
+        if part > 0 {
+            let end = from + part;
+            if self.edge[end] == EDGE_CLAUSE { return Some(end); }
+            // It belongs to the next word in "PAID - PARTIALLY SHIPPED".
+            let next = &self.text[end..self.word_end(end)];
+            if full || next.ends_with(b"ED") || has_word(DONE_WORDS, next) { return None; }
+            return Some(end);
+        }
+        let end = at + self.phrase(DENIALS, at);
+        // "PAID - NO. 123" is a number.
+        if end > at && self.edge[end] == EDGE_CLAUSE && !(self.is_at(end, NUM_OTHER) || self.is_at(end, NUM_ZERO)) { Some(end) } else { None }
+    }
+
+    /// End of the statement after a balance that ends at `at` that it is zero ("DUE: 0.00 EUR",
+    /// "DUE: NOTHING"), if any. Unless `due`, "0.00 PAID" is a statement of its own.
+    fn zero_after(&self, at: usize, due: bool) -> Option<usize> {
+        let mut i = at;
+        while self.edge[i] != EDGE_CLAUSE {
+            let n = self.phrase(b"BALANCE AMOUNT PAYMENT PAYMENTS TOTAL IS NOW TODAY EST MONTANT SOLDE", i);
+            if n == 0 { break; }
+            i += n;
+        }
+        i = self.after_code(i);
+        if self.is_at(i, PCT_ZERO) { return Some(i + 1); }
+        if self.is_at(i, NUM_ZERO) {
+            let end = self.after_code(i + 1);
+            let other = self.edge[end] != EDGE_CLAUSE
+                && (self.phrase(RECEIVED_WORDS, end) > 0 || self.phrase(b"DAY DAYS JOUR JOURS", end) > 0 || (!due && self.phrase(PAID_PHRASES, end) > 0));
+            return if other { None } else { Some(end) };
+        }
+        let end = i + self.phrase(ZERO_WORDS, i);
+        if end > i && self.edge[end] == EDGE_CLAUSE && !self.is_at(end, NUM_OTHER) { Some(end) } else { None }
     }
 }
 
-/// A percentage at the digit `s[at]`: whether it is at least 100%, and where it ends.
-fn percentage(s: &[u8], at: usize) -> Option<(bool, usize)> {
+/// The number at the digit `s[at]`, as one of the NUM_ and PCT_ words, and where it ends. It may
+/// have a thousands separator or be spaced out ("1 0 0 %").
+fn status_number(s: &[u8], at: usize) -> (u8, usize) {
     let mut whole: u32 = 0;
     let mut in_whole = true;
+    let mut zero = true;
     let mut i = at;
-    while i < s.len() && s[i] != b'%' {
-        let c = s[i];
-        if c == b'.' || c == b',' {
-            in_whole = false;
-        } else if c.is_ascii_digit() {
-            if in_whole && whole < 100 { whole = whole * 10 + (c - b'0') as u32; }
-        } else if !is_blank(c) {
-            return None;
+    loop {
+        let group = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            if s[i] != b'0' { zero = false; }
+            if in_whole && whole < 100 { whole = whole * 10 + (s[i] - b'0') as u32; }
+            i += 1;
         }
-        i += 1;
+        let digits = i - group;
+        let mut j = after_blanks(s, i);
+        let mut point = false;
+        if j < s.len() && (s[j] == b'.' || s[j] == b',') {
+            let next = after_blanks(s, j + 1);
+            // "0.00" or "0 . 0 0", but not the end of a sentence
+            point = (next == j + 1) == (j == i);
+            j = next;
+        }
+        let mut len: usize = 0;
+        while j + len < s.len() && s[j + len].is_ascii_digit() { len += 1; }
+        let grouped = j > i && in_whole && !zero && digits <= 3 && len == 3;
+        let spaced = j > i && digits == 1 && len == 1;
+        if len == 0 || !(point || grouped || spaced) { break; }
+        if point { in_whole = false; }
+        i = j;
     }
-    if i < s.len() { Some((whole >= 100, i + 1)) } else { None }
+    let sign = after_blanks(s, i);
+    let name = word_end(s, sign);
+    if (sign < s.len() && s[sign] == b'%') || has_word(b"PERCENT POURCENT", &s[sign..name]) {
+        return (if whole >= 100 { PCT_FULL } else if zero { PCT_ZERO } else { PCT_PART }, name.max(sign + 1));
+    }
+    // Part of a date or of a range is not an amount.
+    let joint = |c: u8| c == b'/' || c == b'-' || c == b':';
+    let dated = (i + 1 < s.len() && joint(s[i]) && s[i + 1].is_ascii_digit()) || (at > 1 && joint(s[at - 1]) && s[at - 2].is_ascii_digit());
+    (if zero && !dated { NUM_ZERO } else { NUM_OTHER }, i)
 }
+
+/// What the words before a claim say about it.
+#[derive(Clone, Copy)]
+struct Qualifiers {
+    negated: bool,
+    partial: bool,
+    percent: bool,
+    deposit: bool,
+    future: bool,
+    full: bool,
+    payment: bool,
+    /// "NO", "0.00": of what follows.
+    zero: bool,
+    /// The balance was just stated to be zero.
+    nothing_due: bool,
+    /// The last word names a rate ("VAT 20%").
+    rate: bool,
+    /// The last word is "PARTIAL" or "DEPOSIT", which may describe the invoice.
+    adjective: bool,
+}
+
+const UNQUALIFIED: Qualifiers = Qualifiers {
+    negated: false, partial: false, percent: false, deposit: false, future: false, full: false, payment: false,
+    zero: false, nothing_due: false, rate: false, adjective: false,
+};
 
 /// What an invoice status (WinAnsi) claims about payment in English or French: CLAIM_PAID,
 /// CLAIM_UNPAID, both or none ("DRAFT", "PAYMENT PENDING"). Case, accents, whitespace and
 /// punctuation, also between letters ("P A I D"), do not change a claim. Whole words are
 /// compared, so "UNPAID" and "PREPAID" are not "PAID". A paid claim that is negated or
-/// partial ("NOT YET PAID", "50% PAID") is an unpaid one.
+/// partial ("NOT YET PAID", "PAID 50% ONLY") is an unpaid one, and a balance of zero
+/// ("NOTHING DUE", "BALANCE DUE: 0.00") is a paid one.
 fn status_claim(status: &[u8]) -> u8 {
     let st = StatusText::new(status);
     let mut claims: u8 = 0;
     let mut balance = false;
-    let mut negated = false;
-    let mut partial = false;
-    let mut percent = false;
-    let mut deposit = false;
+    let mut q = UNQUALIFIED;
     let mut at: usize = 0;
     while at < st.text.len() {
-        if st.edge[at] == EDGE_CLAUSE { percent = false; } // "VAT 20% - PAID"
+        if st.edge[at] == EDGE_CLAUSE {
+            q.zero = false;
+            q.nothing_due = false;
+            if q.deposit { q.percent = false; } // "DEPOSIT 30% - PAID"
+        }
         let paid = st.phrase(PAID_PHRASES, at);
-        let unpaid = st.phrase(UNPAID_PHRASES, at);
+        let due = st.phrase(DUE_PHRASES, at);
+        let late = st.phrase(LATE_PHRASES, at);
+        let unpaid = st.phrase(UNPAID_PHRASES, at).max(due).max(late);
         let neutral = st.phrase(NEUTRAL_PHRASES, at);
-        if paid > unpaid && paid > neutral {
+        let received = if q.payment { st.phrase(RECEIVED_WORDS, at) } else { 0 };
+
+        // Words that qualify the claim after them.
+        let negation = st.phrase(NEGATIONS, at);
+        let none = st.phrase(ZERO_WORDS, at);
+        let part = st.phrase(PARTIAL_WORDS, at);
+        let future = st.phrase(FUTURE_WORDS, at);
+        let deposit = st.phrase(DEPOSIT_WORDS, at);
+        let payment = st.phrase(PAYMENT_WORDS, at);
+        let rest = st.phrase(BALANCE_WORDS, at);
+        let invoice = st.phrase(INVOICE_WORDS, at);
+        let full = st.phrase(FULL_WORDS, at);
+        let filler = st.phrase(FILLER_WORDS, at);
+        let known = negation.max(none).max(part).max(future).max(deposit).max(payment).max(rest).max(invoice).max(full).max(filler);
+        let claim = paid.max(unpaid).max(neutral).max(received);
+
+        if known > claim {
+            at += known;
+            let adjective = q.adjective;
+            q.adjective = false;
+            if known == negation { q.negated = true; }
+            else if known == none { q.zero = true; }
+            else if known == part { q.partial = true; q.adjective = true; }
+            else if known == future { q.future = true; }
+            else if known == deposit { q.deposit = true; q.adjective = true; }
+            else if known == payment { q.payment = true; }
+            else if known == rest {
+                let end = st.zero_after(at, true);
+                if q.zero || end.is_some() {
+                    claims |= CLAIM_PAID;
+                    q.nothing_due = true;
+                }
+                if let Some(e) = end { at = e; }
+            }
+            else if known == invoice { if adjective { q.partial = false; q.deposit = false; } }
+            else if known == full { q.full = true; }
+            else if q.payment && &st.text[at - known..at] == b"TOTAL" { q.full = true; } // "PAIEMENT TOTAL"
+            continue;
+        }
+
+        let mut nothing_due = false;
+        if claim == 0 {
+            // A number, a currency code or an unrelated word.
+            let end = st.word_end(at);
+            let c = st.text[at];
+            let word = &st.text[at..end];
+            at = end;
+            if is_iso_code(word) { continue; }
+            if c == PCT_PART || c == PCT_ZERO {
+                if !q.rate && !st.is_rate(at) {
+                    q.percent = true;
+                    q.zero = c == PCT_ZERO;
+                    continue;
+                }
+            }
+            let mut next = UNQUALIFIED;
+            if c == NUM_ZERO || c == NUM_OTHER || c == PCT_FULL {
+                next.payment = q.payment; // "FULL PAYMENT OF 120.00 RECEIVED"
+                next.full = q.full || c == PCT_FULL;
+                next.zero = c == NUM_ZERO && !q.rate;
+            }
+            next.rate = has_word(RATE_WORDS, word);
+            q = next;
+            continue;
+        } else if claim == neutral {
+            at += neutral;
+        } else if claim == paid {
             let word = &st.text[at..at + paid];
             at += paid;
-            let limit = st.paid_limit(at);
-            if let Some(end) = limit { at = end; }
-            if negated || partial || percent || limit.is_some() { claims |= CLAIM_UNPAID; }
-            else if word == b"SOLDE" { balance = true; }
-            else if !deposit { claims |= CLAIM_PAID; }
-        } else if unpaid > neutral {
-            at += unpaid;
-            if !negated { claims |= CLAIM_UNPAID; }
-        } else if neutral > 0 {
-            at += neutral;
-        } else {
-            // A word that qualifies the claim after it, or an unrelated one.
-            let negation = st.phrase(NEGATIONS, at);
-            let part = st.phrase(PARTIAL_WORDS, at);
-            let pct = st.phrase(b"%", at);
-            let dep = st.phrase(DEPOSIT_WORDS, at);
-            let filler = st.phrase(FILLER_WORDS, at);
-            let known = negation.max(part).max(pct).max(dep).max(filler);
-            if known > 0 {
-                if known == negation { negated = true; }
-                else if known == part { partial = true; }
-                else if known == pct { percent = true; }
-                else if known == dep { deposit = true; }
-                at += known;
-                continue;
+            let noun = word == b"SOLDE";
+            let zero_end = if noun || q.future { st.zero_after(at, true) } else { None };
+            if noun && !q.negated && (q.zero || zero_end.is_some()) {
+                balance = true;
+                nothing_due = true;
+                if let Some(e) = zero_end { at = e; }
+            } else if q.future && !q.negated && (q.zero || zero_end.is_some()) {
+                // "NOTHING TO BE PAID", "TO BE PAID: 0.00"
+                claims |= CLAIM_PAID;
+                nothing_due = true;
+                if let Some(e) = zero_end { at = e; }
+            } else {
+                let all = st.phrase(FULL_AFTER, at);
+                at += all;
+                let full = q.full || all > 0 || word == b"FULLYPAID" || word == b"PAIDINFULL";
+                let limit = st.paid_limit(at, full);
+                if let Some(e) = limit { at = e; }
+                if q.negated || q.partial || q.percent || q.future || limit.is_some() { claims |= CLAIM_UNPAID; }
+                else if noun { balance = true; }
+                else if !q.deposit { claims |= if q.zero && !full { CLAIM_UNPAID } else { CLAIM_PAID }; }
             }
-            at += 1;
-            while st.edge[at] == EDGE_NONE { at += 1; }
+        } else if claim == received {
+            at += received;
+            let all = st.phrase(FULL_AFTER, at);
+            at += all;
+            let full = q.full || all > 0;
+            let limit = st.paid_limit(at, full);
+            if let Some(e) = limit { at = e; }
+            if q.negated { claims |= CLAIM_UNPAID; }
+            else if q.deposit {}
+            else if q.zero || q.partial || q.percent || q.future || limit.is_some() { claims |= CLAIM_UNPAID; }
+            else if full { claims |= CLAIM_PAID; }
+        } else {
+            let part_paid = &st.text[at..at + unpaid] == b"PARTIALLYPAID";
+            at += unpaid;
+            let zero_end = if part_paid { None } else { st.zero_after(at, unpaid == due) };
+            if let Some(e) = zero_end { at = e; }
+            let zero = !part_paid && (q.zero || q.nothing_due || zero_end.is_some());
+            if q.negated {}
+            else if !zero { claims |= CLAIM_UNPAID; }
+            else if unpaid != late && !q.deposit {
+                claims |= CLAIM_PAID;
+                nothing_due = true;
+            }
         }
-        negated = false;
-        partial = false;
-        percent = false;
-        deposit = false;
+        q = UNQUALIFIED;
+        q.nothing_due = nothing_due;
     }
     // "SOLDE" alone means settled; in "SOLDE A PAYER" it is the balance.
     if balance && claims & CLAIM_UNPAID == 0 { claims |= CLAIM_PAID; }
@@ -980,10 +1211,15 @@ fn is_iso_code(s: &[u8]) -> bool {
     s.len() == 3 && ISO_CODES.split(|c| *c == b' ').any(|k| k.eq_ignore_ascii_case(s))
 }
 
-/// Codes that are also ordinary words. ALL, TOP, TRY, CUP and PEN are common enough in prose to
-/// be doubted in upper case too.
+/// Codes that are common words in prose, so that they are doubted in upper case too.
 const PROSE_CODES: &'static [u8] = b"ALL TOP TRY CUP PEN";
-const WORDLIKE_CODES: &'static [u8] = b"BAM BOB CAD COP GEL LAK MAD MOP MUR RON SOS";
+const TAX_TERMS: &'static [u8] = b"TTC HT TVA VAT";
+/// Words that may follow the currency of an amount ("120.00 $ CAN INCL. GST").
+const AMOUNT_TERMS: &'static [u8] = b"TTC HT TVA VAT INCL INCLUDING INCLUDED INC EXCL EXCLUDING TAX TAXES GST NET GROSS";
+/// Words before an amount ("TOTAL C $120.00").
+const AMOUNT_LABELS: &'static [u8] = b"TOTAL SUBTOTAL AMOUNT BALANCE DUE PAID PRICE NET GROSS TAX VAT TTC HT TVA MONTANT PRIX SOLDE PAYER";
+/// Country signs that are also words after "$" ("120,00 $ AU TOTAL").
+const PROSE_SIGNS: &'static [u8] = b"AU AUS CAN CI CO SI TT";
 
 /// What is written before or after "$" for the dollars (and pesos, reais...) of each country.
 /// A sign shared by several currencies has one entry for each.
@@ -1009,6 +1245,10 @@ fn dollar_is(sign: &[u8], iso: &[u8]) -> Option<bool> {
     known
 }
 
+fn uses_dollar(iso: &[u8]) -> bool {
+    DOLLARS.iter().any(|d| d.1 == iso) || has_word(b"CUP CVE SVC", iso)
+}
+
 fn has_word(list: &[u8], word: &[u8]) -> bool {
     list.split(|c| *c == b' ').any(|k| k.eq_ignore_ascii_case(word))
 }
@@ -1025,16 +1265,22 @@ fn word_end(s: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Where the letters that end at `i` start.
+fn word_start(s: &[u8], mut i: usize) -> usize {
+    while i > 0 && is_letter(s[i - 1]) { i -= 1; }
+    i
+}
+
 /// Signs and brackets that may stand between a currency code and its number.
 fn is_amount_sign(c: u8) -> bool {
     is_blank(c) || c == b'(' || c == b')' || c == b'[' || c == b']' || c == b'+' || c == b'-' || c == b':' || c == b'=' || c == b'/'
-        || c == b'$' || c == 0x80 || c == 0xA3 || c == 0xA5 || c == 0x96
+        || c == b'$' || c == 0x80 || c == 0xA3 || c == 0xA5 || c == 0x96 || c == 0x97
 }
 
 /// Whether the ISO code spelled by the word `s[start..end]` is meant as a currency. Upper case
-/// is, except for a few common words within a phrase ("ALL TAXES INCLUDED"). Any other case is
-/// only next to a number ("120.00 chf"), and not when it reads as a word of a phrase
-/// ("$120.00 all inclusive"). `marked`: the text names its currency in another way.
+/// is, any other case is next to a number ("120.00 cad incl. tax"). The common words of
+/// PROSE_CODES are not within a phrase ("$120.00 all inclusive", "ALL TAXES INCLUDED").
+/// `marked`: the text names its currency in another way.
 fn code_is_currency(s: &[u8], start: usize, end: usize, marked: bool) -> bool {
     let word = &s[start..end];
     let upper = word.iter().all(|c| c.is_ascii_uppercase());
@@ -1046,24 +1292,56 @@ fn code_is_currency(s: &[u8], start: usize, end: usize, marked: bool) -> bool {
     let mut b = end;
     while b < s.len() && is_amount_sign(s[b]) { b += 1; }
     let at_number = (a > 0 && s[a - 1].is_ascii_digit()) || (b < s.len() && s[b].is_ascii_digit());
-    if !upper && !prose && !has_word(WORDLIKE_CODES, word) { return at_number; }
+    if !prose { return at_number; }
 
-    // Neighbour words, joined by blanks or a hyphen. Tax terms do not make a phrase.
+    // Neighbour words, joined by blanks or a hyphen. Tax terms do not make a phrase, except in
+    // "all taxes included".
+    let terms = if word.eq_ignore_ascii_case(b"ALL") { TAX_TERMS } else { AMOUNT_TERMS };
     a = start;
     while a > 0 && (is_blank(s[a - 1]) || s[a - 1] == b'-') { a -= 1; }
-    let mut before = a;
-    while before > 0 && is_letter(s[before - 1]) { before -= 1; }
+    let before = &s[word_start(s, a)..a];
     b = end;
     while b < s.len() && (is_blank(s[b]) || s[b] == b'-') { b += 1; }
-    let tax_terms = b"TTC HT TVA VAT";
-    let alone = (before == a || has_word(tax_terms, &s[before..a])) && (b == word_end(s, b) || has_word(tax_terms, &s[b..word_end(s, b)]));
-    if !prose { alone && at_number }
-    else if upper { alone || (at_number && !marked) }
-    else { alone && at_number && !marked }
+    let after = &s[b..word_end(s, b)];
+    let alone = (before.len() == 0 || has_word(terms, before)) && (after.len() == 0 || has_word(terms, after));
+    if upper { alone || (at_number && !marked) } else { alone && at_number && !marked }
+}
+
+/// Whether `s[start..end]`, blanks before the "$" at `next`, is a country sign: "HK $120.00", but
+/// not "A $5 fee" or "Plan B $120.00".
+fn is_spaced_prefix(s: &[u8], start: usize, end: usize) -> bool {
+    let word = &s[start..end];
+    if word == b"A" || !word.iter().all(|c| c.is_ascii_uppercase()) { return false; }
+    if word.len() > 1 { return true; }
+    let mut a = start;
+    while a > 0 && is_blank(s[a - 1]) { a -= 1; }
+    let before = &s[word_start(s, a)..a];
+    before.len() == 0 || has_word(AMOUNT_LABELS, before)
+}
+
+/// Whether `s[start..end]` is a country sign of the "$" at `dollar` before it: "$ca", "$ CA", but
+/// not "120,00 $ AU TOTAL" or "120.00 $ CAN BE PAID ONLINE".
+fn is_dollar_suffix(s: &[u8], dollar: usize, start: usize, end: usize) -> bool {
+    let word = &s[start..end];
+    let upper = word.iter().all(|c| c.is_ascii_uppercase());
+    if end < s.len() && s[end] == b'$' { return false; }
+    if start == dollar + 1 { return upper || word.len() >= 2; }
+    if !upper || word.len() < 2 { return false; }
+    if !has_word(PROSE_SIGNS, word) { return true; }
+    let next = after_blanks(s, end);
+    let after = &s[next..word_end(s, next)];
+    if after.len() > 0 { return has_word(AMOUNT_TERMS, after); }
+    if next < s.len() && s[next].is_ascii_digit() {
+        // "$ AU 120.00", but not "120,00 $ AU 31/12"
+        let mut a = dollar;
+        while a > 0 && is_blank(s[a - 1]) { a -= 1; }
+        return a == 0 || !s[a - 1].is_ascii_digit();
+    }
+    true
 }
 
 /// Whether an amount (WinAnsi) is written in another currency than `iso`. Symbols are read as in
-/// `parse_cur_code`; a "$" may also stand next to the code of another dollar ("$120.00 CAD") or
+/// `parse_cur_code`; a "$" may also stand next to the code of another dollar currency ("$120.00 CAD") or
 /// carry the sign of its country ("HK$", "$ CA"). An unknown sign right before "$" is refused.
 fn states_other_currency(s: &[u8], iso: &[u8]) -> bool {
     if !s.iter().any(|c| c.is_ascii_digit()) { return false; }
@@ -1095,9 +1373,8 @@ fn states_other_currency(s: &[u8], iso: &[u8]) -> bool {
             }
             let next = after_blanks(s, i);
             if next < s.len() && s[next] == b'$' {
-                // After a blank only an upper-case sign counts, and not "A" ("A $5 fee").
                 let joined = next == i;
-                let sign = joined || (word != b"A" && word.iter().all(|c| c.is_ascii_uppercase()));
+                let sign = joined || is_spaced_prefix(s, start, i);
                 match dollar_is(word, iso) {
                     Some(same) if sign => {
                         if !same { return true; }
@@ -1109,14 +1386,12 @@ fn states_other_currency(s: &[u8], iso: &[u8]) -> bool {
                 }
             }
         } else if c == b'$' {
-            // "$CA", "$ US"
+            // "$CA", "$ca", "$ US"
             let from = after_blanks(s, i);
             let end = word_end(s, from);
             let word = &s[from..end];
             let mut same: Option<bool> = None;
-            if word.iter().all(|c| c.is_ascii_uppercase()) && (word.len() >= 2 || from == i) && !(end < s.len() && s[end] == b'$') {
-                same = dollar_is(word, iso);
-            }
+            if is_dollar_suffix(s, start, from, end) { same = dollar_is(word, iso); }
             match same {
                 Some(true) => { named = true; i = end; }
                 Some(false) => return true,
@@ -1126,31 +1401,58 @@ fn states_other_currency(s: &[u8], iso: &[u8]) -> bool {
             return true;
         }
     }
-    dollar && !named && iso != b"USD"
+    // The code of a dollar explains a "$" ("CAD $120.00"), another one does not ("EUR $120.00").
+    dollar && iso != b"USD" && !(named && uses_dollar(iso))
 }
 
-/// Data keys that hold an amount of the invoice.
-const MONEY_KEYS: [&'static [u8]; 29] = [
-    b"total", b"grand_total", b"subtotal", b"sub_total", b"ht", b"vat", b"ttc", b"tax", b"net", b"gross",
-    b"total_ht", b"total_vat", b"total_tva", b"total_tax", b"total_ttc", b"amount", b"amount_due", b"due",
-    b"balance", b"balance_due", b"prepaid", b"deposit", b"paid", b"rounding", b"discount",
-    b"price", b"unit_price", b"line_total", b"tva",
-];
+/// Data keys that hold an amount of the invoice. Case, "_" and "-" do not matter: "amountDue".
+const MONEY_KEYS: &'static [u8] = b"total grandtotal subtotal ht vat tva ttc tax net gross totalht totalvat totaltva totaltax totalttc \
+totaldue totalpaid totalamount totalpayable amount amountdue amountpaid amountpayable due balance balancedue payable payableamount paid paidamount \
+alreadypaid prepaid prepaidamount deposit rounding roundingamount outstanding remaining discount price unitprice linetotal netamount grossamount \
+taxamount vatamount";
 
-/// Data keys, besides MONEY_KEYS, whose objects and arrays describe the invoice itself.
-const INVOICE_PARTS: [&'static [u8]; 14] = [
-    b"invoice", b"totals", b"summary", b"amounts", b"payment", b"items", b"lines", b"line_items", b"rows",
-    b"products", b"services", b"taxes", b"vat_lines", b"vat_breakdown",
-];
+/// Data keys of the root, besides MONEY_KEYS, whose objects and arrays describe the invoice itself.
+const INVOICE_PARTS: &'static [u8] = b"invoice totals summary amounts payment payments paymentdetails settlement breakdown items lines lineitems \
+rows products services charges taxes taxbreakdown taxdetails vatlines vatbreakdown";
 
-fn is_key_of(keys: &[&'static [u8]], k: &[u8]) -> bool {
-    keys.iter().any(|m| m.eq_ignore_ascii_case(k))
+/// Words in the key of an object inside a part of the invoice that is about something else: a
+/// second currency, another invoice or a party. So does the code of another currency.
+const OTHER_PARTS: &'static [u8] = b"accounting comptable comptabilite equivalent equivalents converted conversion contrevaleur secondary currency \
+currencies exchange fx reporting previous prior history historical historique precedent precedente precedents precedentes original related capital \
+issuer seller supplier vendor client customer buyer company";
+
+fn is_key_of(keys: &[u8], k: &[u8]) -> bool {
+    let mut plain: Vec<u8> = Vec::with_capacity(k.len());
+    for &c in k.iter() {
+        if c != b'_' && c != b'-' { plain.push(c); }
+    }
+    has_word(keys, plain.as_slice())
+}
+
+/// Whether the key names something else than the invoice in `iso`, see OTHER_PARTS.
+fn is_other_part(k: &[u8], iso: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < k.len() {
+        // A word: "eur" and "equivalent" in "eur_equivalent", "EUREquivalent" and "eurEquivalent".
+        let start = i;
+        while i < k.len() && k[i].is_ascii_alphabetic() {
+            if i > start && k[i].is_ascii_uppercase()
+                && (!k[i - 1].is_ascii_uppercase() || (i + 1 < k.len() && k[i + 1].is_ascii_lowercase())) { break; }
+            i += 1;
+        }
+        let word = &k[start..i];
+        if word.len() == 0 { i += 1; continue; }
+        if has_word(OTHER_PARTS, word) { return true; }
+        if is_iso_code(word) && !has_word(PROSE_CODES, word) && !word.eq_ignore_ascii_case(iso) { return true; }
+    }
+    false
 }
 
 /// First amount or currency of the invoice in the data (raw UTF-8) that is not in `iso`, an
-/// upper-case ISO 4217 code. `path` then holds its JSON path. Only the root object and the
-/// parts of the invoice below it (INVOICE_PARTS, or an object under a key of MONEY_KEYS) are
-/// examined: other objects, such as `accounting_eur` or `previous_invoices`, may use any currency.
+/// upper-case ISO 4217 code. `path` then holds its JSON path. Examined are the root object, the
+/// parts of the invoice below it (INVOICE_PARTS, or an object under a key of MONEY_KEYS) and
+/// everything inside those, except what OTHER_PARTS names: objects such as `accounting_eur` or
+/// `previous_invoices` may use any currency.
 pub fn data_foreign_amount<'a>(v: &'a JVal, iso: &[u8], path: &mut Vec<u8>) -> Option<&'a [u8]> {
     let keep = path.len();
     let mut i: usize = 0;
@@ -1168,7 +1470,7 @@ pub fn data_foreign_amount<'a>(v: &'a JVal, iso: &[u8], path: &mut Vec<u8>) -> O
         let val = &v.vals[i];
         if keep > 0 { path.push(b'.'); }
         util::push(path, k);
-        let money = is_key_of(&MONEY_KEYS, k);
+        let money = is_key_of(MONEY_KEYS, k);
         if val.kind == json::J_STR {
             let wa = parser::utf8_to_winansi(val.text.as_slice());
             if money && states_other_currency(wa.as_slice(), iso) { return Some(val.text.as_slice()); }
@@ -1178,7 +1480,7 @@ pub fn data_foreign_amount<'a>(v: &'a JVal, iso: &[u8], path: &mut Vec<u8>) -> O
                 util::push(&mut one, trim_blank(wa.as_slice()));
                 if states_other_currency(one.as_slice(), iso) { return Some(val.text.as_slice()); }
             }
-        } else if money || is_key_of(&INVOICE_PARTS, k) {
+        } else if money || is_key_of(INVOICE_PARTS, k) || (keep > 0 && !is_other_part(k, iso)) {
             if let Some(t) = data_foreign_amount(val, iso, path) { return Some(t); }
         }
         path.truncate(keep);
