@@ -10,6 +10,7 @@
 8. Namespace scoping, references, mandatory and single-occurrence fields
 9. Status spelling, displayed currency and number, wide amounts, XML declaration, characters, encoding
 10. Letter-spaced statuses, currency of the data amounts, number aliases, literal number in the footer, internal KPI flag
+11. Qualified and negated statuses, dollar signs of other countries, codes that are words, second currencies in the data
 """
 import json
 import os
@@ -680,6 +681,105 @@ def review3_tests(tmp):
         check(r.returncode == 0 and visible(want, pdf_lines(out)), f"plain invoice, {desc}: {want}", r.stdout)
 
 
+def review4_tests(tmp):
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    simple, prepaid, control = (read(os.path.join(FIXTURES, n + ".xml")).decode("utf-8") for n in ("simple", "prepaid", "control"))
+    in_xml = lambda iso, x=control: x.replace("EUR", iso)
+
+    def table(cases, source=None):
+        """(description, XML, data, error or None, visible line or None); `source` makes it a custom document."""
+        jobs = [(x.encode("utf-8"), d, None if source else "invoice", [], {}) for _, x, d, _, _ in cases]
+        for i, via, ok, msg, pdf in both(tmp, jobs, source or DOC):
+            desc, _, _, needle, shown = cases[i]
+            if needle is not None:
+                check_refused(f"{via} {desc}", ok, msg, pdf, needle)
+                continue
+            lines = pdf_lines(pdf) if ok else []
+            check(ok and (shown is None or shown in " ".join(lines)) and attached_xml(pdf) == jobs[i][0], f"accepted: {via} {desc}", (msg, lines))
+
+    print("== 11a. Qualified, negated and French payment statuses")
+    conflict = "conflicts with the Factur-X XML DuePayableAmount"
+    paid = ["100% PAID", "PAID IN FULL (100%)", "PAID IN FULL - THANK YOU", "Paid 24/12/2026", "PAID100%", "PAID - 100,00 %", "1 0 0 % P A I D",
+            "ACQUITTE", "Acquitt\u00e9e", "SOLDE", "Sold\u00e9e", "SOLD\u00c9", "R\u00c9GL\u00c9E", "REGLE", "R\u00e9gl\u00e9 le 12/12", "PAYEE - MERCI", "Facture pay\u00e9e",
+            "DELIVERED / PAID", "NOT SHIPPED, PAID", "PAID - NOT YET SHIPPED", "PAID - PARTIALLY SHIPPED", "PAID (2% DISCOUNT APPLIED)", "VAT 20% - PAID",
+            "SETTLED, THANK YOU", "NOTHING DUE", "R E G L E E", "Pay\u00e9e\u00a0int\u00e9gralement", "Paid \u2013 visa"]
+    unpaid = ["UNPAID (OVERDUE)", "UNPAID - DUE NOW", "NON PAYEE", "NON PAYE", "Non pay\u00e9e", "NON-PAY\u00c9", "Impay\u00e9e !", "IMPAYE", "NOT YET PAID", "HAS NOT BEEN PAID",
+              "Pas encore pay\u00e9e", "NON REGLEE", "Non r\u00e9gl\u00e9e", "NON ACQUITTEE", "Non sold\u00e9e", "UNSETTLED", "NEVER PAID", "TO BE PAID", "\u00c0 payer", "A PAYER AVANT LE 31/12",
+              "Reste \u00e0 payer", "\u00c0 r\u00e9gler", "SOLDE A PAYER", "SOLDE NON REGLE", "Solde d\u00fb", "DUE NOW", "BALANCE DUE", "PAYMENT OVERDUE", "OVERDUE - 30 DAYS", "\u00c9chue",
+              "PARTIALLY PAID", "PARTLY PAID", "Partiellement pay\u00e9e", "R\u00e9gl\u00e9e partiellement", "PAID IN PART", "50% PAID", "PAID (50%)", "Pay\u00e9e \u00e0 50 %", "PAID: NO", "N O N  P A Y E E",
+              "NOT PAID IN FULL"]
+    neutral = ["DRAFT", "CREDIT NOTE", "PROFORMA", "PRO FORMA", "ESTIMATE", "PENDING", "NET 30", "PAYMENT PENDING", "PREPAID CARD", "PRE-PAID CARD", "PREPAID", "EN ATTENTE DE PAIEMENT",
+               "En attente de r\u00e8glement", "SOLDE EN ATTENTE", "AWAITING PAYMENT", "DEPOSIT PAID", "Acompte pay\u00e9", "DUE DATE 31/12", "NOT OVERDUE", "SENT", "BROUILLON", "DEVIS", "SOLDER", "PAYROLL",
+               "UNDERPAID", "DUES", "PARTIAL DELIVERY"]
+    cases = []
+    for w in paid:
+        cases += [(f"{w!r}, 100.00 due", simple, {**data, "status": w}, conflict, None), (f"{w!r}, nothing due", prepaid, {**data, "status": w}, None, None)]
+    for w in unpaid:
+        cases += [(f"{w!r}, nothing due", prepaid, {**data, "invoice": {"status": w}}, conflict, None), (f"{w!r}, 100.00 due", simple, {**data, "invoice": {"status": w}}, None, None)]
+    for w in neutral:
+        cases += [(f"{w!r} is no payment claim, {how}", x, {**data, "status": w}, None, None) for how, x in (("100.00 due", simple), ("nothing due", prepaid))]
+    for w in ("PAID / UNPAID", "SOLDEE (UNPAID)"):  # contradicts itself, so it never fits
+        cases += [(f"{w!r}, {how}", x, {**data, "status": w}, conflict, None) for how, x in (("100.00 due", simple), ("nothing due", prepaid))]
+    table(cases)
+
+    print("== 11b. Dollar signs of other countries")
+    foreign = "is not in the Factur-X XML currency <InvoiceCurrencyCode>"
+    show = 'doc a4\nh1 "Invoice"\np "Total {{totals.ttc}}"\n'
+    amount = lambda text, iso, needle: (f"totals.ttc {text!r}, XML {iso}", in_xml(iso), {"currency": iso, "totals": {"ttc": text}}, needle, None if needle else f"Total {text}")
+    signs = {"US$": "USD", "C$": "CAD", "CA$": "CAD", "A$": "AUD", "AU$": "AUD", "NZ$": "NZD", "HK$": "HKD", "S$": "SGD", "SG$": "SGD", "MX$": "MXN", "NT$": "TWD", "R$": "BRL"}
+    cases = [amount(f"{sign}120.00", iso, None if iso == own else foreign)
+             for sign, own in signs.items() for iso in dict.fromkeys(("CAD", "AUD", "JPY", "USD", "EUR", own))]
+    cases += [amount(t, "CAD", foreign) for t in ("hk$120.00", "HK$ 120.00", "HK $120.00", "120.00 HK$", "$HK 120.00", "120.00 $ US", "$120.00", "X$120.00", "C$120.00 (HK$700.00)")]
+    cases += [amount(t, "USD", foreign) for t in ("120.00 $CA", "120.00 $ CA", "CA $120.00", "R $120.00", "X$120.00")]
+    cases += [amount(t, "CAD", None) for t in ("c$120.00", "120.00 $CA", "120.00 $ CA", "CA $120.00", "$120.00 CAD", "CAD $120.00", "C$120.00 TTC")]
+    cases += [amount(t, "USD", None) for t in ("$120.00", "us$120.00", "U.S.$120.00", "120.00 $ US", "120.00 $ TTC", "$120.00 USD", "Total $120.00")]
+    table(cases, show)
+    table([("preset totals.ttc 'HK$120.00', XML CAD", in_xml("CAD"), {**data, "currency": "CAD", "totals": {"ttc": "HK$120.00"}}, "", None)])
+
+    print("== 11c. ISO codes that are ordinary words")
+    cases = [amount(t, "USD", None) for t in ("USD 120.00 (all taxes included)", "USD 120.00 (ALL TAXES INCLUDED)", "$120.00 all inclusive", "$120.00 all-inclusive", "$120.00 top tier",
+                                               "$120.00 per cup", "All in: $120.00", "120.00 usd")]
+    cases += [amount(f"$120.00 (we {w} it)", "USD", None) for w in ("all", "try", "top", "cup", "pen", "bob", "mad", "cad", "bam", "gel", "lak", "sos")]
+    cases += [amount(t, "EUR", None) for t in ("120.00 EUR all taxes included", "120.00 EUR (try promo)", "\u20ac120.00 ALL TAXES INCLUDED")]
+    cases += [amount(t, "USD", foreign) for t in ("120.00 CAD", "120.00 cad", "120.00 chf TTC", "chf 120.00", "mad 120.00", "ALL 120.00", "120.00 TRY", "$120.00 (CAD)", "120.00 (cad)", "120.00 cad TTC",
+                                                  "USD 120.00 all taxes included, or EUR 110.00")]
+    table(cases, show)
+    usd = {**data, "currency": "USD"}
+    table([("client.discount '10% on all orders'", in_xml("USD"), {**usd, "client": {**data.get("client", {}), "name": "ACME", "discount": "10% on all orders"}}, None, "ACME")])
+
+    print("== 11d. Other currencies outside the amounts of the invoice")
+    other = [("accounting_eur.vat", {"accounting_eur": {"currency": "EUR", "vat": "\u20ac18.00"}}),
+             ("eur_equivalent.amount", {"eur_equivalent": {"amount": "\u20ac110.00"}}),
+             ("capital_eur.amount", {"capital_eur": {"amount": "10 000 \u20ac"}}),
+             ("previous_invoices[0].total", {"previous_invoices": [{"currency": "EUR", "total": "\u20ac85.00"}]}),
+             ("issuer.capital.amount", {"issuer": {"name": "Atelier", "capital": {"amount": "\u20ac10,000"}}})]
+    table([(name, in_xml("USD"), {**usd, **extra}, None, "Total Due (TTC) $120.00") for name, extra in other])
+    table([(f"{name}, custom document", in_xml("USD"), {"currency": "USD", "total": "$120.00", **extra}, None, "Total $120.00") for name, extra in other],
+          'doc a4\nh1 "Invoice"\np "Total {{total}}"\n')
+    table([("accounting_eur.vat is shown", in_xml("USD"), {"currency": "USD", "total": "$120.00", **other[0][1]}, None, "VAT in EUR \u20ac18.00")],
+          'doc a4\nh1 "Invoice"\np "VAT in EUR {{accounting_eur.vat}}"\n')
+    inside = [("total", {"total": "\u20ac120.00"}), ("amount", {"amount": "\u20ac120.00"}), ("amount_due", {"amount_due": "120.00 EUR"}), ("totals.ttc", {"totals": {"ttc": "\u20ac120.00"}}),
+              ("totals.ht", {"totals": {"ht": "\u20ac100.00"}}), ("totals.vat", {"totals": {"vat": "\u20ac20.00"}}), ("totals.currency", {"totals": {"currency": "EUR", "ttc": "120.00"}}),
+              ("invoice.total", {"invoice": {"total": "\u20ac120.00"}}), ("invoice.currency", {"invoice": {"currency": "\u20ac"}}), ("total.amount", {"total": {"amount": "\u20ac120.00"}}),
+              ("lines[0].unit_price", {"lines": [{"unit_price": "\u20ac100.00"}]}), ("taxes[0].amount", {"taxes": [{"rate": 20, "amount": "\u20ac20.00"}]})]
+    table([(f"{name} in euros, XML USD, custom document", in_xml("USD"), {"currency": "USD", **d}, f"invoice data amount {name} (", None) for name, d in inside], DOC)
+    table([(f"{name} in euros, XML USD", in_xml("USD"), {**usd, **d}, f"invoice data amount {name} (", None) for name, d in inside if name.startswith(("totals", "invoice", "amount"))])
+    table([("currency EUR, XML USD", in_xml("USD"), data, "(USD) does not match", None),
+           ("unit_price in euros, XML USD", in_xml("USD"), {**usd, "items": [{**data["items"][0], "unit_price": "\u20ac100.00"}]}, "mixed currency", None)])
+
+    print("== 11e. A refused render creates no file")
+    for i, (x, d) in enumerate([(simple, {**data, "status": "PAID IN FULL (100%)"}), (prepaid, {**data, "status": "UNPAID (OVERDUE)"}),
+                                (in_xml("CAD"), {**data, "currency": "CAD", "notes": "x", "amount": "HK$120.00"}), (in_xml("USD"), {**usd, "amount": "\u20ac120.00"})]):
+        work = tempfile.mkdtemp(dir=tmp)
+        xml, js = write(os.path.join(work, "x.xml"), x), write(os.path.join(work, "d.json"), json.dumps(d))
+        r = run(["render", "--preset", "invoice", "--data", js, "--attach-xml", xml, "--facturx", os.path.join(work, "out.pdf")])
+        check(r.returncode != 0 and sorted(os.listdir(work)) == ["d.json", "x.xml"], f"CLI refusal {i}: nothing written", r.stdout)
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "render_preset", "arguments": {
+            "preset": "invoice", "data": d, "output_path": "out.pdf", "attach_xml": "x.xml", "facturx": True}}}
+        r = run(["mcp", "--root", work, "--embed-font", "sans"], (json.dumps(req) + "\n").encode())
+        check(json.loads(r.stdout)["result"]["isError"] is True and sorted(os.listdir(work)) == ["d.json", "x.xml"], f"MCP refusal {i}: nothing written", r.stdout)
+
+
 def main(tmp):
     src = write(os.path.join(tmp, "doc.ratpress"), DOC)
     data = write(os.path.join(tmp, "inv.json"), json.dumps(INVOICE))
@@ -1003,6 +1103,7 @@ if __name__ == "__main__":
         xml_rule_tests(work)
         review2_tests(work)
         review3_tests(work)
+        review4_tests(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\nFactur-X fixes suite summary: passed={passed} failed={failed}")
