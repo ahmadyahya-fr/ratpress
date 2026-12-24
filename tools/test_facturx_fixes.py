@@ -877,6 +877,20 @@ def review5_tests(tmp):
            ("rounded", rounded, data, None, "Total (TTC) \u20ac120.00 Rounding -\u20ac0.01 Amount Due \u20ac119.99")])
     table([(f"{name}, status badge", x, data, None, f"{badge} NET 30") for name, x, badge in (("control", control, "UNPAID"), ("simple", simple, "UNPAID"), ("prepaid", prepaid, "PAID"), ("rounded", rounded, "UNPAID"))])
 
+    print("== 12h. Zero rates and payments after an unpaid claim are not zero balances")
+    statuses(["UNPAID (0% VAT)", "UNPAID - 0% TVA", "UNPAID (0% PAID)", "IMPAYEE (0% PAYE)", "IMPAY\u00c9E (0% PAY\u00c9)", "UNPAID - 0% RECEIVED", "OVERDUE (0% PAID)",
+              "UNPAID (0.00 VAT)", "DUE (0% VAT)", "DUE (0% PAID)", "UNPAID - 0.00 DISCOUNT", "DUE - 0.00 VAT", "UNPAID (0,00 % TVA)", "UNPAID - 0% DISCOUNT", "OVERDUE - 0.00 VAT",
+              "UNPAID: 0% DE TVA", "UNPAID (\u20ac0.00 VAT)", "UNPAID (0.00 EUR TVA)", "UNPAID (0% REVERSE CHARGE)", "OVERDUE - 0.00 LATE FEES", "UNPAID (0% OF TOTAL PAID)",
+              "UNPAID - 0% PAYMENT RECEIVED", "UNPAID - 0.00 ALREADY PAID", "UNPAID - US$0.00 PAID", "BALANCE DUE (0% VAT)", "TO BE PAID (0% VAT)", "\u00c0 PAYER (TVA 0%)",
+              "u n p a i d (0 % v a t)", "UNPAID (0.00 OF 120.00 PAID)", "UNPAID (\u20ac0.00 OF \u20ac120.00 PAID)", "UNPAID (0% OF 120.00 EUR PAID)", "50% OF \u20ac120.00 PAID"], None, conflict)
+    statuses(["BALANCE DUE: 0.00 EUR", "BALANCE DUE: 0%", "DUE: 0% OF TOTAL", "DUE: 0% OF 120.00", "BALANCE DUE: 0.00 OF 120.00", "PAID (0% REVERSE CHARGE)", "100% OF \u20ac120.00 PAID", "UNPAID: 0.00", "BALANCE DUE: \u20ac0.00 (0% VAT)", "BALANCE DUE: \u20ac0.00 VAT INCLUDED",
+              "RESTE \u00c0 PAYER : 0,00 \u20ac TVA INCLUSE", "PAID (0% VAT)", "PAID (0% TAX)", "PAID - 0.00 VAT"], conflict, None)
+
+    print("== 12i. Zero balances with a dollar sign of a country")
+    signs = ["$", "USD ", "US$", "C$", "A$", "HK$", "CA$", "NZ$", "us$", "US$ ", "US $", "HK $", "U.S.$"]
+    statuses([f"BALANCE DUE: {s}0.00" for s in signs] + ["US$0.00 DUE", "PAID - US$0.00 DUE", "BALANCE DUE US$0.00", "UNPAID BALANCE: HK$0.00"], conflict, None)
+    statuses([f"BALANCE DUE: {s}100.00" for s in signs] + ["PAID: US$0.00", "US$0.00 PAID"], None, conflict)
+
 
 def main(tmp):
     src = write(os.path.join(tmp, "doc.ratpress"), DOC)

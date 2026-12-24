@@ -265,7 +265,7 @@ const DENIALS: &'static [u8] = b"NO NON NOT NOTYET PASENCORE FALSE FAUX NOTHING 
 /// Percentages of these are rates, not shares of the payment ("PAID (2% DISCOUNT APPLIED)").
 const RATE_WORDS: &'static [u8] = b"DISCOUNT REBATE OFF REMISE RABAIS RISTOURNE ESCOMPTE VAT TVA TAX TAXES GST HST INTEREST FEE FEES SURCHARGE \
 CHARGE TIP COMMISSION";
-const RATE_ADJECTIVES: &'static [u8] = b"EARLYPAYMENT PROMPTPAYMENT CASH LOYALTY SALES D DE";
+const RATE_ADJECTIVES: &'static [u8] = b"EARLYPAYMENT PROMPTPAYMENT CASH LOYALTY SALES LATE REVERSE D DE";
 
 fn is_letter(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == 0x8A || c == 0x8C || c == 0x8E || c == 0x9A || c == 0x9C || c == 0x9E || c == 0x9F
@@ -316,7 +316,13 @@ impl StatusText {
         while i < status.len() {
             let c = status[i];
             if is_letter(c) {
-                while i < status.len() && is_letter(status[i]) {
+                let end = dollar_sign_end(status, i);
+                if end > i { // "US$0.00" is read like "$0.00"
+                    i = end;
+                    continue;
+                }
+                let end = word_end(status, i);
+                while i < end {
                     t.push(plain_letter(status[i]), edge);
                     edge = EDGE_NONE;
                     i += 1;
@@ -373,7 +379,25 @@ impl StatusText {
         if is_iso_code(&self.text[at..end]) { end } else { at }
     }
 
-    /// Whether the percentage that ends at `at` is a rate ("2% DISCOUNT").
+    /// Where the `phrases` from `at` on end, within the clause.
+    fn after_words(&self, phrases: &[u8], at: usize) -> usize {
+        let mut i = at;
+        while self.edge[i] != EDGE_CLAUSE {
+            let n = self.phrase(phrases, i);
+            if n == 0 { break; }
+            i += n;
+        }
+        i
+    }
+
+    /// `at`, or the end of the total there of which the number before is a share ("0.00 OF 120.00 EUR").
+    fn after_total(&self, at: usize) -> usize {
+        let i = at + if self.edge[at] != EDGE_CLAUSE { self.phrase(b"OF SUR", at) } else { 0 };
+        let number = self.after_code(i);
+        if i > at && self.is_at(number, NUM_OTHER) { self.after_code(number + 1) } else { at }
+    }
+
+    /// Whether the number that ends at `at` is a rate ("2% DISCOUNT").
     fn is_rate(&self, at: usize) -> bool {
         let mut i = at;
         if self.edge[i] != EDGE_CLAUSE { i += self.phrase(RATE_ADJECTIVES, i); }
@@ -413,20 +437,23 @@ impl StatusText {
     }
 
     /// End of the statement after a balance that ends at `at` that it is zero ("DUE: 0.00 EUR",
-    /// "DUE: NOTHING"), if any. Unless `due`, "0.00 PAID" is a statement of its own.
+    /// "DUE: NOTHING"), if any. Rates ("DUE (0% VAT)") and payments ("UNPAID (0% PAID)") are
+    /// statements of their own, but "0.00 PAID" is one only unless `due`.
     fn zero_after(&self, at: usize, due: bool) -> Option<usize> {
-        let mut i = at;
-        while self.edge[i] != EDGE_CLAUSE {
-            let n = self.phrase(b"BALANCE AMOUNT PAYMENT PAYMENTS TOTAL IS NOW TODAY EST MONTANT SOLDE", i);
-            if n == 0 { break; }
-            i += n;
+        let i = self.after_code(self.after_words(b"BALANCE AMOUNT PAYMENT PAYMENTS TOTAL IS NOW TODAY EST MONTANT SOLDE", at));
+        if self.is_at(i, PCT_ZERO) {
+            // "DUE: 0%", "UNPAID: 0% OF TOTAL"
+            let end = self.after_words(FILLER_WORDS, self.after_total(i + 1));
+            return if self.edge[end] == EDGE_CLAUSE || self.phrase(DUE_PHRASES, end) > 0 { Some(i + 1) } else { None };
         }
-        i = self.after_code(i);
-        if self.is_at(i, PCT_ZERO) { return Some(i + 1); }
         if self.is_at(i, NUM_ZERO) {
             let end = self.after_code(i + 1);
-            let other = self.edge[end] != EDGE_CLAUSE
-                && (self.phrase(RECEIVED_WORDS, end) > 0 || self.phrase(b"DAY DAYS JOUR JOURS", end) > 0 || (!due && self.phrase(PAID_PHRASES, end) > 0));
+            // "UNPAID - 0.00 ALREADY PAID"
+            let paid = if due { end } else { self.after_words(b"ALREADY DEJA HAS BEEN PAYMENT PAYMENTS PAIEMENT DEPOSIT ACOMPTE", self.after_total(end)) };
+            // "BALANCE DUE: 0.00 VAT INCLUDED"
+            let gross = due && self.phrase(b"INCL INCLUDED INCLUSIVE INCLUS INCLUSE COMPRISE", end + self.phrase(RATE_WORDS, end)) > 0;
+            let other = (self.edge[end] != EDGE_CLAUSE && (self.phrase(b"DAY DAYS JOUR JOURS", end) > 0 || (self.is_rate(end) && !gross)))
+                || (self.edge[paid] != EDGE_CLAUSE && (self.phrase(RECEIVED_WORDS, paid) > 0 || (!due && self.phrase(PAID_PHRASES, paid) > 0)));
             return if other { None } else { Some(end) };
         }
         let end = i + self.phrase(ZERO_WORDS, i);
@@ -518,6 +545,11 @@ fn status_claim(status: &[u8]) -> u8 {
             q.zero = false;
             q.nothing_due = false;
             if q.deposit { q.percent = false; } // "DEPOSIT 30% - PAID"
+        }
+        if q.percent || q.zero {
+            // "0.00 OF 120.00 PAID" is still a share.
+            let total = st.after_total(at);
+            if total > at { at = total; continue; }
         }
         let paid = st.phrase(PAID_PHRASES, at);
         let due = st.phrase(DUE_PHRASES, at);
@@ -1317,6 +1349,15 @@ fn is_spaced_prefix(s: &[u8], start: usize, end: usize) -> bool {
     while a > 0 && is_blank(s[a - 1]) { a -= 1; }
     let before = &s[word_start(s, a)..a];
     before.len() == 0 || has_word(AMOUNT_LABELS, before)
+}
+
+/// End of the country sign at `i` of the "$" after it ("US$", "HK $", "U.S.$"), or `i`.
+fn dollar_sign_end(s: &[u8], i: usize) -> usize {
+    if s[i..].len() >= 5 && s[i..i + 5].eq_ignore_ascii_case(b"U.S.$") { return i + 4; }
+    let end = word_end(s, i);
+    let dollar = after_blanks(s, end);
+    let sign = dollar < s.len() && s[dollar] == b'$' && DOLLARS.iter().any(|d| d.0.eq_ignore_ascii_case(&s[i..end]));
+    if sign && (dollar == end || is_spaced_prefix(s, i, end)) { end } else { i }
 }
 
 /// Whether `s[start..end]` is a country sign of the "$" at `dollar` before it: "$ca", "$ CA", but
