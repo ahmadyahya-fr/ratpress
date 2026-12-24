@@ -11,9 +11,19 @@ pub struct Cmd {
     pub kw: Vec<u8>,
     pub args: Vec<Vec<u8>>,
     pub quoted: Vec<bool>,
+    /// Set by generated `kpi` commands only, markup cannot: when a value is too wide for its card
+    /// even at the smallest size, lay the strip out in rows of two cards.
+    pub reflow: bool,
+    /// Set by generated `footer` commands only, markup cannot: byte range of the right part in
+    /// which {page} and {pages} are ordinary text.
+    pub literal: (usize, usize),
 }
 
 impl Cmd {
+    pub fn new(line: u32, kw: Vec<u8>) -> Cmd {
+        Cmd { line: line, kw: kw, args: Vec::new(), quoted: Vec::new(), reflow: false, literal: (0, 0) }
+    }
+
     pub fn arg(&self, i: usize) -> &[u8] {
         if i < self.args.len() { self.args[i].as_slice() } else { b"" }
     }
@@ -226,7 +236,7 @@ fn read_bare(s: &[u8], start: usize) -> (Vec<u8>, usize) {
 
 /// Tokenizes one line into a Cmd (keyword lowercased by convention).
 fn tokenize(s: &[u8], line: u32, bads: &mut Vec<u32>) -> Result<Cmd, &'static [u8]> {
-    let mut cmd = Cmd { line: line, kw: Vec::new(), args: Vec::new(), quoted: Vec::new() };
+    let mut cmd = Cmd::new(line, Vec::new());
     let mut i: usize = 0;
     let mut first = true;
     while i < s.len() {

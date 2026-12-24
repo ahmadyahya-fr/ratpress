@@ -9,6 +9,7 @@
 7. The XML probes of the independent review (tools/fixtures/facturx-p0), CLI and MCP
 8. Namespace scoping, references, mandatory and single-occurrence fields
 9. Status spelling, displayed currency and number, wide amounts, XML declaration, characters, encoding
+10. Letter-spaced statuses, currency of the data amounts, number aliases, literal number in the footer, internal KPI flag
 """
 import json
 import os
@@ -113,15 +114,15 @@ def attached_xml(pdf):
     return read(out)
 
 
-def both(tmp, jobs):
+def both(tmp, jobs, source=DOC):
     """Render every job through the CLI and through one MCP server.
 
     A job is (xml bytes, JSON data or None, preset name or None for a custom document, extra
     CLI arguments, extra MCP arguments). Yields (job index, "CLI" or "MCP", ok, message, pdf);
-    each target already exists with the content SENTINEL when the job starts.
+    each target already exists with the content SENTINEL when the job starts. Custom documents use `source`.
     """
     work = tempfile.mkdtemp(dir=tmp)
-    src = write(os.path.join(work, "doc.ratpress"), DOC)
+    src = write(os.path.join(work, "doc.ratpress"), source)
     reqs, results = [], []
     for i, (xml_bytes, data, preset, cli_extra, mcp_extra) in enumerate(jobs):
         xml = write(os.path.join(work, f"{i}.xml"), xml_bytes)
@@ -137,7 +138,7 @@ def both(tmp, jobs):
         msgs = " | ".join(e.get("message", "") for e in rep.get("errors", []))
         results.append((i, "CLI", r.returncode == 0 and rep.get("ok") is True, msgs, pdf))
         write(os.path.join(work, f"{i}-mcp.pdf"), SENTINEL)
-        a = {**({"preset": preset} if preset else {"source": DOC}), **({} if data is None else {"data": data}), **mcp_extra,
+        a = {**({"preset": preset} if preset else {"source": source}), **({} if data is None else {"data": data}), **mcp_extra,
              "output_path": f"{i}-mcp.pdf", "attach_xml": f"{i}.xml", "facturx": True}
         reqs.append({"jsonrpc": "2.0", "id": i, "method": "tools/call",
                      "params": {"name": "render_preset" if preset else "render_document", "arguments": a}})
@@ -532,6 +533,153 @@ def review2_tests(tmp):
         check(r.returncode == 0 and want in pdf_lines(out), f"plain invoice, {desc}: {want}", r.stdout)
 
 
+def review3_tests(tmp):
+    data = json.loads(read(os.path.join(FIXTURES, "simple.json")))
+    simple, prepaid, control = (read(os.path.join(FIXTURES, n + ".xml")).decode("utf-8") for n in ("simple", "prepaid", "control"))
+    unnumbered = {k: v for k, v in data.items() if k != "number"}
+    no_currency = {k: v for k, v in data.items() if k != "currency"}
+
+    # pdftotext may join letter-spaced words again, so spaces do not count here.
+    visible = lambda want, lines: want.replace(" ", "") in "\n".join(lines).replace(" ", "")
+
+    def table(cases, source=None):
+        """(description, XML, data, error or None, lines that must be visible); `source` makes it a custom document."""
+        jobs = [(x.encode("utf-8"), d, None if source else "invoice", [], {}) for _, x, d, _, _ in cases]
+        for i, via, ok, msg, pdf in both(tmp, jobs, source or DOC):
+            desc, _, _, needle, shown = cases[i]
+            if needle is not None:
+                check_refused(f"{via} {desc}", ok, msg, pdf, needle)
+                continue
+            lines = pdf_lines(pdf) if ok else []
+            check(ok and all(visible(w, lines) for w in shown) and attached_xml(pdf) == jobs[i][0], f"accepted: {via} {desc}", (msg, lines))
+
+    print("== 10a. Letter-spaced payment statuses")
+    conflict = "conflicts with the Factur-X XML DuePayableAmount"
+    spaced = lambda word, sep=" ": sep.join(word)
+    cases = []
+    for name, sep in [("space", " "), ("two spaces", "  "), ("tab", "\t"), ("LF", "\n"), ("NBSP", "\u00a0"), ("soft hyphen", "\u00ad"), ("narrow NBSP", "\u202f"),
+                      ("full stop", "."), ("hyphen", "-"), ("middle dot", "\u00b7"), ("underscore", "_"), ("mixed", " \u00a0-")]:
+        cases.append((f"PAID split by {name}, 100.00 due", simple, {**data, "status": spaced("PAID", sep)}, conflict, ()))
+        cases.append((f"unpaid split by {name}, nothing due", prepaid, {**data, "invoice": {"status": spaced("unpaid", sep)}}, conflict, ()))
+    cases += [(f"{spaced(w)!r}, 100.00 due", simple, {**data, "status": spaced(w)}, conflict, ()) for w in ("PAY\u00c9E", "PAY\u00c9", "acquitt\u00e9e", "SETTLED", "PAID IN FULL")]
+    cases += [(f"{w!r}, nothing due", prepaid, {**data, "status": w}, conflict, ())
+              for w in ("UN PAID", "un-paid", "O V E R D U E", "I M P A Y \u00c9 E", "N O T  P A I D", "\u00c0 P A Y E R", "PART IALLY PAID")]
+    cases += [(f"U+{ord(c):04X} inside PAID", simple, {**data, "status": spaced("PAID", c)}, "unsupported", ()) for c in "\u2009\u2003\u200b"]
+    cases += [
+        ("P A I D, nothing due", prepaid, {**data, "status": "P A I D"}, None, ["P A I D NET 30"]),
+        ("U N P A I D, 100.00 due", simple, {**data, "status": "U N P A I D"}, None, ["U N P A I D NET 30"]),
+        ("UNPAID is not PAID", simple, {**data, "status": "UNPAID"}, None, ["\nUNPAID NET 30"]),
+        ("NOT PAID is not PAID", simple, {**data, "status": "NOT PAID"}, None, ["NOT PAID NET 30"]),
+    ]
+    for word in ("DRAFT", "PENDING", "CREDIT NOTE", "NET 30", "D R A F T", "SENT", "PREPAID CARD", "PAYMENT PENDING"):
+        for how, x in [("100.00 due", simple), ("nothing due", prepaid)]:
+            cases.append((f"{word!r} is no payment claim, {how}", x, {**data, "status": word}, None, [f"{word} NET 30"]))
+    table(cases)
+
+    print("== 10b. Amounts in the data are in the currency of the XML")
+    in_xml = lambda iso, x=simple: x.replace("EUR", iso)
+    foreign = "is not in the Factur-X XML currency <InvoiceCurrencyCode>"
+    item = lambda **kw: {"items": [{**data["items"][0], **kw}]}
+    usd = {**data, "currency": "USD"}
+    cases = []
+    for key, amount in [("ht", "100.00"), ("vat", "20.00"), ("ttc", "120.00")]:
+        for text in (f"\u20ac{amount}", f"{amount} \u20ac", f"EUR {amount}", f"\u00a3{amount}", f"{amount} chf"):
+            cases.append((f"totals.{key} {text!r}, XML USD", in_xml("USD"), {**usd, "totals": {key: text}}, f"totals.{key} (", ()))
+        for text in (f"${amount}", f"USD {amount}", f"{amount} usd", amount, float(amount)):
+            cases.append((f"totals.{key} {text!r}, XML USD", in_xml("USD"), {**usd, "totals": {key: text}}, None, ["Amount Due $100.00"]))
+    cases += [
+        ("totals.ttc in dollars, XML EUR", simple, {**data, "totals": {"ttc": "$120.00"}}, foreign, ()),
+        ("totals.ttc in dollars, no JSON currency, XML EUR", simple, {**no_currency, "totals": {"ttc": "$120.00"}}, foreign, ()),
+        ("totals.ttc in dollars, XML CAD", in_xml("CAD"), {**data, "currency": "CAD", "totals": {"ttc": "$120.00"}}, foreign, ()),
+        ("totals.ttc in euros, XML EUR", simple, {**data, "totals": {"ttc": "120,00 \u20ac"}}, None, ["Amount Due"]),
+        ("plain totals, XML CAD", in_xml("CAD"), {**data, "currency": "CAD", "totals": {"ttc": "120.00"}}, None, ["Amount Due CAD 100.00"]),
+        ("totals.ttc in francs, XML CHF", in_xml("CHF"), {**data, "currency": "CHF", "totals": {"ttc": "CHF 120.00"}}, None, ["Amount Due CHF 100.00"]),
+        ("unit_price in euros, XML USD", in_xml("USD"), {**usd, **item(unit_price="\u20ac100.00")}, "mixed currency", ()),
+        ("item total in euros, XML USD", in_xml("USD"), {**usd, **item(total="\u20ac100.00")}, "mixed currency", ()),
+        ("unit_price in dollars, XML USD", in_xml("USD"), {**usd, **item(unit_price="$100.00", total="$100.00")}, None, ["Amount Due $100.00"]),
+        ("another currency in free text", simple, {**data, "notes": "About $130.00", **item(description="Gift card $100")}, None, ["Gift card $100"]),
+    ]
+    table(cases)
+    # Custom documents: the amounts printed are those of the data.
+    show = 'doc a4\nh1 "Invoice"\np "Total {{%s}}"\n'
+    dollars = in_xml("USD", control)
+    for key in ("total", "grand_total"):
+        table([
+            (f"custom {key} in euros, XML USD", dollars, {"currency": "USD", key: "\u20ac120.00"}, foreign, ()),
+            (f"custom {key} in euros, no JSON currency, XML USD", dollars, {key: "120.00 EUR"}, foreign, ()),
+            (f"custom {key} in dollars, XML USD", dollars, {"currency": "USD", key: "$120.00"}, None, ["Total $120.00"]),
+            (f"custom {key} as a plain number, XML USD", dollars, {"currency": "USD", key: 120.5 - 0.5}, None, ["Total 120.0"]),
+        ], show % key)
+    table([(f"custom totals.ttc {text!r}, XML {iso}", in_xml(iso, control), {"totals": {"ttc": text}}, needle, [] if needle else [f"Total {text}"])
+           for text, iso, needle in [
+               ("\u20ac120.00", "USD", foreign), ("120.00 \u20ac TTC", "EUR", None), ("CAD 120.00", "USD", foreign), ("CAD 120.00", "CAD", None),
+               ("$120.00 CAD", "CAD", None), ("$120.00 CAD", "USD", foreign), ("$120.00", "CAD", foreign), ("US$120.00", "USD", None),
+               ("US$120.00", "CAD", foreign), ("C$120.00", "CAD", None), ("C$120.00", "USD", foreign), ("C$120.00", "EUR", foreign),
+               ("\u00a5120.00", "JPY", None), ("\u00a5120.00", "EUR", foreign), ("120.00", "SEK", None)]], show % "totals.ttc")
+    table([("custom item price in euros, XML USD", dollars, {"lines": [{"price": "$1.00"}, {"price": "\u20ac119.00"}]}, "lines[1].price (", ()),
+           ("custom second currency under its own key", dollars, {"total": "$120.00", "vat_eur": "\u20ac18.00"}, None, ["Invoice"])],
+          'doc a4\nh1 "Invoice"\n')
+
+    print("== 10c. The displayed number is the validated one")
+    shown = ["Invoice No. TEST-120", "Invoice TEST-120 \u00b7 Page 1/1"]
+    cases = []
+    for name, junk in [("empty", ""), ("space", " "), ("tab", "\t"), ("LF", "\n"), ("NBSP", "\u00a0"), ("false", False), ("true", True), ("null", None), ("array", ["X"]), ("object", {"a": "X"})]:
+        cases += [
+            (f"{name} invoice.number, then number", simple, {**data, "invoice": {"number": junk}}, None, shown),
+            (f"{name} invoice.number, then invoice_number", simple, {**unnumbered, "invoice": {"number": junk}, "invoice_number": "TEST-120"}, None, shown),
+            (f"{name} invoice_number, then number", simple, {**data, "invoice_number": junk}, None, shown),
+            (f"{name} everywhere, then the XML", simple, {**data, "invoice": {"number": junk}, "invoice_number": junk, "number": junk}, None, shown),
+        ]
+    cases += [
+        ("padded number", simple, {**data, "number": " TEST-120\n"}, None, shown),
+        ("numeric number", simple.replace("TEST-120", "120"), {**data, "number": 120}, None, ["Invoice No. 120", "Invoice 120 \u00b7 Page 1/1"]),
+        ("false invoice.number, then a different number", simple, {**data, "invoice": {"number": False}, "number": "TEST-121"}, "(TEST-120) does not match", ()),
+        ("the first usable alias is compared", simple, {**data, "invoice": {"number": "TEST-121"}}, "(TEST-120) does not match", ()),
+    ]
+    table(cases)
+
+    print("== 10d. The number is literal text in the footer")
+    many = {"items": [{**data["items"][0], "unit_price": "1.00"}] * 100}
+    jobs, numbers = [], []
+    for number in ("TEST-{page}", "{pages}", "{page}/{pages}", "{{page}}", "{page", "a{b}c"):
+        x = simple.replace("TEST-120", number)
+        for d in ({**unnumbered, **many}, {**data, **many, "number": number}):
+            jobs.append((x.encode(), d, "invoice", [], {}))
+            numbers.append(number)
+    for i, via, ok, msg, pdf in both(tmp, jobs):
+        text = "\n".join(pdf_lines(pdf)) if ok else ""
+        pages = text.count("\u00b7 Page ")
+        check(ok and pages > 1 and all(f"Invoice {numbers[i]} \u00b7 Page {n}/{pages}" in text for n in range(1, pages + 1)) and f"Invoice No. {numbers[i]}" in text,
+              f"{via} {numbers[i]!r} from the {'data' if i % 2 else 'XML'}, on every page", (msg, text[-300:]))
+
+    print("== 10e. The KPI reflow flag cannot be set from markup")
+    strip = 'doc a4\nkpi "One" "CHF 11,999,979.99" ""{}\nkpi "Two" "123"\nkpi "Three" "456"\nkpi "Four" "789"\n'
+    variants = [" neutral", " neutral reflow", ' "neutral" "reflow"', " neutral reflow=true", " neutral reflow reflow"]
+    work = tempfile.mkdtemp(dir=tmp)
+    reqs = []
+    for i, v in enumerate(variants):
+        r = run(["render", write(os.path.join(work, f"{i}.ratpress"), strip.format(v)), "--embed-font", "sans", os.path.join(work, f"{i}-CLI.pdf")])
+        check(r.returncode == 0 and b"kpi value is" in r.stdout, f"CLI kpi{v}: one row, overflow warning kept", r.stdout)
+        reqs.append({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "render_document", "arguments": {"source": strip.format(v), "output_path": f"{i}-MCP.pdf"}}})
+    r = run(["mcp", "--root", work, "--embed-font", "sans"], "".join(json.dumps(q) + "\n" for q in reqs).encode())
+    for o in map(json.loads, r.stdout.splitlines()):
+        check("kpi value is" in o["result"]["content"][0]["text"], f"MCP kpi{variants[o['id']]}: one row, overflow warning kept", o)
+    for via in ("CLI", "MCP"):
+        base = read(os.path.join(work, f"0-{via}.pdf"))
+        for i, v in enumerate(variants[1:], 1):
+            check(read(os.path.join(work, f"{i}-{via}.pdf")) == base, f"{via} kpi{v}: same bytes as without the extra words")
+
+    print("== 10f. Without --facturx nothing changes")
+    out = os.path.join(tmp, "plain3.pdf")
+    for desc, d, want in [
+        ("P A I D", {**data, "status": "P A I D"}, "P A I D NET 30"),
+        ("totals.ttc in dollars", {**data, "totals": {"ttc": "$120.00"}}, "Total Due (TTC) \u20ac120.00"),
+        ("false invoice.number", {**data, "invoice": {"number": False}}, "Client Test Client Invoice No. false"),
+    ]:
+        r = run(["render", "--preset", "invoice", "--data", write(os.path.join(tmp, "plain3.json"), json.dumps(d)), out])
+        check(r.returncode == 0 and visible(want, pdf_lines(out)), f"plain invoice, {desc}: {want}", r.stdout)
+
+
 def main(tmp):
     src = write(os.path.join(tmp, "doc.ratpress"), DOC)
     data = write(os.path.join(tmp, "inv.json"), json.dumps(INVOICE))
@@ -854,6 +1002,7 @@ if __name__ == "__main__":
         probe_tests(work)
         xml_rule_tests(work)
         review2_tests(work)
+        review3_tests(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\nFactur-X fixes suite summary: passed={passed} failed={failed}")

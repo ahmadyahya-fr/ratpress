@@ -36,10 +36,6 @@ struct Kpi {
     sub_lines: i32,
 }
 
-/// Fifth argument of a generated `kpi` command: when a value is too wide for its card even at the
-/// smallest size, lay the strip out in rows of two cards.
-pub const KPI_REFLOW: &'static [u8] = b"reflow";
-
 fn kpi_value_size(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize, inner: i32) -> i32 {
     let start = sz(l, 2200, 3400);
     let mut best = start;
@@ -174,7 +170,7 @@ fn kpi_values_fit(l: &L, cmds: &Vec<Cmd>, i: usize, j: usize) -> bool {
 /// Draw the row of cards that starts at `i`; returns the index of the first command after it.
 pub fn kpi_row(l: &mut L, cmds: &Vec<Cmd>, i: usize) -> usize {
     let mut j = layout::run_end(cmds, i, b"kpi");
-    if j > i + 2 && cmds[i].arg(4) == KPI_REFLOW && !kpi_values_fit(l, cmds, i, j) {
+    if j > i + 2 && cmds[i].reflow && !kpi_values_fit(l, cmds, i, j) {
         // The remaining cards are drawn by the next call.
         j = i + 2;
     }

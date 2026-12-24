@@ -16,7 +16,7 @@ use crate::parser::Cmd;
 use crate::util;
 
 fn mk_cmd(line: u32, kw: &[u8]) -> Cmd {
-    Cmd { line: line, kw: util::to_vec(kw), args: Vec::new(), quoted: Vec::new() }
+    Cmd::new(line, util::to_vec(kw))
 }
 
 fn push_arg(c: &mut Cmd, val: &[u8], q: bool) {

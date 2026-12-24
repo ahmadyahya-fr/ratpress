@@ -1468,12 +1468,34 @@ fn facturx_data_cross_check(l: &mut L, fx: &FacturxFields, data: &json::JVal) {
     }
 }
 
+/// Every amount in the data that names a currency has to be in the currency of the XML.
+fn facturx_check_data_amounts(l: &mut L, fx: &FacturxFields, data: &json::JVal) {
+    let code = match single_text(&fx.currencies) {
+        Some(c) if is_currency_code(c) => c,
+        _ => return, // reported by the currency checks
+    };
+    let mut iso: Vec<u8> = Vec::with_capacity(3);
+    for &c in code.iter() { iso.push(c.to_ascii_uppercase()); }
+    let mut path: Vec<u8> = Vec::new();
+    if let Some(amount) = invoice::data_foreign_amount(data, iso.as_slice(), &mut path) {
+        let mut msg = util::to_vec(b"invoice data amount ");
+        push_printable(&mut msg, path.as_slice());
+        push(&mut msg, b" (");
+        push_printable(&mut msg, amount);
+        push(&mut msg, b") is not in the Factur-X XML currency <InvoiceCurrencyCode> (");
+        push(&mut msg, iso.as_slice());
+        push(&mut msg, b")");
+        l.issues.push(model::issue(true, model::I_SYNTAX, 0, 0, 0, msg.as_slice()));
+    }
+}
+
 /// Run every Factur-X check that needs more than the XML structure. The mandatory fields and
 /// the arithmetic inside the XML are checked for every document. The invoice preset is also
 /// compared with the Total (TTC) it computed (`preset_total`) and its data. For a custom
 /// template (`is_custom`) rendered with invoice-like `--data` (items, total / grand_total,
 /// invoice number or currency), the expected total is derived from the data with the invoice
-/// math rules instead. Does nothing when the document already has errors.
+/// math rules instead. For both, amounts in the data must not name another currency than the
+/// XML. Does nothing when the document already has errors.
 fn facturx_cross_check_all(l: &mut L, fx: &FacturxFields, preset_total: Option<i64>, data: Option<&json::JVal>, is_custom: bool, is_invoice_preset: bool, locale: u8) {
     if count_errors(&l.issues) > 0 {
         return;
@@ -1504,6 +1526,9 @@ fn facturx_cross_check_all(l: &mut L, fx: &FacturxFields, preset_total: Option<i
     }
     if let Some(d) = compare {
         facturx_data_cross_check(l, fx, d);
+    }
+    if is_invoice_preset || is_custom {
+        if let Some(d) = data { facturx_check_data_amounts(l, fx, d); }
     }
 }
 

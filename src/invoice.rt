@@ -2,7 +2,6 @@
 // Computes authoritative line totals, discounts, and per-rate VAT using checked i64
 // arithmetic (half-away-from-zero, 0-cent tolerance) and feeds layout directly.
 use alloc::vec::Vec;
-use crate::blocks;
 use crate::json;
 use crate::json::JVal;
 use crate::model;
@@ -13,7 +12,7 @@ use crate::table;
 use crate::util;
 
 fn mk_cmd(line: u32, kw: &[u8]) -> Cmd {
-    Cmd { line: line, kw: util::to_vec(kw), args: Vec::new(), quoted: Vec::new() }
+    Cmd::new(line, util::to_vec(kw))
 }
 
 fn push_arg(c: &mut Cmd, val: &[u8], q: bool) {
@@ -53,8 +52,8 @@ fn cmd_kpi(cmds: &mut Vec<Cmd>, label: &[u8], val: &[u8], sub: &[u8], hi: bool, 
     push_arg(&mut c, label, true);
     push_arg(&mut c, val, true);
     push_arg(&mut c, sub, true);
-    if hi || reflow { push_arg(&mut c, if hi { b"highlight" } else { b"" }, false); }
-    if reflow { push_arg(&mut c, blocks::KPI_REFLOW, false); }
+    if hi { push_arg(&mut c, b"highlight", false); }
+    c.reflow = reflow;
     cmds.push(c);
 }
 
@@ -225,34 +224,27 @@ fn trim_blank(s: &[u8]) -> &[u8] {
 }
 
 /// What an invoice status (WinAnsi) claims about payment, for the common English and French
-/// wordings. Anything else ("DRAFT", "SENT") makes no claim. Only letters and digits count:
-/// case, whitespace and punctuation around or between the words do not change the claim.
+/// wordings. Anything else ("DRAFT", "SENT") makes no claim. Only the sequence of letters and
+/// digits counts: case, whitespace and punctuation, also between letters ("P A I D"), do not
+/// change the claim. The whole sequence is compared, so "UNPAID" is never taken for "PAID".
 fn status_claim(status: &[u8]) -> u8 {
     let mut s: Vec<u8> = Vec::with_capacity(status.len());
-    let mut gap = false;
     for &c in status.iter() {
-        if c == 0xAD { continue; } // soft hyphen, invisible
         let lower = (c >= b'a' && c <= b'z') || (c >= 0xE0 && c != 0xF7 && c != 0xFF);
         let word = lower || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || (c >= 0xC0 && c != 0xD7 && c != 0xF7);
-        if !word {
-            gap = true;
-            continue;
-        }
-        if gap && s.len() > 0 { s.push(b' '); }
-        gap = false;
-        s.push(if lower { c - 32 } else { c });
+        if word { s.push(if lower { c - 32 } else { c }); }
     }
     let s = s.as_slice();
-    if s == b"PAID" || s == b"FULLY PAID" || s == b"PAID IN FULL" || s == b"SETTLED"
+    if s == b"PAID" || s == b"FULLYPAID" || s == b"PAIDINFULL" || s == b"SETTLED"
         || s == b"PAY\xC9" || s == b"PAY\xC9E" || s == b"PAYE" || s == b"PAYEE"
         || s == b"ACQUITT\xC9" || s == b"ACQUITT\xC9E" || s == b"SOLD\xC9" || s == b"SOLD\xC9E"
     {
         return STATUS_PAID;
     }
-    if s == b"UNPAID" || s == b"NOT PAID" || s == b"PARTIALLY PAID" || s == b"DUE" || s == b"OVERDUE"
+    if s == b"UNPAID" || s == b"NOTPAID" || s == b"PARTIALLYPAID" || s == b"DUE" || s == b"OVERDUE"
         || s == b"IMPAY\xC9" || s == b"IMPAY\xC9E" || s == b"IMPAYE" || s == b"IMPAYEE"
-        || s == b"NON PAY\xC9" || s == b"NON PAY\xC9E"
-        || s == b"\xC0 PAYER" || s == b"A PAYER"
+        || s == b"NONPAY\xC9" || s == b"NONPAY\xC9E"
+        || s == b"\xC0PAYER" || s == b"APAYER"
     {
         return STATUS_UNPAID;
     }
@@ -372,11 +364,14 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, header: Option<XmlHeader>, errs: 
     let inv_num_main = str_or(root, b"invoice.number", b"invoice_number", b"");
     let mut inv_num = if inv_num_main.len() > 0 { inv_num_main } else { str_or(root, b"number", b"number", b"INV-0001") };
     if let Some(h) = &header {
-        // A number in the data has to be the same, or the Factur-X cross-check reports it.
-        if data_invoice_number(root).is_none() {
-            parser::check_text(h.number.as_slice(), b"Factur-X XML ExchangedDocument/ID", errs);
-            inv_num = parser::utf8_to_winansi(h.number.as_slice());
-        }
+        // The number that the Factur-X cross-check compares with the XML, else the one of the XML.
+        inv_num = match data_invoice_number(root) {
+            Some(n) => parser::utf8_to_winansi(n),
+            None => {
+                parser::check_text(h.number.as_slice(), b"Factur-X XML ExchangedDocument/ID", errs);
+                parser::utf8_to_winansi(h.number.as_slice())
+            }
+        };
     }
     let inv_kind = str_or(root, b"invoice.kind", b"kind", b"invoice");
     let is_credit = inv_kind == b"credit_note" || inv_kind == b"avoir" || inv_kind == b"credit";
@@ -388,9 +383,15 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, header: Option<XmlHeader>, errs: 
         util::push(&mut fl, issuer_legal.as_slice());
     }
     let mut fr = util::to_vec(if is_credit { b"Credit Note " } else { b"Invoice " });
+    let num_start = fr.len();
     util::push(&mut fr, inv_num.as_slice());
+    let num_end = fr.len();
     util::push(&mut fr, b" \xB7 Page {page}/{pages}");
-    cmd2(&mut cmds, b"footer", fl.as_slice(), fr.as_slice());
+    let mut fc = mk_cmd((cmds.len() + 1) as u32, b"footer");
+    push_arg(&mut fc, fl.as_slice(), true);
+    push_arg(&mut fc, fr.as_slice(), true);
+    if header.is_some() { fc.literal = (num_start, num_end); }
+    cmds.push(fc);
 
     // Header
     if let Some(lv) = json::lookup(root, b"logo") {
@@ -751,10 +752,28 @@ pub fn build_cmds(root: &JVal, cli_locale: u8, header: Option<XmlHeader>, errs: 
     cmds
 }
 
+/// Like `trim_blank`, for UTF-8 text.
+fn trim_blank_utf8(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b: usize = s.len();
+    while a < b {
+        if s[a] <= b' ' || s[a] == 0x7F { a += 1; }
+        else if s[a..b].starts_with(b"\xC2\xA0") { a += 2; }
+        else { break; }
+    }
+    while b > a {
+        if s[b - 1] <= b' ' || s[b - 1] == 0x7F { b -= 1; }
+        else if s[a..b].ends_with(b"\xC2\xA0") { b -= 2; }
+        else { break; }
+    }
+    &s[a..b]
+}
+
+/// A string or number of the data, trimmed. Blank values and other types count as absent.
 fn data_scalar<'a>(root: &'a JVal, path: &[u8]) -> Option<&'a [u8]> {
     match json::lookup(root, path) {
         Some(v) if v.kind == json::J_STR || v.kind == json::J_NUM => {
-            let t = util::trim(v.text.as_slice());
+            let t = trim_blank_utf8(v.text.as_slice());
             if t.len() > 0 { Some(t) } else { None }
         }
         _ => None,
@@ -783,6 +802,88 @@ pub fn data_currency_iso(root: &JVal) -> Option<Vec<u8>> {
         out.push(if c >= b'a' && c <= b'z' { c - 32 } else { c });
     }
     Some(out)
+}
+
+/// Active ISO 4217 codes, to tell a currency from other words next to an amount ("120.00 TTC").
+const ISO_CODES: &'static [u8] = b"AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP \
+BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD \
+HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL \
+MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB \
+RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS \
+VED VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG";
+
+fn is_iso_code(s: &[u8]) -> bool {
+    s.len() == 3 && ISO_CODES.split(|c| *c == b' ').any(|k| k.eq_ignore_ascii_case(s))
+}
+
+/// Data keys that hold an amount of the invoice, at any depth.
+const MONEY_KEYS: [&'static [u8]; 29] = [
+    b"total", b"grand_total", b"subtotal", b"sub_total", b"ht", b"vat", b"ttc", b"tax", b"net", b"gross",
+    b"total_ht", b"total_vat", b"total_tva", b"total_tax", b"total_ttc", b"amount", b"amount_due", b"due",
+    b"balance", b"balance_due", b"prepaid", b"deposit", b"paid", b"rounding", b"discount",
+    b"price", b"unit_price", b"line_total", b"tva",
+];
+
+/// Whether an amount (WinAnsi) is written in another currency than `iso`. Symbols are read as in
+/// `parse_cur_code`; a "$" may also stand next to the code of another dollar ("$120.00 CAD").
+fn states_other_currency(s: &[u8], iso: &[u8]) -> bool {
+    if !s.iter().any(|c| c.is_ascii_digit()) { return false; }
+    let mut dollar = false;
+    let mut named = false;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        let start = i;
+        i += 1;
+        if c.is_ascii_alphabetic() {
+            while i < s.len() && s[i].is_ascii_alphabetic() { i += 1; }
+            let word = &s[start..i];
+            if is_iso_code(word) {
+                if !word.eq_ignore_ascii_case(iso) { return true; }
+                named = true;
+            } else if i < s.len() && s[i] == b'$' {
+                // "US$", or the dollar of another country ("C$", "HK$")
+                let same = if word.eq_ignore_ascii_case(b"US") { iso == b"USD" } else { parse_cur_code(iso) == 0 };
+                if !same { return true; }
+                i += 1;
+            }
+        } else if c == b'$' {
+            dollar = true;
+        } else if (c == 0x80 && iso != b"EUR") || (c == 0xA3 && iso != b"GBP") || (c == 0xA5 && iso != b"JPY" && iso != b"CNY") {
+            return true;
+        }
+    }
+    dollar && !named && iso != b"USD"
+}
+
+/// First amount in the invoice data (raw UTF-8) written in another currency than `iso`, an
+/// upper-case ISO 4217 code. `path` then holds its JSON path.
+pub fn data_foreign_amount<'a>(v: &'a JVal, iso: &[u8], path: &mut Vec<u8>) -> Option<&'a [u8]> {
+    let keep = path.len();
+    let mut i: usize = 0;
+    while i < v.arr.len() {
+        path.push(b'[');
+        util::push_uint(path, i as u64);
+        path.push(b']');
+        if let Some(t) = data_foreign_amount(&v.arr[i], iso, path) { return Some(t); }
+        path.truncate(keep);
+        i += 1;
+    }
+    i = 0;
+    while i < v.keys.len() {
+        let k = v.keys[i].as_slice();
+        let val = &v.vals[i];
+        if keep > 0 { path.push(b'.'); }
+        util::push(path, k);
+        if val.kind == json::J_STR && MONEY_KEYS.iter().any(|m| m.eq_ignore_ascii_case(k)) {
+            let wa = parser::utf8_to_winansi(val.text.as_slice());
+            if states_other_currency(wa.as_slice(), iso) { return Some(val.text.as_slice()); }
+        }
+        if let Some(t) = data_foreign_amount(val, iso, path) { return Some(t); }
+        path.truncate(keep);
+        i += 1;
+    }
+    None
 }
 
 /// True when `--data` JSON given to a custom template looks like invoice data.

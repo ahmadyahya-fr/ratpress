@@ -36,6 +36,8 @@ pub struct L {
     pub col_elem_start: usize,
     pub header: Vec<Vec<u8>>,
     pub footer: Vec<Vec<u8>>,
+    /// Byte range of the right footer part without page placeholders (see `Cmd::literal`).
+    pub footer_literal: (usize, usize),
     pub cur_line: u32,
     pub font_reg: Option<TtfFont>,
     pub font_bold: Option<TtfFont>,
@@ -56,7 +58,7 @@ pub fn new_state() -> L {
         deck: false, pw: 59500, ph: 84200, m: 5400, margin_set: false, th: theme::light(),
         pages: Vec::new(), elems: Vec::new(), issues: Vec::new(),
         y: 0, x0: 0, cw: 0, in_cols: false, ncols: 2, col_idx: 0, col_used: false,
-        col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), cur_line: 0,
+        col_top: 0, col_max: 0, col_op_start: 0, col_elem_start: 0, header: Vec::new(), footer: Vec::new(), footer_literal: (0, 0), cur_line: 0,
         font_reg: None, font_bold: None, verify_totals: false, locale: 0, compress_mode: 0,
         images: Vec::new(), image_bytes: 0, attach_xml: Vec::new(), attach_name: Vec::new(), facturx: false, facturx_level: b"",
     }
@@ -395,7 +397,12 @@ fn set_band(l: &mut L, c: &Cmd) {
     let mut v: Vec<Vec<u8>> = Vec::new();
     v.push(util::to_vec(c.arg(0)));
     v.push(util::to_vec(c.arg(1)));
-    if c.kw.as_slice() == b"header" { l.header = v; } else { l.footer = v; }
+    if c.kw.as_slice() == b"header" {
+        l.header = v;
+    } else {
+        l.footer = v;
+        l.footer_literal = c.literal;
+    }
 }
 
 /// Settings and structure commands. Returns false if `c` is not one.
