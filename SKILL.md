@@ -3,7 +3,7 @@ name: ratpress
 description: Create polished PDF documents (invoices, reports, resumes, letters, proposals, briefs, memos) and 16:9 slide decks from structured JSON presets or a compact declarative `.ratpress` text file. Supports Factur-X / PDF/A-3b e-invoices with strict XML cross-validation, embedded TrueType fonts, JPEG/PNG images, vector QR codes, JSON templates (`--data`), a `--root` filesystem sandbox, a stdio MCP server, and a deterministic layout linter that reports overflow, overlap, margin, contrast, orphan and truncation defects as JSON. Use whenever the user wants a PDF invoice, Factur-X e-invoice, report, resume, letter, proposal, one-pager, slide deck or presentation rendered to PDF.
 ---
 
-# ratpress v1.5.2: agent-first PDF & slide deck engine
+# ratpress v1.5.3: agent-first PDF & slide deck engine
 
 `ratpress` turns structured JSON (built-in presets) or a small line-based `.ratpress` file into a self-contained PDF. It is a single static Linux x86_64 binary (`./ratpress` in release archives, `./bin/ratpress` when built from source — 100% pure Rattle, static-PIE, zero shared-library, browser or runtime dependencies). On macOS and Windows, run the same binary through the `FROM scratch` Docker image (see "Install & run"). Default Base-14 Helvetica PDFs are ~10 KB (~5 ms); `font sans` / `--embed-font sans` embeds a subset of the bundled OFL Open Sauce Sans fonts in `./fonts/` (~23 KB PDFs). `ratpress render` validates everything first, writes atomically, and never creates or overwrites a PDF when validation fails.
 
@@ -87,7 +87,7 @@ Text must fit Windows-1252 (Western European letters, `€`, `£`, dashes, curly
 
 ## MCP server & batch mode
 
-`ratpress mcp --root <dir> [--embed-font sans]` is a stdio JSON-RPC 2.0 MCP server (`serverInfo.version` `1.5.2`) with four tools:
+`ratpress mcp --root <dir> [--embed-font sans]` is a stdio JSON-RPC 2.0 MCP server (`serverInfo.version` `1.5.3`) with four tools:
 
 | Tool | Purpose |
 |---|---|
@@ -108,7 +108,7 @@ Render tools accept `embed_font`, `locale`, `verify_totals`, `mode`, `attach_xml
 ## Install & run
 
 - **Linux x86_64:** unzip the release from `https://github.com/ahmadyahya-fr/ratpress/releases` and run `./ratpress`. Check it is static with `readelf -d ./ratpress` (no `NEEDED` entries).
-- **macOS / Windows / other:** `git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress && docker build --platform linux/amd64 -t ratpress:1.5.2 .`, then `docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.2 render ... -o /work/out.pdf`. The image runs as uid 65534 by default, so on Linux keep `--user` (or mount a directory that uid can write).
+- **macOS / Windows / other:** `git clone https://github.com/ahmadyahya-fr/ratpress && cd ratpress && docker build --platform linux/amd64 -t ratpress:1.5.3 .`, then `docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/work" ratpress:1.5.3 render ... -o /work/out.pdf`. The image runs as uid 65534 by default, so on Linux keep `--user` (or mount a directory that uid can write).
 
 ## Elements at a glance
 

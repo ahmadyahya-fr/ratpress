@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
-# ratpress v1.5.2 — minimal FROM scratch runtime image (~4 MB), running as non-root (65534).
+# ratpress v1.5.3 — minimal FROM scratch runtime image (~4 MB), running as non-root (65534).
 # The binary is the pure-Rattle static-PIE Linux x86_64 release asset,
 # downloaded and SHA-256 verified at build time (no binaries in git).
 
 FROM --platform=linux/amd64 alpine:3.21 AS fetch
-ARG RATPRESS_VERSION=1.5.2
-ARG RATPRESS_SHA256=07884dcbba18113a3a077bf3840bd322aa158c15199d1a6e9420e78a8f93cc69
+ARG RATPRESS_VERSION=1.5.3
+ARG RATPRESS_SHA256=3219179b9d1f131c9ebdfc1fceb18c6f4922ff07d2a9c2a855e771166346602a
 WORKDIR /dist
 RUN wget -q -O ratpress.zip "https://github.com/ahmadyahya-fr/ratpress/releases/download/v${RATPRESS_VERSION}/ratpress-v${RATPRESS_VERSION}-linux-x86_64.zip" \
  && echo "${RATPRESS_SHA256}  ratpress.zip" | sha256sum -c - \
