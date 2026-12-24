@@ -309,9 +309,9 @@ try:
         check(f"COPY --from=fetch --chown=65534:65534 {d} {d}" in final, f"{d} is copied with --chown=65534:65534")
     check(re.search(r"mkdir -p /work /out && chown 65534:65534 /work /out", fetch) is not None and "WORKDIR /work" in final,
           "The fetch stage creates /work and /out owned by 65534:65534; WORKDIR is /work")
-    check("ARG RATPRESS_VERSION=1.5.3" in lines
-          and "ARG RATPRESS_SHA256=3219179b9d1f131c9ebdfc1fceb18c6f4922ff07d2a9c2a855e771166346602a" in lines,
-          "The Dockerfile pins the v1.5.3 release and its SHA-256")
+    check("ARG RATPRESS_VERSION=1.5.4" in lines
+          and "ARG RATPRESS_SHA256=9ac5edea6c2d97625521ce508885754dd855db5aae6540d2a20f786f3d31d064" in lines,
+          "The Dockerfile pins the v1.5.4 release and its SHA-256")
     for f in ("README.md", "SKILL.md"):
         t = open(os.path.join(ROOT, f), encoding="utf-8").read()
         check("mcp --root /path/to/workdir" in t and "Breaking change" in t and "unsupported_char" in t, f"{f} documents the --root migration and unsupported_char")

@@ -339,7 +339,7 @@ try:
     r = run(["mcp", "--root", sand, "--embed-font", FONT_REG], stdin_bytes=mcp_in)
     check(r.returncode == 0, f"MCP --root exited 0 (rc={r.returncode})")
     resps = {json.loads(ln)["id"]: json.loads(ln) for ln in r.stdout.decode().splitlines() if ln.strip()}
-    check(resps[1]["result"]["serverInfo"]["version"] == "1.5.3", "MCP serverInfo version is 1.5.3")
+    check(resps[1]["result"]["serverInfo"]["version"] == "1.5.4", "MCP serverInfo version is 1.5.4")
     for bad_id, label in [
         (2, "absolute output escape"),
         (3, "../ output escape"),
@@ -1236,10 +1236,10 @@ try:
     # ---- 9g. Dockerfile pins v1.5.1
     with open(os.path.join(ROOT, "Dockerfile"), "r", encoding="utf-8") as f:
         dockerfile = f.read()
-    check(re.search(r"^ARG RATPRESS_VERSION=1\.5\.3$", dockerfile, re.M) is not None, "Dockerfile pins ARG RATPRESS_VERSION=1.5.3")
-    check("ratpress v1.5.3" in dockerfile.splitlines()[1] and "1.5.1" not in "".join(
+    check(re.search(r"^ARG RATPRESS_VERSION=1\.5\.4$", dockerfile, re.M) is not None, "Dockerfile pins ARG RATPRESS_VERSION=1.5.4")
+    check("ratpress v1.5.4" in dockerfile.splitlines()[1] and "1.5.1" not in "".join(
         ln for ln in dockerfile.splitlines() if ln.startswith("ARG RATPRESS_VERSION") or ln.startswith("# ratpress v")),
-        "Dockerfile header comment says v1.5.3 and no version line still says 1.5.1")
+        "Dockerfile header comment says v1.5.4 and no version line still says 1.5.1")
     m_sha = re.search(r"^ARG RATPRESS_SHA256=([0-9a-f]{64})$", dockerfile, re.M)
     check(m_sha is not None and len(set(m_sha.group(1))) > 1 and "sha256sum -c -" in dockerfile,
           "Dockerfile pins a real 64-hex RATPRESS_SHA256 and verifies the release zip with sha256sum -c -")
@@ -1461,7 +1461,7 @@ try:
     ]
     r_m10 = run(["mcp", "--root", tmp, "--embed-font", "sans"], stdin_bytes=("\n".join(json.dumps(q) for q in mcp10) + "\n").encode())
     m10 = {json.loads(ln)["id"]: json.loads(ln) for ln in r_m10.stdout.decode().splitlines() if ln.strip()}
-    check(m10.get(1, {}).get("result", {}).get("serverInfo", {}).get("version") == "1.5.3", "MCP initialize reports serverInfo.version == \"1.5.3\"")
+    check(m10.get(1, {}).get("result", {}).get("serverInfo", {}).get("version") == "1.5.4", "MCP initialize reports serverInfo.version == \"1.5.4\"")
 
     def m10_ok(i, out_name):
         return m10.get(i, {}).get("result", {}).get("isError") is False and qpdf_ok(os.path.join(tmp, out_name))
@@ -1502,11 +1502,11 @@ try:
     skill = open(os.path.join(ROOT, "SKILL.md"), "r", encoding="utf-8").read()
     check("github.com/ahmadyahya-fr/ratpress" in dockerfile and "github.com/ahmadyahya-fr/ratpress" in readme,
           "Dockerfile and README point at github.com/ahmadyahya-fr/ratpress")
-    check(readme.startswith("# ratpress v1.5.3") and "ratpress:1.5.3" in readme and "ratpress:1.5.1" not in readme
+    check(readme.startswith("# ratpress v1.5.4") and "ratpress:1.5.4" in readme and "ratpress:1.5.1" not in readme
           and "planned for v1.3" not in readme and "NOTICE" in readme,
-          "README is synced to v1.5.3 (header, Docker tags, no stale v1.3 note, NOTICE mentioned)")
-    check("ratpress v1.5.3" in skill and "v1.2" not in skill and all(w in skill for w in ("proposal", "Factur-X", "--root", "mcp", "Docker")),
-          "SKILL.md is synced to v1.5.3 (presets, Factur-X, --root, MCP, Docker)")
+          "README is synced to v1.5.4 (header, Docker tags, no stale v1.3 note, NOTICE mentioned)")
+    check("ratpress v1.5.4" in skill and "v1.2" not in skill and all(w in skill for w in ("proposal", "Factur-X", "--root", "mcp", "Docker")),
+          "SKILL.md is synced to v1.5.4 (presets, Factur-X, --root, MCP, Docker)")
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
